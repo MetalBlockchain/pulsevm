@@ -14,6 +14,15 @@ pub use merkle_tree::{
 };
 
 mod authority_key;
+pub mod bls;
+pub use bls::{
+    BlsError,
+    PublicKey as BlsPublicKey,
+    SecretKey as BlsSecretKey,
+    Signature as BlsSignature,
+};
+
+>>>>>>> 624d34d2 (initial warp messaging implementation)
 pub mod k1;
 pub use authority_key::{
     AuthorityKeyError,

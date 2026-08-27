@@ -17,6 +17,7 @@ use pulsevm_core::{
     mempool::Mempool,
     state_history::StateHistoryServer,
     transaction::PackedTransaction,
+    warp::StaticValidatorSource,
 };
 use pulsevm_grpc::{
     http::{
@@ -422,6 +423,28 @@ impl Vm for VirtualMachine {
             .try_into()
             .map_err(|_| Status::invalid_argument("invalid chain id"))?;
         let controller = self.controller.clone();
+        // Enable Avalanche Interchain Messaging (ICM / warp). The Avalanche
+        // network id comes from the init request; the source chain id is this
+        // chain's blockchain id (already set on the controller). The signing key
+        // stays inside MetalGo, so signing, signature aggregation, and validator
+        // set lookups all go over the node's gRPC server.
+        let network_id = request.get_ref().network_id;
+        let public_key = if request.get_ref().public_key.is_empty() {
+            None
+        } else {
+            Some(
+                pulsevm_crypto::bls::PublicKey::from_bytes(&request.get_ref().public_key).map_err(
+                    |e| Status::invalid_argument(format!("invalid BLS public key: {e}")),
+                )?,
+            )
+        };
+        let subnet_id: [u8; 32] = request
+            .get_ref()
+            .subnet_id
+            .clone()
+            .try_into()
+            .map_err(|_| Status::invalid_argument("invalid subnet id"))?;
+        let warp_server_addr = server_addr.clone();
         // Restoring a full Arena checkpoint is CPU- and I/O-bound. Keep it off
         // the Tokio worker while MetalGo's RPC transport remains responsive.
         let admission_state = tokio::task::spawn_blocking(move || {
@@ -443,6 +466,14 @@ impl Vm for VirtualMachine {
                     "could not initialize controller: {error}"
                 )));
             }
+            let (signer, aggregator, validator_source) =
+                metalgo_boundaries(warp_server_addr, public_key)
+                    .map_err(|e| Status::internal(format!("could not configure ICM: {e}")))?;
+            controller.configure_warp(network_id, subnet_id, signer, validator_source);
+            controller
+                .configure_warp_aggregator(aggregator)
+                .map_err(|e| Status::internal(format!("could not configure ICM aggregator: {e}")))?;
+
             Ok::<_, Status>(controller.mempool_admission_state())
         })
         .await
