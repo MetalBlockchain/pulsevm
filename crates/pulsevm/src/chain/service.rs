@@ -1344,6 +1344,10 @@ mod tests {
         assert_eq!(json["protocol_version"], json!(1));
         assert_eq!(json["supported_protocol_version"], json!(PROTOCOL_VERSION));
         assert_eq!(
+            json["platform_chain_id"],
+            json!(response.chain_id.to_string())
+        );
+        assert_eq!(
             json["protocol_upgrade_schedule_hash"],
             json!(EMPTY_PROTOCOL_SCHEDULE_HASH)
         );

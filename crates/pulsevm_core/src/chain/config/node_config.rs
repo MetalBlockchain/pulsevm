@@ -1,12 +1,31 @@
 use std::str::FromStr;
 
 use pulsevm_name::Name;
-use serde::Deserialize;
+use serde::{
+    Deserialize,
+    Deserializer,
+};
+use spdlog::{
+    Level,
+    LevelFilter,
+};
 
-use crate::crypto::PrivateKey;
+use crate::{
+    ChainError,
+    crypto::PrivateKey,
+};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct NodeConfig {
+    /// Minimum severity emitted by the PulseVM plugin: `trace`, `debug`, `info`,
+    /// `warn`, `error`, `critical` or `off`. A value that is not one of these is
+    /// rejected when the config is read. Absent, the level is `PULSEVM_LOG_LEVEL`
+    /// if the binary was launched with it, otherwise info. It is a setting here
+    /// because a host such as MetalGo starts the plugin with a minimal
+    /// environment of its own. At debug the controller also hashes all state
+    /// after every block to print it.
+    #[serde(default, deserialize_with = "deserialize_log_level")]
+    pub log_level: Option<LevelFilter>,
     // Root account used by the native system contract.  PulseVM defaults to
     // `pulse`; XPR/Antelope state imports set this to `eosio`.
     #[serde(default = "default_system_account")]
@@ -145,11 +164,6 @@ pub struct NodeConfig {
     /// in an unsafe state.
     #[serde(default)]
     pub dead_chain_shutdown_after_secs: u64,
-    /// Log threshold: `trace`, `debug`, `info` (the default), `warn` or `error`.
-    /// At debug the controller also hashes all state after every block to print
-    /// it. Set here for the same reason as above.
-    #[serde(default)]
-    pub log_level: Option<String>,
 }
 
 fn default_state_summary_interval() -> u64 {
@@ -201,6 +215,33 @@ fn default_block_production_enabled() -> bool {
 
 fn default_arena_wal_max_bytes() -> u64 {
     pulsevm_database::DEFAULT_ARENA_WAL_MAX_BYTES
+}
+
+impl NodeConfig {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ChainError> {
+        serde_json::from_slice(bytes)
+            .map_err(|e| ChainError::ParseError(format!("failed to parse node config JSON: {e}")))
+    }
+}
+
+fn deserialize_log_level<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<LevelFilter>, D::Error> {
+    let Some(value) = Option::<String>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("off") {
+        return Ok(Some(LevelFilter::Off));
+    }
+    value
+        .parse::<Level>()
+        .map(|level| Some(LevelFilter::MoreSevereEqual(level)))
+        .map_err(|_| {
+            serde::de::Error::custom(
+                "invalid log_level: expected trace, debug, info, warn, error, critical, or off",
+            )
+        })
 }
 
 fn default_db_size() -> u64 {
@@ -300,7 +341,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.state_root_log_every, 1);
-        assert_eq!(cfg.log_level.as_deref(), Some("debug"));
+        assert_eq!(
+            cfg.log_level,
+            Some(LevelFilter::MoreSevereEqual(Level::Debug))
+        );
     }
 
     #[test]
@@ -310,6 +354,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.arena_wal_max_bytes, 1_048_576);
+    }
+
+    #[test]
+    fn log_level_accepts_severities_and_off_and_rejects_typos() {
+        let mut config = serde_json::json!({
+            "producer_name": "pulse",
+            "producer_key": PrivateKey::random().to_string(),
+        });
+        for (value, expected) in [
+            ("DEBUG", LevelFilter::MoreSevereEqual(Level::Debug)),
+            ("warn", LevelFilter::MoreSevereEqual(Level::Warn)),
+            ("off", LevelFilter::Off),
+        ] {
+            config["log_level"] = value.into();
+            let parsed = NodeConfig::from_bytes(&serde_json::to_vec(&config).unwrap()).unwrap();
+            assert_eq!(parsed.log_level, Some(expected));
+        }
+        config["log_level"] = "verbose".into();
+        let error = NodeConfig::from_bytes(&serde_json::to_vec(&config).unwrap()).unwrap_err();
+        assert!(error.to_string().contains("invalid log_level"));
+        assert!(!error.to_string().contains("producer_key"));
     }
 
     #[test]

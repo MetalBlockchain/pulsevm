@@ -5,6 +5,7 @@ use pulsevm_core::{
     ChainError,
     Name,
     config::{
+        NodeConfig,
         PLUGIN_VERSION,
         VERSION,
     },
@@ -350,9 +351,21 @@ mod engine_event_tests {
     }
 }
 
+/// The level to run at once the chain config is read: the config's `log_level`
+/// when it sets one, else `PULSEVM_LOG_LEVEL`, else info.
+fn resolve_log_level(
+    configured: Option<spdlog::LevelFilter>,
+    env: Option<&str>,
+) -> spdlog::LevelFilter {
+    configured.unwrap_or_else(|| log_level_filter(env))
+}
+
 #[cfg(test)]
 mod log_level_tests {
-    use super::log_level_filter;
+    use super::{
+        log_level_filter,
+        resolve_log_level,
+    };
     use spdlog::{
         Level,
         LevelFilter,
@@ -376,6 +389,20 @@ mod log_level_tests {
         assert_eq!(
             log_level_filter(Some("warn")),
             LevelFilter::MoreSevereEqual(Level::Warn)
+        );
+    }
+
+    #[test]
+    fn the_chain_config_beats_the_environment() {
+        let warn = LevelFilter::MoreSevereEqual(Level::Warn);
+        assert_eq!(resolve_log_level(Some(warn), Some("debug")), warn);
+        assert_eq!(
+            resolve_log_level(None, Some("debug")),
+            LevelFilter::MoreSevereEqual(Level::Debug)
+        );
+        assert_eq!(
+            resolve_log_level(None, None),
+            LevelFilter::MoreSevereEqual(Level::Info)
         );
     }
 }
@@ -795,12 +822,12 @@ impl Vm for VirtualMachine {
             .map_err(|_| Status::invalid_argument("invalid chain id"))?;
         // MetalGo starts the plugin with a minimal environment, so the log level
         // an operator wants arrives in the chain config, not as a variable.
-        if let Some(level) = serde_json::from_slice::<serde_json::Value>(&config_bytes)
-            .ok()
-            .and_then(|config| config.get("log_level")?.as_str().map(str::to_owned))
-        {
-            spdlog::default_logger().set_level_filter(log_level_filter(Some(&level)));
-        }
+        let node_config = NodeConfig::from_bytes(&config_bytes)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        spdlog::default_logger().set_level_filter(resolve_log_level(
+            node_config.log_level,
+            std::env::var("PULSEVM_LOG_LEVEL").ok().as_deref(),
+        ));
         let summaries_dir = std::path::Path::new(&db_path).join("summaries");
         validate_dead_chain_shutdown_setting(&config_bytes).map_err(Status::invalid_argument)?;
         let controller = self.controller.clone();
@@ -1234,6 +1261,10 @@ impl Vm for VirtualMachine {
             return Err(Status::internal(format!("could not accept block: {}", e)));
         }
         let accepted_block = controller.last_accepted_block().clone();
+        // Publish inclusion status before releasing the controller lock. This
+        // keeps RPC readers from observing accepted state while the transaction
+        // status cache still says the now-removed transactions are unknown.
+        self.rpc_service.note_accepted_block(&accepted_block);
         // At a summary height, copy the state out now, under the lock already held
         // (about a second at mainnet size, on every validator at the same block), and
         // build the summary after both locks are released.
@@ -1249,7 +1280,6 @@ impl Vm for VirtualMachine {
         };
         drop(mempool);
         drop(controller);
-        self.rpc_service.note_accepted_block(&accepted_block);
         debug!(
             "block accepted with id {}, returning from block_accept",
             block_id
@@ -1982,6 +2012,36 @@ impl Http for VirtualMachine {
             body: resp.into_bytes(),
         }))
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn initialize_applies_the_chain_config_log_level() -> Result<(), Box<dyn std::error::Error>> {
+    let base_config = serde_json::json!({
+        "producer_name": "pulse",
+        "producer_key": pulsevm_core::crypto::PrivateKey::random().to_string(),
+        "db_size": 64 * 1024 * 1024,
+    });
+    for level in [Some("debug"), None] {
+        let mut config = base_config.clone();
+        if let Some(value) = level {
+            config["log_level"] = value.into();
+        }
+        let dir = tempfile::tempdir()?;
+        let vm = VirtualMachine::new("127.0.0.1:1234".parse()?)?;
+        vm.initialize(Request::new(vm::InitializeRequest {
+            chain_id: vec![0; 32],
+            chain_data_dir: dir.path().display().to_string(),
+            config_bytes: serde_json::to_vec(&config)?,
+            genesis_bytes: include_bytes!("../../../genesis.json").to_vec(),
+            ..Default::default()
+        }))
+        .await?;
+        let logger = spdlog::default_logger();
+        assert_eq!(logger.should_log(spdlog::Level::Debug), level.is_some());
+        assert!(logger.should_log(spdlog::Level::Info));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
