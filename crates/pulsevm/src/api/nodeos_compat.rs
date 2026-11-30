@@ -1,3 +1,4 @@
+use jsonrpsee::types::ErrorObjectOwned;
 use pulsevm_core::{
     Name,
     crypto::Signature,
@@ -27,7 +28,15 @@ use tonic::{
     Status,
 };
 
-use crate::chain::RpcService;
+use crate::{
+    api::leap_error::{
+        INVALID_HTTP_REQUEST,
+        LeapError,
+        PACKED_TRANSACTION_TYPE,
+        TRANSACTION_EXCEPTION,
+    },
+    chain::RpcService,
+};
 
 /// Largest request body any route accepts: a pushed transaction, which is hex
 /// of up to `MAX_UNCOMPRESSED_PACKED_TRX_SIZE` bytes (two characters per byte)
@@ -119,7 +128,7 @@ pub async fn handle_nodeos_request(
         "get_transaction_status" => handle_get_transaction_status(rpc_service, body).await,
         "get_required_keys" => handle_get_required_keys(rpc_service, body).await,
         "push_transaction" | "send_transaction" => handle_push_transaction(rpc_service, body).await,
-        _ => (404, error_body("Not found", "unknown_method")),
+        _ => (404, error_body(404, "Not found", "unknown_method")),
     };
 
     Ok(Response::new(http::HandleSimpleHttpResponse {
@@ -153,9 +162,9 @@ fn extract_method(url: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-fn error_body(message: &str, error_name: &str) -> String {
+fn error_body(status: i32, message: &str, error_name: &str) -> String {
     json!({
-        "code": 500,
+        "code": status,
         "message": message,
         "error": {
             "code": 0,
@@ -172,48 +181,134 @@ fn error_body(message: &str, error_name: &str) -> String {
     .to_string()
 }
 
-fn get_error_message(e: &jsonrpsee::types::ErrorObjectOwned) -> &str {
-    e.message()
+/// nodeos's answer to a body it cannot parse into the route's parameters:
+/// 400, `invalid_http_request`. The old shape carried a body `code` of 500
+/// next to an HTTP 400, which clients reading the body saw as a node fault.
+fn invalid_request() -> (i32, String) {
+    (
+        INVALID_HTTP_REQUEST.http,
+        INVALID_HTTP_REQUEST.body("Unable to parse valid input from POST body"),
+    )
+}
+
+/// A service error as an HTTP answer: the typed nodeos exception it carries,
+/// or a plain 500 for an untyped fault.
+fn rpc_failure(e: &ErrorObjectOwned) -> (i32, String) {
+    match LeapError::from_rpc(e) {
+        Some(typed) => (typed.http, typed.body(e.message())),
+        None => (500, error_body(500, e.message(), "internal_error")),
+    }
+}
+
+/// Like [`rpc_failure`] for the transaction routes, where an untyped failure
+/// is still a `transaction_exception` as far as a broadcaster is concerned.
+fn transaction_failure(e: &ErrorObjectOwned) -> (i32, String) {
+    match LeapError::from_rpc(e) {
+        Some(typed) => (typed.http, typed.body(e.message())),
+        None => (
+            TRANSACTION_EXCEPTION.http,
+            TRANSACTION_EXCEPTION.body(e.message()),
+        ),
+    }
+}
+
+/// The `get_info` fields nodeos declares as `uint64_t`.
+const FC_UINT64_INFO_FIELDS: &[&str] = &[
+    "virtual_block_cpu_limit",
+    "virtual_block_net_limit",
+    "block_cpu_limit",
+    "block_net_limit",
+    "total_cpu_weight",
+    "total_net_weight",
+];
+
+/// fc writes a uint64 above `u32::MAX` as a JSON string (so JavaScript clients
+/// do not round it) and a smaller one as a number. Mirror that for `fields`, so
+/// a client sees the same type nodeos would send. The JSON-RPC route keeps plain
+/// numbers because its typed Rust client deserializes them as `u64`.
+fn stringify_wide_uint64(value: &mut Value, fields: &[&str]) {
+    for field in fields {
+        if let Some(number) = value.get(*field).and_then(Value::as_u64)
+            && number > u64::from(u32::MAX)
+        {
+            value[*field] = Value::String(number.to_string());
+        }
+    }
 }
 
 async fn handle_get_info(rpc_service: &RpcService) -> (i32, String) {
     match rpc_service.get_info_compat().await {
-        Ok(info) => (200, serde_json::to_value(info).unwrap().to_string()),
-        Err(e) => (500, error_body(get_error_message(&e), "internal_error")),
+        Ok(info) => {
+            let mut info = serde_json::to_value(info).unwrap();
+            stringify_wide_uint64(&mut info, FC_UINT64_INFO_FIELDS);
+            (200, info.to_string())
+        }
+        Err(e) => rpc_failure(&e),
+    }
+}
+
+/// Rewrite the K1 keys in `permissions[].required_auth.keys[]` to the legacy
+/// `EOS...` spelling nodeos prints. Done here, on the HTTP route only: the
+/// database layer's output is pinned against frozen reference fixtures and the
+/// JSON-RPC clients read the modern form.
+fn legacy_permission_keys(account: &mut Value) {
+    let Some(permissions) = account.get_mut("permissions").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for permission in permissions {
+        let Some(keys) = permission
+            .pointer_mut("/required_auth/keys")
+            .and_then(Value::as_array_mut)
+        else {
+            continue;
+        };
+        for entry in keys {
+            let legacy = entry
+                .get("key")
+                .and_then(Value::as_str)
+                .and_then(|key| AuthorityPublicKey::from_string(key).ok())
+                .map(|key| key.to_legacy_string());
+            if let Some(legacy) = legacy {
+                entry["key"] = Value::String(legacy);
+            }
+        }
     }
 }
 
 async fn handle_get_account(rpc_service: &RpcService, body: &str) -> (i32, String) {
     let req: AccountRequest = match serde_json::from_str(body) {
         Ok(r) => r,
-        Err(_) => return (400, error_body("Invalid JSON", "parse_error")),
+        Err(_) => return invalid_request(),
     };
 
     match rpc_service
         .get_account_compat(req.account_name, req.expected_core_symbol)
         .await
     {
-        Ok(account_info) => (200, account_info.to_string()),
-        Err(e) => (500, error_body(get_error_message(&e), "internal_error")),
+        Ok(mut account_info) => {
+            legacy_permission_keys(&mut account_info);
+            (200, account_info.to_string())
+        }
+        Err(e) => rpc_failure(&e),
     }
 }
 
 async fn handle_get_block(rpc_service: &RpcService, body: &str) -> (i32, String) {
     let req: BlockRequest = match serde_json::from_str(body) {
         Ok(r) => r,
-        Err(_) => return (400, error_body("Invalid JSON", "parse_error")),
+        Err(_) => return invalid_request(),
     };
 
     match rpc_service.get_block_compat(req.block_num_or_id.0).await {
         Ok(block) => (200, serde_json::to_value(block).unwrap().to_string()),
-        Err(e) => (500, error_body(get_error_message(&e), "internal_error")),
+        Err(e) => rpc_failure(&e),
     }
 }
 
 async fn handle_get_block_info(rpc_service: &RpcService, body: &str) -> (i32, String) {
     let req: BlockInfoRequest = match serde_json::from_str(body) {
         Ok(r) => r,
-        Err(_) => return (400, error_body("Invalid JSON", "parse_error")),
+        Err(_) => return invalid_request(),
     };
 
     let block = match rpc_service
@@ -221,23 +316,28 @@ async fn handle_get_block_info(rpc_service: &RpcService, body: &str) -> (i32, St
         .await
     {
         Ok(b) => b,
-        Err(e) => return (500, error_body(get_error_message(&e), "internal_error")),
+        Err(e) => return rpc_failure(&e),
     };
 
     let block_id = match block.id() {
         Ok(id) => id,
-        Err(_) => return (500, error_body("Failed to get block ID", "internal_error")),
+        Err(_) => {
+            return (
+                500,
+                error_body(500, "Failed to get block ID", "internal_error"),
+            );
+        }
     };
 
-    let ref_block_prefix_bytes: [u8; 4] = match block_id.as_bytes()[8..12].try_into() {
-        Ok(b) => b,
-        Err(_) => return (500, error_body("Invalid block ID", "internal_error")),
+    let ref_block_prefix = match block.signed_block_header.header.ref_block_prefix() {
+        Ok(prefix) => prefix,
+        Err(_) => return (500, error_body(500, "Invalid block ID", "internal_error")),
     };
-    let ref_block_prefix = u32::from_le_bytes(ref_block_prefix_bytes);
 
-    let producer = &block.signed_block_header.header.producer;
-    let transaction_mroot = &block.signed_block_header.header.transaction_mroot;
-    let action_mroot = &block.signed_block_header.header.action_mroot;
+    let header = &block.signed_block_header.header;
+    let producer = &header.producer;
+    let transaction_mroot = &header.transaction_mroot;
+    let action_mroot = &header.action_mroot;
 
     let block_info = json!({
         "block_num": req.block_num,
@@ -249,8 +349,11 @@ async fn handle_get_block_info(rpc_service: &RpcService, body: &str) -> (i32, St
         "previous": block.previous_id().to_string(),
         "transaction_mroot": transaction_mroot.to_string(),
         "action_mroot": action_mroot.to_string(),
-        "schedule_version": 0,
-        "producer_signature": "SIG_K1_",
+        "schedule_version": header.schedule_version,
+        // Blocks carry the producer's real signature (the genesis block holds
+        // the all-zero default, which still encodes as a valid SIG_K1_ string).
+        // A hardcoded empty "SIG_K1_" fails WharfKit's checksum decode.
+        "producer_signature": block.signed_block_header.signature.to_string(),
         "ref_block_prefix": ref_block_prefix,
         "header_extensions": [],
         "new_producers": Value::Null,
@@ -262,18 +365,19 @@ async fn handle_get_block_info(rpc_service: &RpcService, body: &str) -> (i32, St
 async fn handle_get_abi(rpc_service: &RpcService, body: &str) -> (i32, String) {
     let req: AccountRequest = match serde_json::from_str(body) {
         Ok(r) => r,
-        Err(_) => return (400, error_body("Invalid JSON", "parse_error")),
+        Err(_) => return invalid_request(),
     };
 
     let abi = match rpc_service.get_abi_compat(req.account_name).await {
         Ok(a) => a,
-        Err(e) => return (500, error_body(get_error_message(&e), "internal_error")),
+        Err(e) => return rpc_failure(&e),
     };
 
-    let response = json!({
-        "account_name": req.account_name.to_string(),
-        "abi": abi
-    });
+    let mut response = json!({ "account_name": req.account_name.to_string() });
+    // An account with no ABI answers 200 without the field, as nodeos does.
+    if let Some(abi) = abi {
+        response["abi"] = json!(abi);
+    }
 
     (200, response.to_string())
 }
@@ -281,12 +385,12 @@ async fn handle_get_abi(rpc_service: &RpcService, body: &str) -> (i32, String) {
 async fn handle_get_raw_abi(rpc_service: &RpcService, body: &str) -> (i32, String) {
     let req: AccountRequest = match serde_json::from_str(body) {
         Ok(r) => r,
-        Err(_) => return (400, error_body("Invalid JSON", "parse_error")),
+        Err(_) => return invalid_request(),
     };
 
     let raw_abi = match rpc_service.get_raw_abi_compat(req.account_name).await {
         Ok(a) => a,
-        Err(e) => return (500, error_body(get_error_message(&e), "internal_error")),
+        Err(e) => return rpc_failure(&e),
     };
 
     (200, serde_json::to_value(raw_abi).unwrap().to_string())
@@ -295,7 +399,7 @@ async fn handle_get_raw_abi(rpc_service: &RpcService, body: &str) -> (i32, Strin
 async fn handle_get_table_rows(rpc_service: &RpcService, body: &str) -> (i32, String) {
     let req: TableRowsRequest = match serde_json::from_str(body) {
         Ok(r) => r,
-        Err(_) => return (400, error_body("Invalid JSON", "parse_error")),
+        Err(_) => return invalid_request(),
     };
 
     let key_type = req.key_type.unwrap_or_default();
@@ -325,7 +429,7 @@ async fn handle_get_table_rows(rpc_service: &RpcService, body: &str) -> (i32, St
         .await
     {
         Ok(r) => r,
-        Err(e) => return (500, error_body(get_error_message(&e), "internal_error")),
+        Err(e) => return rpc_failure(&e),
     };
 
     (200, rows.to_string())
@@ -334,13 +438,13 @@ async fn handle_get_table_rows(rpc_service: &RpcService, body: &str) -> (i32, St
 async fn handle_get_table_by_scope(rpc_service: &RpcService, body: &str) -> (i32, String) {
     let req: TableByScopeRequest = match serde_json::from_str(body) {
         Ok(r) => r,
-        Err(_) => return (400, error_body("Invalid JSON", "parse_error")),
+        Err(_) => return invalid_request(),
     };
 
     let tables = match rpc_service
         .get_table_by_scope_compat(
-            req.code,
-            req.table,
+            req.code.unwrap_or_default(),
+            req.table.unwrap_or_default(),
             req.lower_bound.filter(|s| !s.0.is_empty()),
             req.upper_bound.filter(|s| !s.0.is_empty()),
             req.limit.and_then(|l| {
@@ -355,7 +459,7 @@ async fn handle_get_table_by_scope(rpc_service: &RpcService, body: &str) -> (i32
         .await
     {
         Ok(t) => t,
-        Err(e) => return (500, error_body(get_error_message(&e), "internal_error")),
+        Err(e) => return rpc_failure(&e),
     };
 
     (200, tables.to_string())
@@ -364,7 +468,7 @@ async fn handle_get_table_by_scope(rpc_service: &RpcService, body: &str) -> (i32
 async fn handle_get_currency_balance(rpc_service: &RpcService, body: &str) -> (i32, String) {
     let req: CurrencyBalanceRequest = match serde_json::from_str(body) {
         Ok(r) => r,
-        Err(_) => return (400, error_body("Invalid JSON", "parse_error")),
+        Err(_) => return invalid_request(),
     };
 
     let balance = match rpc_service
@@ -372,7 +476,7 @@ async fn handle_get_currency_balance(rpc_service: &RpcService, body: &str) -> (i
         .await
     {
         Ok(b) => b,
-        Err(e) => return (500, error_body(get_error_message(&e), "internal_error")),
+        Err(e) => return rpc_failure(&e),
     };
 
     (200, balance.to_string())
@@ -381,7 +485,7 @@ async fn handle_get_currency_balance(rpc_service: &RpcService, body: &str) -> (i
 async fn handle_get_currency_stats(rpc_service: &RpcService, body: &str) -> (i32, String) {
     let req: CurrencyStatsRequest = match serde_json::from_str(body) {
         Ok(r) => r,
-        Err(_) => return (400, error_body("Invalid JSON", "parse_error")),
+        Err(_) => return invalid_request(),
     };
 
     let stats = match rpc_service
@@ -389,7 +493,7 @@ async fn handle_get_currency_stats(rpc_service: &RpcService, body: &str) -> (i32
         .await
     {
         Ok(s) => s,
-        Err(e) => return (500, error_body(get_error_message(&e), "internal_error")),
+        Err(e) => return rpc_failure(&e),
     };
 
     (200, stats.to_string())
@@ -398,21 +502,45 @@ async fn handle_get_currency_stats(rpc_service: &RpcService, body: &str) -> (i32
 async fn handle_get_code_hash(rpc_service: &RpcService, body: &str) -> (i32, String) {
     let req: AccountRequest = match serde_json::from_str(body) {
         Ok(r) => r,
-        Err(_) => return (400, error_body("Invalid JSON", "parse_error")),
+        Err(_) => return invalid_request(),
     };
 
     let code_hash = match rpc_service.get_code_hash_compat(req.account_name).await {
         Ok(c) => c,
-        Err(e) => return (500, error_body(get_error_message(&e), "internal_error")),
+        Err(e) => return rpc_failure(&e),
     };
 
     (200, serde_json::to_value(code_hash).unwrap().to_string())
 }
 
+/// eosjs always sends a transaction's expiration with milliseconds
+/// (`"2026-11-28T08:00:00.000"`). nodeos reads the fraction and a
+/// `time_point_sec` drops it; the strict `time_point_sec` parser the rest of the
+/// node uses rejects it, so the fraction is cut off here, at the request
+/// boundary, and nothing else about the parser loosens. A malformed fraction is
+/// left alone and fails in that parser.
+fn truncate_expiration_fraction(request: &mut Value) {
+    let Some(Value::String(expiration)) = request.pointer_mut("/transaction/expiration") else {
+        return;
+    };
+    let Some((whole, fraction)) = expiration.split_once('.') else {
+        return;
+    };
+    let digits = fraction.strip_suffix('Z').unwrap_or(fraction);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        *expiration = whole.to_owned();
+    }
+}
+
 async fn handle_get_required_keys(rpc_service: &RpcService, body: &str) -> (i32, String) {
-    let req: RequiredKeysRequest = match serde_json::from_str(body) {
+    let mut request: Value = match serde_json::from_str(body) {
         Ok(r) => r,
-        Err(_) => return (400, error_body("Invalid JSON", "parse_error")),
+        Err(_) => return invalid_request(),
+    };
+    truncate_expiration_fraction(&mut request);
+    let req: RequiredKeysRequest = match serde_json::from_value(request) {
+        Ok(r) => r,
+        Err(_) => return invalid_request(),
     };
 
     let keys = match rpc_service
@@ -420,9 +548,12 @@ async fn handle_get_required_keys(rpc_service: &RpcService, body: &str) -> (i32,
         .await
     {
         Ok(k) => k,
-        Err(e) => return (500, error_body(get_error_message(&e), "internal_error")),
+        Err(e) => return rpc_failure(&e),
     };
 
+    // nodeos prints K1 keys in the legacy EOS spelling; wallets and exchanges
+    // compare these strings with the ones they hold, verbatim.
+    let keys: Vec<String> = keys.iter().map(|key| key.to_legacy_string()).collect();
     let response = json!({
         "required_keys": keys
     });
@@ -433,12 +564,27 @@ async fn handle_get_required_keys(rpc_service: &RpcService, body: &str) -> (i32,
 async fn handle_push_transaction(rpc_service: &RpcService, body: &str) -> (i32, String) {
     let req: PushTransactionRequest = match serde_json::from_str(body) {
         Ok(r) => r,
-        Err(_) => return (400, error_body("Invalid JSON", "parse_error")),
+        Err(_) => return invalid_request(),
     };
+
+    // A signature that does not parse is a bad packed transaction (500
+    // packed_transaction_type_exception in nodeos), not an unreadable request.
+    let mut signatures = Vec::with_capacity(req.signatures.len());
+    for text in &req.signatures {
+        match text.parse::<Signature>() {
+            Ok(signature) => signatures.push(signature),
+            Err(error) => {
+                return (
+                    PACKED_TRANSACTION_TYPE.http,
+                    PACKED_TRANSACTION_TYPE.body(&error.to_string()),
+                );
+            }
+        }
+    }
 
     let result = match rpc_service
         .issue_tx_compat(
-            req.signatures,
+            signatures,
             req.compression,
             req.packed_context_free_data,
             req.packed_trx,
@@ -446,7 +592,7 @@ async fn handle_push_transaction(rpc_service: &RpcService, body: &str) -> (i32, 
         .await
     {
         Ok(r) => r,
-        Err(e) => return (500, error_body(get_error_message(&e), "transaction_error")),
+        Err(e) => return transaction_failure(&e),
     };
 
     let response = json!({
@@ -460,14 +606,14 @@ async fn handle_push_transaction(rpc_service: &RpcService, body: &str) -> (i32, 
 async fn handle_get_transaction_status(rpc_service: &RpcService, body: &str) -> (i32, String) {
     let req: TransactionStatusRequest = match serde_json::from_str(body) {
         Ok(r) => r,
-        Err(_) => return (400, error_body("Invalid JSON", "parse_error")),
+        Err(_) => return invalid_request(),
     };
     match rpc_service.get_transaction_status_compat(req.tx_id).await {
         Ok(status) => (
             200,
             serde_json::to_string(&status).unwrap_or_else(|_| "{}".into()),
         ),
-        Err(error) => (500, error_body(get_error_message(&error), "internal_error")),
+        Err(error) => rpc_failure(&error),
     }
 }
 
@@ -534,8 +680,12 @@ struct TableRowsRequest {
 
 #[derive(serde::Deserialize)]
 struct TableByScopeRequest {
-    code: Name,
-    table: Name,
+    // nodeos treats both as optional filters: an omitted `code` or `table`
+    // matches nothing in particular and the answer is an (often empty) page.
+    #[serde(default)]
+    code: Option<Name>,
+    #[serde(default)]
+    table: Option<Name>,
     #[serde(default)]
     lower_bound: Option<StringFlex>,
     #[serde(default)]
@@ -569,7 +719,8 @@ struct RequiredKeysRequest {
 
 #[derive(serde::Deserialize)]
 struct PushTransactionRequest {
-    signatures: Vec<Signature>,
+    /// Kept as text so a malformed signature can be reported as nodeos does.
+    signatures: Vec<String>,
     #[serde(default = "default_compression")]
     compression: TransactionCompression,
     #[serde(default)]
@@ -657,6 +808,29 @@ mod tests {
         // A maximal legitimate transaction must fit under the submission limit.
         assert!(MAX_SUBMIT_BODY_BYTES > 2 * pulsevm_constants::MAX_UNCOMPRESSED_PACKED_TRX_SIZE);
         assert!(MAX_QUERY_BODY_BYTES < MAX_SUBMIT_BODY_BYTES);
+    }
+
+    #[test]
+    fn wide_uint64_info_fields_become_strings_like_fc_and_small_ones_stay_numbers() {
+        let mut info = json!({
+            "total_cpu_weight": 10_000_000_002_005u64,
+            "total_net_weight": u64::from(u32::MAX),
+            "block_cpu_limit": 3_000_000_000u64,
+            "block_net_limit": 4_294_967_296u64,
+            "virtual_block_cpu_limit": 200_000_000u64,
+            "head_block_num": 5_000_000_000u64,
+        });
+
+        stringify_wide_uint64(&mut info, FC_UINT64_INFO_FIELDS);
+
+        assert_eq!(info["total_cpu_weight"], "10000000002005");
+        assert_eq!(info["block_net_limit"], "4294967296");
+        // 3e9 is below 2^32: nodeos sends it as a number.
+        assert_eq!(info["block_cpu_limit"], 3_000_000_000u64);
+        assert_eq!(info["total_net_weight"], u64::from(u32::MAX));
+        assert_eq!(info["virtual_block_cpu_limit"], 200_000_000u64);
+        // Only the declared uint64 fields are touched.
+        assert_eq!(info["head_block_num"], 5_000_000_000u64);
     }
 
     #[test]
@@ -784,6 +958,35 @@ mod tests {
         assert_eq!(req.upper_bound.unwrap().0, "");
         assert_eq!(req.limit, Some(25));
         assert_eq!(req.reverse, Some(true));
+    }
+
+    #[test]
+    fn required_keys_expiration_fraction_is_truncated_only_when_well_formed() {
+        let expiration = |text: &str| {
+            let mut request = json!({"transaction": {"expiration": text}});
+            truncate_expiration_fraction(&mut request);
+            request["transaction"]["expiration"].clone()
+        };
+        for (sent, expected) in [
+            ("2026-11-28T08:00:00.000", "2026-11-28T08:00:00"),
+            ("2026-11-28T08:00:00.999Z", "2026-11-28T08:00:00"),
+            ("2026-11-28T08:00:00.5", "2026-11-28T08:00:00"),
+            // Whole seconds and malformed fractions are left for the strict
+            // parser to accept or reject.
+            ("2026-11-28T08:00:00", "2026-11-28T08:00:00"),
+            ("2026-11-28T08:00:00Z", "2026-11-28T08:00:00Z"),
+            ("2026-11-28T08:00:00.", "2026-11-28T08:00:00."),
+            ("2026-11-28T08:00:00.x", "2026-11-28T08:00:00.x"),
+        ] {
+            assert_eq!(expiration(sent), expected, "{sent}");
+        }
+        // A missing or non-string expiration is not this function's business.
+        let mut absent = json!({"transaction": {}});
+        truncate_expiration_fraction(&mut absent);
+        assert_eq!(absent, json!({"transaction": {}}));
+        let mut numeric = json!({"transaction": {"expiration": 5}});
+        truncate_expiration_fraction(&mut numeric);
+        assert_eq!(numeric, json!({"transaction": {"expiration": 5}}));
     }
 
     #[test]

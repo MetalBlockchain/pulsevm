@@ -68,6 +68,16 @@ use crate::{
         GetTransactionStatusResponse,
         IssueTxResponse,
         TransactionStatus,
+        leap_error::{
+            ACCOUNT_QUERY,
+            EXPIRED_TX,
+            PACKED_TRANSACTION_TYPE,
+            TRANSACTION_EXCEPTION,
+            TX_DUPLICATE,
+            TX_EXP_TOO_FAR,
+            UNKNOWN_BLOCK,
+            UNSATISFIED_AUTHORIZATION,
+        },
     },
     chain::{
         GossipType,
@@ -202,6 +212,44 @@ pub struct RpcService {
     transaction_statuses: Arc<StdRwLock<TransactionStatusStore>>,
 }
 
+/// Give a transaction-path failure the nodeos exception type clients branch
+/// on. The classification keys on the variant and, for the few admission
+/// rules that share `TransactionError`, on the message the rule raises (the
+/// service tests drive each one through real admission). Anything unclassified
+/// stays an untyped error rather than being reported as the client's fault.
+pub(crate) fn admission_error(error: ChainError) -> ErrorObjectOwned {
+    let typed = match &error {
+        ChainError::AuthorizationError(_) => Some(&UNSATISFIED_AUTHORIZATION),
+        ChainError::SerializationError(_) => Some(&PACKED_TRANSACTION_TYPE),
+        ChainError::TransactionError(message) if message.starts_with("transaction expired") => {
+            Some(&EXPIRED_TX)
+        }
+        ChainError::TransactionError(message)
+            if message.starts_with("transaction has too long lifetime") =>
+        {
+            Some(&TX_EXP_TOO_FAR)
+        }
+        ChainError::TransactionError(_) => Some(&TRANSACTION_EXCEPTION),
+        ChainError::DatabaseError(message) if message == "duplicate tx" => Some(&TX_DUPLICATE),
+        _ => None,
+    };
+    match typed {
+        Some(typed) => typed.rpc_error(error.to_string()),
+        None => error.into(),
+    }
+}
+
+/// A lookup against an account that does not exist. nodeos answers these with a
+/// 400 account_query_exception; an untyped error is a 500 that wallets and
+/// exchanges read as a node fault.
+fn require_account(db: &pulsevm_core::Database, account: Name) -> Result<(), ErrorObjectOwned> {
+    if db.is_account(account.as_u64())? {
+        Ok(())
+    } else {
+        Err(ACCOUNT_QUERY.rpc_error(format!("Fail to retrieve account for {account}")))
+    }
+}
+
 const MAX_TRACKED_TRANSACTION_STATUSES: usize = 10_000;
 const MAX_TRACKED_TRANSACTION_ERROR_BYTES: usize = 1_024;
 
@@ -244,8 +292,23 @@ struct TransactionStatusStore {
 }
 
 impl TransactionStatusStore {
+    /// Whether `id` is already recorded as included in a block.
+    fn is_included(&self, id: &Id) -> bool {
+        self.entries
+            .get(id)
+            .is_some_and(|status| status.status == TransactionStatus::Included)
+    }
+
     fn insert(&mut self, status: GetTransactionStatusResponse) {
         let id = status.tx_id.clone();
+        // A transaction that made it into a block stays included. A second
+        // copy of it (a resubmission that was admitted before the first was
+        // accepted) fails later as a duplicate, and recording that failure
+        // told the sender their transaction had not executed when it had. A
+        // new inclusion still replaces an old one, as when a reorg moves it.
+        if status.status != TransactionStatus::Included && self.is_included(&id) {
+            return;
+        }
         if !self.entries.contains_key(&id) {
             self.order.push_back(id.clone());
         }
@@ -708,21 +771,13 @@ impl RpcServer for RpcService {
     }
 
     async fn get_abi(&self, account_name: Name) -> Result<AbiDefinition, ErrorObjectOwned> {
-        let controller = self.controller.read().await;
-        let db = controller.database();
-        let abi_bytes = db
-            .arena_account_abi_bytes(account_name.as_u64())
-            .ok_or_else(|| {
-                ErrorObjectOwned::owned(
-                    404,
-                    "account_error",
-                    Some(format!("account {} not found", account_name)),
-                )
-            })?;
-        let abi = AbiDefinition::read(abi_bytes.as_slice(), &mut 0).map_err(|e| {
-            ErrorObjectOwned::owned(400, "abi_error", Some(format!("failed to read ABI: {}", e)))
-        })?;
-        Ok(abi)
+        self.get_abi_if_set(account_name).await?.ok_or_else(|| {
+            ErrorObjectOwned::owned(
+                400,
+                "abi_error",
+                Some(format!("account {account_name} has no ABI")),
+            )
+        })
     }
 
     async fn get_account(
@@ -732,6 +787,11 @@ impl RpcServer for RpcService {
     ) -> Result<Value, ErrorObjectOwned> {
         let controller = self.controller.read().await;
         let db = controller.database();
+        if !db.is_account(name.as_u64())? {
+            return Err(ACCOUNT_QUERY.rpc_error(format!(
+                "unable to retrieve account info: account {name} does not exist"
+            )));
+        }
         let head_block_time = controller.last_accepted_block().timestamp().to_time_point();
         let head_block_num = controller.last_accepted_block().block_num();
         let subjective_cpu_bill = controller.subjective_cpu_bill(&name)?;
@@ -777,9 +837,8 @@ impl RpcServer for RpcService {
     ) -> Result<GetCodeHashResponse, ErrorObjectOwned> {
         let controller = self.controller.read().await;
         let db = controller.database();
-        let (code_hash, _vm_type, _vm_version) = db
-            .account_code_hash_vm(account_name.as_u64())
-            .map_err(|e| ErrorObjectOwned::owned(404, "account_error", Some(format!("{}", e))))?;
+        require_account(&db, account_name)?;
+        let (code_hash, _vm_type, _vm_version) = db.account_code_hash_vm(account_name.as_u64())?;
         Ok(GetCodeHashResponse {
             account_name,
             code_hash: Id::new(code_hash),
@@ -794,6 +853,7 @@ impl RpcServer for RpcService {
     ) -> Result<Value, ErrorObjectOwned> {
         let controller = self.controller.read().await;
         let db = controller.database();
+        require_account(&db, code)?;
         let response = match symbol {
             Some(s) => {
                 let balance_str = db
@@ -829,6 +889,7 @@ impl RpcServer for RpcService {
     ) -> Result<Value, ErrorObjectOwned> {
         let controller = self.controller.read().await;
         let database = controller.database();
+        require_account(&database, code)?;
         let response = database.get_currency_stats(code.as_u64(), symbol.as_str())?;
         let stats: Value = serde_json::from_str(&response).map_err(|e| {
             ErrorObjectOwned::owned(500, "serialization_error", Some(format!("{}", e)))
@@ -878,7 +939,7 @@ impl RpcServer for RpcService {
                 .to_owned(), // Mimic EOS here
             total_cpu_weight: db.get_total_cpu_weight()?,
             total_net_weight: db.get_total_net_weight()?,
-            earliest_available_block_num: 1,
+            earliest_available_block_num: controller.earliest_available_block_num(),
             last_irreversible_block_time: head_block.timestamp().clone(),
             pulsevm_build: crate::api::BuildInfo::current(),
         })
@@ -896,17 +957,15 @@ impl RpcServer for RpcService {
     async fn get_raw_abi(&self, account_name: Name) -> Result<GetRawABIResponse, ErrorObjectOwned> {
         let controller = self.controller.read().await;
         let db = controller.database();
+        require_account(&db, account_name)?;
         let abi_bytes = db
             .arena_account_abi_bytes(account_name.as_u64())
             .unwrap_or_default();
-        let (code_hash, _vm_type, _vm_version) = db
-            .account_code_hash_vm(account_name.as_u64())
-            .map_err(|e| ErrorObjectOwned::owned(404, "account_error", Some(format!("{}", e))))?;
+        let (code_hash, _vm_type, _vm_version) = db.account_code_hash_vm(account_name.as_u64())?;
 
-        let mut abi_hash = Digest::default();
-        if !abi_bytes.is_empty() {
-            abi_hash = Digest::hash(abi_bytes.as_slice());
-        }
+        // An account with no ABI hashes the empty string, as nodeos reports it,
+        // so clients that cache ABIs by hash see one stable "no ABI" value.
+        let abi_hash = Digest::hash(abi_bytes.as_slice());
 
         Ok(GetRawABIResponse {
             account_name,
@@ -929,11 +988,7 @@ impl RpcServer for RpcService {
             match block {
                 Some(b) => return Ok(b),
                 None => {
-                    return Err(ErrorObjectOwned::owned(
-                        404,
-                        "block_not_found",
-                        Some(format!("block {} not found", n)),
-                    ));
+                    return Err(UNKNOWN_BLOCK.rpc_error(format!("Could not find block: {n}")));
                 }
             }
         } else if let Ok(id) = Id::from_str(block_num_or_id.as_str()) {
@@ -942,11 +997,7 @@ impl RpcServer for RpcService {
             match block {
                 Some(b) => return Ok(b),
                 None => {
-                    return Err(ErrorObjectOwned::owned(
-                        404,
-                        "block_not_found",
-                        Some(format!("block {} not found", id)),
-                    ));
+                    return Err(UNKNOWN_BLOCK.rpc_error(format!("Could not find block: {id}")));
                 }
             }
         }
@@ -970,10 +1021,14 @@ impl RpcServer for RpcService {
             compression,
             packed_context_free_data,
             packed_trx,
-        )?;
+        )
+        .map_err(admission_error)?;
 
         // Validate and admit; only gossip a transaction we hadn't already seen.
-        let newly_added = self.admit_transaction(packed_trx.clone()).await?;
+        let newly_added = self
+            .admit_transaction(packed_trx.clone())
+            .await
+            .map_err(admission_error)?;
         if newly_added {
             let nm = self.network_manager.read().await;
             let gossipable_msg = Gossipable::new(GossipType::Transaction, packed_trx.clone())?;
@@ -1000,7 +1055,8 @@ impl RpcServer for RpcService {
             &trx,
             &candidate_keys,
             seconds(trx.header.delay_sec.into()),
-        )?;
+        )
+        .map_err(admission_error)?;
 
         Ok(required_keys)
     }
@@ -1050,6 +1106,7 @@ impl RpcServer for RpcService {
     ) -> Result<Value, ErrorObjectOwned> {
         let controller = self.controller.read().await;
         let db = controller.database();
+        require_account(&db, code)?;
         let response = db.get_table_rows(
             json.unwrap_or(false),
             code.as_u64(),
@@ -1095,11 +1152,37 @@ impl RpcService {
         <Self as RpcServer>::get_block(self, block_num_or_id).await
     }
 
+    /// `get_abi`: `None` for an account that exists but has no ABI, which
+    /// nodeos answers with a 200 that simply omits the `abi` field.
     pub async fn get_abi_compat(
         &self,
         account_name: Name,
-    ) -> Result<AbiDefinition, ErrorObjectOwned> {
-        <Self as RpcServer>::get_abi(self, account_name).await
+    ) -> Result<Option<AbiDefinition>, ErrorObjectOwned> {
+        self.get_abi_if_set(account_name).await
+    }
+
+    async fn get_abi_if_set(
+        &self,
+        account_name: Name,
+    ) -> Result<Option<AbiDefinition>, ErrorObjectOwned> {
+        let controller = self.controller.read().await;
+        let db = controller.database();
+        require_account(&db, account_name)?;
+        let abi_bytes = db
+            .arena_account_abi_bytes(account_name.as_u64())
+            .unwrap_or_default();
+        if abi_bytes.is_empty() {
+            return Ok(None);
+        }
+        AbiDefinition::read(abi_bytes.as_slice(), &mut 0)
+            .map(Some)
+            .map_err(|e| {
+                ErrorObjectOwned::owned(
+                    400,
+                    "abi_error",
+                    Some(format!("failed to read ABI: {}", e)),
+                )
+            })
     }
 
     pub async fn get_raw_abi_compat(
@@ -1334,6 +1417,43 @@ mod tests {
         .sign(signer, chain_id)
         .unwrap();
         PackedTransaction::from_signed_transaction(trx).unwrap()
+    }
+
+    // A signed transaction with one action on `contract`, authorized by
+    // pulse@active. The contract account need not exist: admission checks that.
+    fn action_tx(
+        contract: &str,
+        expiration: TimePointSec,
+        signer: &PrivateKey,
+        chain_id: &Id,
+    ) -> PackedTransaction {
+        let action = Action::new(
+            Name::from_str(contract).unwrap(),
+            Name::from_str("noop").unwrap(),
+            vec![],
+            vec![PermissionLevel::new(
+                Name::from_str("pulse").unwrap().as_u64(),
+                Name::from_str("active").unwrap().as_u64(),
+            )],
+        );
+        let trx = Transaction::new(
+            TransactionHeader::new(expiration, 0, 0, 0u32.into(), 0, 0u32.into()),
+            vec![],
+            vec![action],
+        )
+        .sign(signer, chain_id)
+        .unwrap();
+        PackedTransaction::from_signed_transaction(trx).unwrap()
+    }
+
+    fn push_body(packed: &PackedTransaction) -> String {
+        let json = serde_json::to_value(packed).unwrap();
+        serde_json::json!({
+            "signatures": json["signatures"],
+            "packed_context_free_data": json["packed_context_free_data"],
+            "packed_trx": json["packed_trx"]
+        })
+        .to_string()
     }
 
     fn service_with_genesis() -> (
@@ -2153,6 +2273,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_block_and_block_info_expose_tapos_signature_and_schedule_fields() {
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+
+        let (code, block) = nodeos_response(
+            &service,
+            "/v1/chain/get_block",
+            r#"{"block_num_or_id":"1"}"#,
+        )
+        .await;
+        assert_eq!(code, 200);
+        let (code, info) =
+            nodeos_response(&service, "/v1/chain/get_block_info", r#"{"block_num":1}"#).await;
+        assert_eq!(code, 200);
+
+        // get_block: the four fields eosjs/WharfKit read.
+        let id = block["id"].as_str().unwrap();
+        let id_bytes = hex::decode(id).unwrap();
+        let expected_prefix = u32::from_le_bytes(id_bytes[8..12].try_into().unwrap());
+        assert_eq!(block["ref_block_prefix"], expected_prefix);
+        assert_eq!(block["schedule_version"], 0);
+        assert!(block["new_producers"].is_null());
+        let signature = block["producer_signature"].as_str().unwrap();
+        assert!(
+            signature.parse::<pulsevm_core::crypto::Signature>().is_ok(),
+            "get_block signature must be well formed: {signature}"
+        );
+
+        // get_block_info agrees with get_block and never emits an empty-body
+        // signature, which WharfKit rejects with a checksum error.
+        assert_eq!(info["producer_signature"], block["producer_signature"]);
+        assert_ne!(info["producer_signature"], "SIG_K1_");
+        assert_eq!(info["ref_block_prefix"], block["ref_block_prefix"]);
+        assert_eq!(info["schedule_version"], block["schedule_version"]);
+    }
+
+    #[tokio::test]
     async fn nodeos_compat_accepts_nodeos_request_forms() {
         let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
 
@@ -2191,7 +2347,7 @@ mod tests {
             }"#,
         )
         .await;
-        assert_ne!(rows["error"]["name"], "parse_error", "{rows}");
+        assert_ne!(rows["error"]["name"], "invalid_http_request", "{rows}");
         assert_ne!(code, 400);
     }
 
@@ -2240,7 +2396,9 @@ mod tests {
         ] {
             let (code, body) = nodeos_response(&service, &format!("/v1/chain/{method}"), "{").await;
             assert_eq!(code, 400, "{method} should reject malformed JSON");
-            assert_eq!(body["error"]["name"], "parse_error");
+            // nodeos's shape, with a body code that agrees with the status.
+            assert_eq!(body["code"], 400, "{method}");
+            assert_eq!(body["error"]["name"], "invalid_http_request");
         }
 
         let (code, body) = nodeos_response(
@@ -2249,14 +2407,23 @@ mod tests {
             r#"{"account_name":"missing"}"#,
         )
         .await;
-        assert_eq!(code, 500);
-        assert_eq!(body["error"]["name"], "internal_error");
+        assert_eq!(code, 400);
+        assert_eq!(body["error"]["name"], "account_query_exception");
 
+        // Unknown accounts and blocks are the caller's 400, not a node fault.
         for (method, request) in [
             ("get_abi", r#"{"account_name":"missing"}"#),
             ("get_raw_abi", r#"{"account_name":"missing"}"#),
             ("get_code_hash", r#"{"account_name":"missing"}"#),
             ("get_block_info", r#"{"block_num":999999}"#),
+        ] {
+            let (code, body) =
+                nodeos_response(&service, &format!("/v1/chain/{method}"), request).await;
+            assert_eq!(code, 400, "{method} should be a client error");
+            assert!(body["error"]["what"].is_string());
+        }
+
+        for (method, request) in [
             ("get_block", r#"{"block_num_or_id":"not-a-block"}"#),
             ("push_transaction", r#"{"signatures":[],"packed_trx":""}"#),
         ] {
@@ -2377,6 +2544,487 @@ mod tests {
         assert!(store.expire_if_due(&id, 99).is_none());
         store.admit(id.clone(), 10);
         assert_eq!(store.entries[&id].status, TransactionStatus::Included);
+    }
+
+    fn assert_typed(code: i32, body: &serde_json::Value, http: i32, fc_code: i64, name: &str) {
+        assert_eq!(code, http, "{body}");
+        assert_eq!(body["code"], http, "{body}");
+        assert_eq!(body["error"]["code"], fc_code, "{body}");
+        assert_eq!(body["error"]["name"], name, "{body}");
+        assert!(body["error"]["what"].is_string(), "{body}");
+        assert!(body["error"]["details"][0]["message"].is_string(), "{body}");
+    }
+
+    // Build the next block from the mempool and accept it into the chain, so
+    // the block log, the dedupe table and the status cache all see it.
+    async fn build_and_accept(service: &RpcService, mempool: &Arc<RwLock<Mempool>>) -> SignedBlock {
+        let block = {
+            let mut controller = service.controller.write().await;
+            let mut mempool = mempool.write().await;
+            let block = controller.build_block(&mut mempool).await.unwrap();
+            controller
+                .accept_block(&block.id().unwrap(), &mut mempool)
+                .unwrap();
+            block
+        };
+        service.note_accepted_block(&block);
+        block
+    }
+
+    #[tokio::test]
+    async fn get_required_keys_accepts_eosjs_expiration_and_prints_legacy_keys() {
+        let (service, _mempool, genesis_key, _chain_id, _temp) = service_with_genesis();
+        let modern = genesis_key.get_public_key().to_string();
+        let request = |expiration: &str, keys: &[&str]| {
+            json!({
+                "transaction": {
+                    "expiration": expiration,
+                    "ref_block_num": 0,
+                    "ref_block_prefix": 0,
+                    "max_net_usage_words": 0,
+                    "max_cpu_usage_ms": 0,
+                    "delay_sec": 0,
+                    "context_free_actions": [],
+                    "actions": [{
+                        "account": "pulse",
+                        "name": "noop",
+                        "authorization": [{"actor": "pulse", "permission": "active"}],
+                        "data": ""
+                    }],
+                    "transaction_extensions": []
+                },
+                "available_keys": keys
+            })
+            .to_string()
+        };
+
+        // eosjs sends milliseconds; whole seconds must keep working too.
+        for expiration in ["2026-11-28T08:00:00.000", "2026-11-28T08:00:00"] {
+            let (code, body) = nodeos_response(
+                &service,
+                "/v1/chain/get_required_keys",
+                &request(expiration, &[&modern]),
+            )
+            .await;
+            assert_eq!(code, 200, "{expiration}: {body}");
+            let key = body["required_keys"][0].as_str().unwrap();
+            // nodeos prints K1 keys in the legacy spelling.
+            assert!(key.starts_with("EOS"), "{key}");
+            assert_eq!(
+                AuthorityPublicKey::from_string(key).unwrap().to_string(),
+                modern
+            );
+        }
+
+        // No usable key: nodeos answers 401 unsatisfied_authorization.
+        let (code, body) = nodeos_response(
+            &service,
+            "/v1/chain/get_required_keys",
+            &request("2026-11-28T08:00:00.000", &[]),
+        )
+        .await;
+        assert_typed(code, &body, 401, 3_090_003, "unsatisfied_authorization");
+        assert_eq!(body["message"], "UnAuthorized");
+    }
+
+    #[tokio::test]
+    async fn get_account_over_http_prints_permission_keys_in_the_legacy_spelling() {
+        let (service, _mempool, genesis_key, _chain_id, _temp) = service_with_genesis();
+        let modern = genesis_key.get_public_key().to_string();
+
+        let (code, account) = nodeos_response(
+            &service,
+            "/v1/chain/get_account",
+            r#"{"account_name":"pulse"}"#,
+        )
+        .await;
+
+        assert_eq!(code, 200);
+        let keys: Vec<&str> = account["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|p| p["required_auth"]["keys"].as_array().unwrap())
+            .map(|k| k["key"].as_str().unwrap())
+            .collect();
+        assert!(!keys.is_empty());
+        for key in keys {
+            assert!(key.starts_with("EOS"), "{key}");
+            assert_eq!(
+                AuthorityPublicKey::from_string(key).unwrap().to_string(),
+                modern
+            );
+        }
+        // The JSON-RPC route is untouched and still returns the modern form.
+        let rpc = service
+            .get_account(Name::from_str("pulse").unwrap(), None)
+            .await
+            .unwrap();
+        assert!(rpc.to_string().contains("PUB_K1_"));
+    }
+
+    #[tokio::test]
+    async fn push_transaction_failures_carry_nodeos_codes_and_statuses() {
+        let (service, _mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let push = |body: String| {
+            let service = service.clone();
+            async move { nodeos_response(&service, "/v1/chain/push_transaction", &body).await }
+        };
+
+        // Expired, and its contract does not exist: expiration is reported
+        // first, as nodeos does.
+        let expired = action_tx(
+            "nocontract",
+            TimePointSec::new(1_577_836_800),
+            &genesis_key,
+            &chain_id,
+        );
+        let (code, body) = push(push_body(&expired)).await;
+        assert_typed(code, &body, 500, 3_040_005, "expired_tx_exception");
+        assert_eq!(body["error"]["what"], "Expired Transaction");
+
+        // A live transaction on a missing contract is a generic transaction error.
+        let missing = action_tx(
+            "nocontract",
+            TimePointSec::maximum(),
+            &genesis_key,
+            &chain_id,
+        );
+        let (code, body) = push(push_body(&missing)).await;
+        assert_typed(code, &body, 500, 3_040_000, "transaction_exception");
+        assert!(
+            body["error"]["details"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("nocontract"),
+            "{body}"
+        );
+
+        // Signed by a key that cannot satisfy pulse@active.
+        let wrong_key = action_tx(
+            "pulse",
+            TimePointSec::maximum(),
+            &PrivateKey::random(),
+            &chain_id,
+        );
+        let (code, body) = push(push_body(&wrong_key)).await;
+        assert_typed(code, &body, 401, 3_090_003, "unsatisfied_authorization");
+
+        // A malformed signature or packed body is a packed_transaction_type
+        // exception, not a request-parse failure.
+        let valid = action_tx("pulse", TimePointSec::maximum(), &genesis_key, &chain_id);
+        let mut bad_signature: serde_json::Value =
+            serde_json::from_str(&push_body(&valid)).unwrap();
+        bad_signature["signatures"] = json!(["SIG_K1_notasignature"]);
+        let (code, body) = push(bad_signature.to_string()).await;
+        assert_typed(
+            code,
+            &body,
+            500,
+            3_010_010,
+            "packed_transaction_type_exception",
+        );
+
+        let (code, body) = push(
+            r#"{"signatures":[],"compression":0,"packed_context_free_data":"","packed_trx":"00"}"#
+                .to_string(),
+        )
+        .await;
+        assert_typed(
+            code,
+            &body,
+            500,
+            3_010_010,
+            "packed_transaction_type_exception",
+        );
+    }
+
+    #[tokio::test]
+    async fn resubmitting_an_included_transaction_is_a_409_tx_duplicate_and_keeps_its_status() {
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let packed = newaccount_tx(&genesis_key, &genesis_key, "dupe", &chain_id);
+        let body = push_body(&packed);
+        // Admit directly: a test node has no peers for push's gossip step.
+        service.admit_transaction(packed.clone()).await.unwrap();
+        let block = build_and_accept(&service, &mempool).await;
+        assert_eq!(block.transactions.len(), 1);
+
+        let (code, dup) = nodeos_response(&service, "/v1/chain/push_transaction", &body).await;
+
+        assert_typed(code, &dup, 409, 3_040_008, "tx_duplicate");
+        let (_, status) = nodeos_response(
+            &service,
+            "/v1/chain/get_transaction_status",
+            &json!({"tx_id": packed.id().to_string()}).to_string(),
+        )
+        .await;
+        assert_eq!(status["status"], "included", "{status}");
+        assert_eq!(status["block_num"], block.block_num());
+    }
+
+    #[tokio::test]
+    async fn a_failed_duplicate_never_downgrades_an_included_status() {
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let packed = newaccount_tx(&genesis_key, &genesis_key, "kept", &chain_id);
+        service.admit_transaction(packed.clone()).await.unwrap();
+        let block = build_and_accept(&service, &mempool).await;
+        let included = service
+            .get_transaction_status_compat(packed.id().clone())
+            .await
+            .unwrap();
+        assert_eq!(included.status, TransactionStatus::Included);
+
+        // The block builder reports a second copy of the same transaction as
+        // failed (it hits the dedupe row), and a late admission of that copy
+        // records Admitted. Neither may overwrite the inclusion.
+        service.remember_transaction_status(GetTransactionStatusResponse {
+            tx_id: packed.id().clone(),
+            status: TransactionStatus::ExecutionFailed,
+            block_num: None,
+            error: Some("duplicate".into()),
+        });
+        service
+            .transaction_statuses
+            .write()
+            .unwrap()
+            .admit(packed.id().clone(), u32::MAX);
+
+        let status = service
+            .get_transaction_status_compat(packed.id().clone())
+            .await
+            .unwrap();
+        assert_eq!(status.status, TransactionStatus::Included);
+        assert_eq!(status.block_num, Some(block.block_num()));
+        assert!(status.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn unknown_accounts_answer_400_account_query_exception() {
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+        for (method, request) in [
+            ("get_account", r#"{"account_name":"conform.none"}"#),
+            ("get_abi", r#"{"account_name":"conform.none"}"#),
+            ("get_raw_abi", r#"{"account_name":"conform.none"}"#),
+            ("get_code_hash", r#"{"account_name":"conform.none"}"#),
+            (
+                "get_currency_balance",
+                r#"{"code":"eosio.token","account":"pulse","symbol":"XPR"}"#,
+            ),
+            (
+                "get_currency_balance",
+                r#"{"code":"eosio.token","account":"pulse"}"#,
+            ),
+            (
+                "get_currency_stats",
+                r#"{"code":"eosio.token","symbol":"XPR"}"#,
+            ),
+            (
+                "get_table_rows",
+                r#"{"code":"eosio.token","scope":"pulse","table":"accounts","json":true}"#,
+            ),
+        ] {
+            let (code, body) =
+                nodeos_response(&service, &format!("/v1/chain/{method}"), request).await;
+            assert_typed(code, &body, 400, 3_060_002, "account_query_exception");
+            assert_eq!(body["message"], "Account lookup", "{method}");
+        }
+
+        // The token query names the missing contract, as nodeos does.
+        let (_, body) = nodeos_response(
+            &service,
+            "/v1/chain/get_currency_balance",
+            r#"{"code":"eosio.token","account":"pulse","symbol":"XPR"}"#,
+        )
+        .await;
+        assert_eq!(
+            body["error"]["details"][0]["message"],
+            "Fail to retrieve account for eosio.token"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_account_without_a_contract_has_no_abi_and_the_empty_abi_hash() {
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let packed = newaccount_tx(&genesis_key, &genesis_key, "noabi", &chain_id);
+        service.admit_transaction(packed).await.unwrap();
+        build_and_accept(&service, &mempool).await;
+
+        let (code, abi) =
+            nodeos_response(&service, "/v1/chain/get_abi", r#"{"account_name":"noabi"}"#).await;
+        assert_eq!(code, 200, "{abi}");
+        assert_eq!(abi["account_name"], "noabi");
+        assert!(abi.get("abi").is_none(), "{abi}");
+
+        let (code, raw) = nodeos_response(
+            &service,
+            "/v1/chain/get_raw_abi",
+            r#"{"account_name":"noabi"}"#,
+        )
+        .await;
+        assert_eq!(code, 200, "{raw}");
+        // sha256 of the empty string, as nodeos reports for "no ABI".
+        assert_eq!(
+            raw["abi_hash"],
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(raw["abi"], "");
+    }
+
+    #[tokio::test]
+    async fn blocks_that_are_not_held_answer_400_unknown_block() {
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let (_, info) = nodeos_response(&service, "/v1/chain/get_info", "{}").await;
+        assert_eq!(info["earliest_available_block_num"], 1);
+
+        for request in [
+            ("get_block", r#"{"block_num_or_id":999999}"#),
+            (
+                "get_block",
+                r#"{"block_num_or_id":"00000000000000000000000000000000000000000000000000000000deadbeef"}"#,
+            ),
+            ("get_block_info", r#"{"block_num":999999}"#),
+        ] {
+            let (code, body) =
+                nodeos_response(&service, &format!("/v1/chain/{}", request.0), request.1).await;
+            assert_typed(code, &body, 400, 3_100_002, "unknown_block_exception");
+            assert_eq!(body["message"], "Unknown Block");
+        }
+
+        // A node holding only the tail of the chain (restored past a cut
+        // height, or pruned) says so in get_info and refuses the earlier blocks.
+        for name in ["tail1", "tail2"] {
+            let packed = newaccount_tx(&genesis_key, &genesis_key, name, &chain_id);
+            service.admit_transaction(packed).await.unwrap();
+            build_and_accept(&service, &mempool).await;
+        }
+        service
+            .controller
+            .read()
+            .await
+            .block_log()
+            .unwrap()
+            .prune_from(3)
+            .unwrap();
+        let (_, info) = nodeos_response(&service, "/v1/chain/get_info", "{}").await;
+        assert_eq!(info["earliest_available_block_num"], 3);
+        let (code, body) =
+            nodeos_response(&service, "/v1/chain/get_block", r#"{"block_num_or_id":2}"#).await;
+        assert_typed(code, &body, 400, 3_100_002, "unknown_block_exception");
+        let (code, _) =
+            nodeos_response(&service, "/v1/chain/get_block", r#"{"block_num_or_id":3}"#).await;
+        assert_eq!(code, 200);
+    }
+
+    #[tokio::test]
+    async fn table_by_scope_without_a_table_or_a_code_is_an_empty_200() {
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+        for request in [
+            r#"{"code":"eosio.token","limit":5}"#,
+            r#"{"code":"eosio.null","limit":5}"#,
+            r#"{"code":"conform.none","limit":5}"#,
+            r#"{"limit":5}"#,
+            r#"{}"#,
+        ] {
+            let (code, body) =
+                nodeos_response(&service, "/v1/chain/get_table_by_scope", request).await;
+            assert_eq!(code, 200, "{request}: {body}");
+            assert_eq!(body["rows"], json!([]), "{request}");
+            assert_eq!(body["more"], "", "{request}");
+        }
+    }
+
+    #[tokio::test]
+    async fn request_parse_errors_use_nodeos_invalid_http_request_shape() {
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+        for (method, request) in [
+            ("get_account", "{"),
+            ("get_account", "[1,2,3]"),
+            ("get_block", r#"{}"#),
+            ("push_transaction", r#"{}"#),
+            ("get_table_rows", r#"{"code":"pulse"}"#),
+        ] {
+            let (code, body) =
+                nodeos_response(&service, &format!("/v1/chain/{method}"), request).await;
+            assert_typed(code, &body, 400, 3_200_006, "invalid_http_request");
+            assert_eq!(body["message"], "Invalid Request", "{method} {request}");
+        }
+
+        // An unknown route's body repeats its own 404.
+        let (code, body) = nodeos_response(&service, "/v1/chain/nonexistent", "{}").await;
+        assert_eq!(code, 404);
+        assert_eq!(body["code"], 404);
+    }
+
+    #[test]
+    fn admission_errors_classify_to_nodeos_exceptions() {
+        use crate::api::leap_error::{
+            EXPIRED_TX,
+            LeapError,
+            TRANSACTION_EXCEPTION,
+            TX_DUPLICATE,
+            TX_EXP_TOO_FAR,
+            UNSATISFIED_AUTHORIZATION,
+        };
+        let classify = |error: ChainError| LeapError::from_rpc(&admission_error(error));
+        assert_eq!(
+            classify(ChainError::TransactionError("transaction expired".into())),
+            Some(&EXPIRED_TX)
+        );
+        assert_eq!(
+            classify(ChainError::TransactionError(
+                "transaction has too long lifetime".into()
+            )),
+            Some(&TX_EXP_TOO_FAR)
+        );
+        assert_eq!(
+            classify(ChainError::DatabaseError("duplicate tx".into())),
+            Some(&TX_DUPLICATE)
+        );
+        assert_eq!(
+            classify(ChainError::AuthorizationError("no signature".into())),
+            Some(&UNSATISFIED_AUTHORIZATION)
+        );
+        assert_eq!(
+            classify(ChainError::TransactionError("anything else".into())),
+            Some(&TRANSACTION_EXCEPTION)
+        );
+        // An internal fault is not dressed up as a client error.
+        assert_eq!(classify(ChainError::InternalError("boom".into())), None);
+    }
+
+    #[test]
+    fn included_status_survives_later_failed_or_admitted_writes() {
+        let id = Id::default();
+        let status = |status, block_num| GetTransactionStatusResponse {
+            tx_id: id.clone(),
+            status,
+            block_num,
+            error: None,
+        };
+        let mut store = TransactionStatusStore::default();
+        store.insert(status(TransactionStatus::Included, Some(7)));
+
+        store.insert(status(TransactionStatus::ExecutionFailed, None));
+        store.admit(id.clone(), u32::MAX);
+        store.insert(status(TransactionStatus::Unknown, None));
+
+        let kept = &store.entries[&id];
+        assert_eq!(kept.status, TransactionStatus::Included);
+        assert_eq!(kept.block_num, Some(7));
+
+        // A failed run can still be retried, and a later inclusion (a reorg
+        // moving the transaction) replaces an earlier one.
+        let other = Id::from_str(&"11".repeat(32)).unwrap();
+        store.insert(GetTransactionStatusResponse {
+            tx_id: other.clone(),
+            status: TransactionStatus::ExecutionFailed,
+            block_num: None,
+            error: Some("failed".into()),
+        });
+        store.admit(other.clone(), u32::MAX);
+        assert_eq!(store.entries[&other].status, TransactionStatus::Admitted);
+        store.insert(status(TransactionStatus::Included, Some(9)));
+        assert_eq!(store.entries[&id].block_num, Some(9));
     }
 
     #[tokio::test]

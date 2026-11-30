@@ -36,6 +36,12 @@ pub struct GetInfoResponse {
     pub head_block_producer: Name,
     pub virtual_block_cpu_limit: u64,
     pub virtual_block_net_limit: u64,
+    /// CPU is metered in PulseVM's own points, not microseconds. A chain
+    /// converted from an Antelope chain scales its CPU limits and usage rows
+    /// by the ratio of the two block caps (x15000), so this reads 3000000000
+    /// where nodeos reads 200000. The factor is a cap ratio, not a measured
+    /// cost per microsecond, so explorers should not show it as a percentage
+    /// of nodeos's figure.
     pub block_cpu_limit: u64,
     pub block_net_limit: u64,
     pub server_version_string: String,

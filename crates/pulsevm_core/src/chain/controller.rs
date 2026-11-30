@@ -5378,6 +5378,18 @@ impl Controller {
         &self.active_schedule
     }
 
+    /// The lowest block this node can serve. A chain restored from state at a
+    /// cut height, or one whose log was pruned, holds nothing below it, and
+    /// `get_info` must say so rather than claim block 1. The head block is
+    /// always served from memory, so it bounds the answer when the log is empty.
+    pub fn earliest_available_block_num(&self) -> u32 {
+        let head = self.last_accepted_block.block_num();
+        match self.block_log().ok().and_then(|log| log.range()) {
+            Some((first, _)) => first.min(head),
+            None => head,
+        }
+    }
+
     pub fn get_block_by_height(&self, height: u32) -> Result<Option<SignedBlock>, ChainError> {
         if height == self.last_accepted_block.block_num() {
             return Ok(Some(self.last_accepted_block.clone()));
