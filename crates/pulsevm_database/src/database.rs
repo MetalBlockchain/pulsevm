@@ -7273,13 +7273,29 @@ mod tests {
             row.extend_from_slice(&votes.to_le_bytes());
             db.create_key_value_object_standalone(code, code, table, code, primary, &row)
                 .unwrap();
-            db.create_idx_double_object_standalone(code, code, table, code, primary, votes.to_bits())
-                .unwrap();
+            db.create_idx_double_object_standalone(
+                code,
+                code,
+                table,
+                code,
+                primary,
+                votes.to_bits(),
+            )
+            .unwrap();
         }
         let query = |lower: &str, upper: &str, limit: u32, reverse: bool| {
             let out = db
                 .rpc_get_table_rows(
-                    true, code, "votes.test", table, lower, upper, limit, "float64", "2", reverse,
+                    true,
+                    code,
+                    "votes.test",
+                    table,
+                    lower,
+                    upper,
+                    limit,
+                    "float64",
+                    "2",
+                    reverse,
                     false,
                 )
                 .unwrap();
@@ -7309,14 +7325,27 @@ mod tests {
 
         // Bounds are inclusive and parsed as numbers, not names.
         assert_eq!(owners(&query("0", "3.5", 10, false)), ["alice"]);
-        assert_eq!(owners(&query("-2", "", 10, false)), ["bob", "alice", "carol"]);
+        assert_eq!(
+            owners(&query("-2", "", 10, false)),
+            ["bob", "alice", "carol"]
+        );
         assert!(owners(&query("11", "", 10, false)).is_empty());
         assert!(owners(&query("5", "1", 10, false)).is_empty());
 
         // A bound that is not a number is an error, not an empty page.
         assert!(
             db.rpc_get_table_rows(
-                true, code, "votes.test", table, "abc", "", 10, "float64", "2", false, false,
+                true,
+                code,
+                "votes.test",
+                table,
+                "abc",
+                "",
+                10,
+                "float64",
+                "2",
+                false,
+                false,
             )
             .is_err()
         );

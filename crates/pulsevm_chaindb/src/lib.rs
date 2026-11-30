@@ -5325,10 +5325,10 @@ impl ChainDatabase {
             Bound::Included((t_id, DoubleKey(lower), u64::MIN)),
             Bound::Included((t_id, DoubleKey(upper), u64::MAX)),
         ));
-        let row = |(&(_, secondary, primary), row): (
-            &(i64, DoubleKey, u64),
-            &ContractIndexDoubleRow,
-        )| (secondary.0, primary, row.payer);
+        let row =
+            |(&(_, secondary, primary), row): (&(i64, DoubleKey, u64), &ContractIndexDoubleRow)| {
+                (secondary.0, primary, row.payer)
+            };
         if reverse {
             range.rev().take(take).map(row).collect()
         } else {
