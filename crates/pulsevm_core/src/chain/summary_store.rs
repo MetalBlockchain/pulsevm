@@ -317,17 +317,74 @@ impl SummaryStore {
             ));
         }
         let proof = crate::chain::state_sync::chunk_proof(&entry.chunk_merkle_leaves, index);
-        let mut file =
-            fs::File::open(&entry.snapshot).map_err(|e| io_error("open", &entry.snapshot, e))?;
-        file.seek(SeekFrom::Start(offset))
-            .map_err(|e| io_error("seek", &entry.snapshot, e))?;
-        let mut chunk = vec![0u8; (end - offset) as usize];
-        file.read_exact(&mut chunk)
-            .map_err(|e| io_error("read", &entry.snapshot, e))?;
+        // Read the whole chunk the leaf covers, check it against the leaf this
+        // node recorded when it built the file, then cut it to what was asked.
+        // A damaged file otherwise gets served until a peer's own proof check
+        // rejects it, once per requester, for as long as the file is kept.
+        let chunk_end = (offset + u64::from(SNAPSHOT_CHUNK_LEN)).min(entry.len);
+        let mut chunk = Self::read_range(&entry.snapshot, offset, chunk_end)?;
+        if crate::chain::state_sync::chunk_leaf_hash(&chunk) != entry.chunk_merkle_leaves[index] {
+            self.drop_summary(&entry);
+            return Err(ChainError::InternalError(format!(
+                "serve chunk: the snapshot file for height {height} no longer matches the commitment it was built with; it is no longer offered"
+            )));
+        }
+        chunk.truncate((end - offset) as usize);
         for sibling in &proof {
             chunk.extend_from_slice(sibling);
         }
         Ok(chunk)
+    }
+}
+
+impl SummaryStore {
+    fn read_range(path: &Path, start: u64, end: u64) -> Result<Vec<u8>, ChainError> {
+        let mut file = fs::File::open(path).map_err(|e| io_error("open", path, e))?;
+        file.seek(SeekFrom::Start(start))
+            .map_err(|e| io_error("seek", path, e))?;
+        let mut bytes = vec![0u8; (end - start) as usize];
+        file.read_exact(&mut bytes)
+            .map_err(|e| io_error("read", path, e))?;
+        Ok(bytes)
+    }
+
+    /// Stop offering `entry` and remove its files. The marker goes first, as in
+    /// `prune`, so a kill in between never leaves a summary without a snapshot.
+    fn drop_summary(&self, entry: &StoredSummary) {
+        {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries.retain(|kept| !(kept.height == entry.height && kept.hash == entry.hash));
+        }
+        let (snapshot_name, meta_name) = names(entry.height);
+        let _ = fs::remove_file(self.dir.join(meta_name));
+        let _ = fs::remove_file(self.dir.join(snapshot_name));
+    }
+
+    /// Check every chunk of the kept snapshot at `height` whose hash is `hash`
+    /// against the leaves recorded at build time, and drop it if any chunk
+    /// differs or the file cannot be read. Returns whether it was dropped. A
+    /// node calls this after peers' copies of the same snapshot all failed
+    /// verification, when its own copy may be the damaged one; a summary
+    /// that is intact (or not held) is left alone.
+    pub fn drop_if_damaged(&self, height: u64, hash: &[u8; 32]) -> bool {
+        let Some(entry) = self.at(height).filter(|entry| &entry.hash == hash) else {
+            return false;
+        };
+        let chunk_len = u64::from(SNAPSHOT_CHUNK_LEN);
+        let intact = entry
+            .chunk_merkle_leaves
+            .iter()
+            .enumerate()
+            .all(|(i, leaf)| {
+                let start = i as u64 * chunk_len;
+                let end = (start + chunk_len).min(entry.len);
+                Self::read_range(&entry.snapshot, start, end)
+                    .is_ok_and(|chunk| &crate::chain::state_sync::chunk_leaf_hash(&chunk) == leaf)
+            });
+        if !intact {
+            self.drop_summary(&entry);
+        }
+        !intact
     }
 }
 

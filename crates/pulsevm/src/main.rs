@@ -1756,16 +1756,16 @@ impl Vm for VirtualMachine {
         let controller = self.controller.clone();
         let network = self.network_manager.clone();
         let sync_finished = self.sync_finished.clone();
+        let summaries = self.summaries.clone();
         tokio::spawn(async move {
             let height = target.height;
             let hash = target.hash;
             let peers = network.read().await.connected_node_ids();
-            let mut download = Err(pulsevm_core::ChainError::NetworkError(
-                "state sync: no connected peers to fetch from".into(),
-            ));
-            for peer in peers {
-                let net = network.clone();
-                match pulsevm_core::state_sync::download_snapshot(&target, move |offset, len| {
+            let net = network.clone();
+            let download = pulsevm_core::state_sync::download_snapshot_from_peers(
+                &target,
+                &peers,
+                move |peer, offset, len| {
                     let net = net.clone();
                     async move {
                         let req = pulsevm_core::state_sync::ChunkRequest {
@@ -1776,21 +1776,14 @@ impl Vm for VirtualMachine {
                         };
                         chain::NetworkManager::request_chunk_from_peer(&net, peer, &req).await
                     }
-                })
-                .await
-                {
-                    Ok(envelope) => {
-                        download = Ok(envelope);
-                        break;
-                    }
-                    Err(error) => {
-                        warn!(
-                            "state sync snapshot from peer {} failed integrity or transfer checks: {error}; trying another peer",
-                            hex::encode(peer.0)
-                        );
-                        download = Err(error);
-                    }
-                }
+                },
+            )
+            .await;
+            if download.is_err() {
+                // Every peer's copy failed. If this node keeps a summary with the
+                // same hash, it may be the damaged one: check it, and stop
+                // offering it if so, so the next node is not sent the same bad file.
+                summaries.drop_if_damaged(height, hash).await;
             }
 
             match download {

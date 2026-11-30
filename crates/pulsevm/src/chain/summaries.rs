@@ -88,6 +88,22 @@ impl SummaryService {
             .map_err(|e| ChainError::InternalError(format!("serve chunk: {e}")))?
     }
 
+    /// Stop offering the kept summary at `height` if its file no longer matches
+    /// the commitment it was built with (see `SummaryStore::drop_if_damaged`).
+    pub async fn drop_if_damaged(&self, height: u64, hash: [u8; 32]) {
+        let Some(store) = self.store.get().cloned() else {
+            return;
+        };
+        let dropped = tokio::task::spawn_blocking(move || store.drop_if_damaged(height, &hash))
+            .await
+            .unwrap_or(false);
+        if dropped {
+            spdlog::error!(
+                "the state summary this node kept at height {height} is damaged on disk; it will no longer be offered or served"
+            );
+        }
+    }
+
     /// Build a staged summary on a worker thread and keep it. The controller is not
     /// held: the copy of the state was made when it was staged.
     pub async fn build_and_keep(&self, staged: StagedSummary) -> Result<u64, ChainError> {
