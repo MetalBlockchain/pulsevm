@@ -889,8 +889,9 @@ Each finding below was checked against the code before it was acted on.
   while five validators made 67–70 blocks, with 1.8% failed polls. A syncing
   validator left the five-validator network at 0–12 blocks in each ~35-second
   window, with 27% of one node's polls failing. Serving chunks is not the cause.
-  The 21-producer calculation suggests a 4.8% validator may be covered by the
-  8.33% max-benched-stake cap, but this has not been measured. The four-host
+  The benching cap (8.33%) does not depend on the validator count; what changes
+  at 21 equal validators is that one node's weight (4.8%) fits under it, so such
+  a node may be benched. That has not been measured. The four-host
   rehearsal must include a validator sync and record block production, poll
   failures, bench state, and resume time. Do not claim mainnet-safe until the
   21-producer or equivalent weight test passes.
@@ -1072,8 +1073,9 @@ The corrected box test showed that **the syncing validator** stalls consensus po
 non-validator synced 357 chunks while the five validators produced 67–70 blocks with
 1.8% failed polls. Chunk serving itself was cheap. During a validator sync, peers made
 0–12 blocks in ~35 seconds and one node failed 27% of polls. The five-node rehearsal
-cannot establish mainnet behavior: with 21 equal validators, one has 4.8% stake, below
-the reported 8.33% max-benched-stake cap, but this must be measured at 21 validators.
+cannot establish mainnet behavior. The cap is the same 8.33% at any validator count;
+with 21 equal validators one node weighs 4.8%, below it, so it can be benched where a
+20% node at five cannot. This must be measured at 21 validators.
 
 The measured 2.09 GB state costs 1.18–1.25 s for the held copy, 8.7–8.8 s for the
 background build, 2.4–2.8 s to write, and 7.56 GB peak memory. A corrupt chunk is now
@@ -1081,8 +1083,8 @@ caught by its own Merkle proof as it arrives, not only by the envelope hash afte
 full payload downloads; a damaged peer costs one bad chunk, not one full transfer.
 Plan large validator syncs and keep them rare until the validator-poll test is green.
 The cutover fault stage requires state sync to start and finish; the 21-equal-weight
-kill scenario is measured weekly (`benching-scale.yml`), but a 21-producer validator
-*sync* stall, specifically, remains unmeasured.
+up-but-not-answering and kill scenarios are measured weekly (`benching-scale.yml`),
+but a 21-producer validator *sync* stall, specifically, remains unmeasured.
 The copy under the lock at each summary height, the cost of every kept summary on disk
 (about the size of the state, two kept), and the memory of a build (the copy and the
 canonical bytes together) remain costs of this design.
@@ -1196,22 +1198,41 @@ that removed setting.
 
 The restore gate and empty-block changes do **not** establish tolerance of a
 silent validator. MetalGo computes the benching cap as
-`(1 - alpha_confidence / k) / 3`. With the reported settings that is 8.33%; one
-of five equal validators has 20% and cannot be benched. One of 21 equal
-validators has about 4.76%. The 21-equal-validator case now runs as its own
-scheduled CI job (`.github/workflows/benching-scale.yml`, weekly plus
-`workflow_dispatch`, since 21 real node processes is materially heavier than
-the 5-node cutover rehearsal): a plain-genesis 21-node cluster, one validator
-killed, the other 20 required to keep advancing within 90s
-(`scripts/verify-benching-at-scale.sh`). It uses the reported settings' cap
-math, not the real subnet's own consensus-poll parameters, and it does not
-rehearse a syncing validator or a plugin startup refusal at this scale, nor
-the exact mainnet weight distribution (one of 21 equal validators is a
-stand-in for "no single validator holds enough weight to resist benching,"
-not a proof that the real, unequal weight distribution behaves the same way).
-Record the real subnet parameters and weights and extend this job, or add
-others, to close those gaps before treating 21-validator availability as a
-release gate this closes rather than narrows.
+`(1 - alpha_confidence / k) / 3`. With the reported settings that is 8.33%, **at
+any validator count**: it is a fraction of total stake. What the count changes is
+one node's weight. One of five equal validators has 20%, above the cap, so it
+cannot be benched and the other four stall while it fails polls. One of 21 has
+about 4.76%, below the cap, so it can be benched. (Earlier text here said the
+cap itself was about 4.76% at 21; that was wrong.)
+
+The 21-equal-validator case runs as its own scheduled CI job
+(`.github/workflows/benching-scale.yml`, weekly plus `workflow_dispatch`, since
+21 real node processes is materially heavier than the 5-node rehearsal), through
+`scripts/verify-benching-at-scale.sh`, which fails one validator and judges every
+surviving node per 10 s window (at least one block each, after a 30 s grace for
+benching to take effect). The first version only waited for one block in 90 s
+after a `kill -9`; that proves only that a dead node is tolerated (a five-node
+kill also made 92 blocks in 180 s), so it is no longer the test. The scenarios:
+
+- `stop`: SIGSTOP the validator's MetalGo process (or its plugin with
+  `PULSEVM_BENCHING_STOP_TARGET=plugin`), so it is up but not answering. Its polls
+  time out instead of being refused, which is what a hung validator looks like.
+  Scheduled.
+- `kill`: a dead validator, the easy case. Scheduled.
+- `restart`: kill, let the others get ahead, start it again and judge the others
+  while it catches up. Implemented, **not scheduled**: on a plain-genesis chain
+  the catch-up ends before a window past the grace period closes, and the script
+  then reports that it judged nothing and fails rather than pass.
+
+What this does not establish: the real subnet's consensus-poll parameters (the
+cap math uses the reported settings), the mainnet weight distribution (21 equal
+validators stand in for "no single validator holds enough weight to resist
+benching"), and a syncing validator at a state size that makes a sync outlast a
+window. The script's verdict logic has a `--self-test` that shows it fails on a
+window with no blocks and on one stalled survivor; setting
+`PULSEVM_BENCHING_MIN_BLOCKS` above what a healthy chain makes in a window turns
+every scenario red. Record the real subnet parameters and weights before treating
+21-validator availability as a release gate this closes rather than narrows.
 
 A new declaration alone cannot release the prior round's persisted pause.
 Use the coordinated reset procedure above after explicitly abandoning that
@@ -1235,8 +1256,8 @@ Remaining evidence and work: the native API conformance report (279 differences)
 must be supplied before individual differences can be classified; the real
 frozen pre-cut index and mainnet provider sizes remain untested. Real passkeys,
 Anchor, Ledger, cleos, and post-LIVE msig execution remain integration gates.
-A 21-equal-weight-validator silent-validator kill now runs weekly in CI
-(`benching-scale.yml`); a syncing validator and a plugin startup refusal at
+A 21-equal-weight-validator up-but-not-answering and kill check now runs weekly
+in CI (`benching-scale.yml`); a syncing validator and a plugin startup refusal at
 that scale, and the real (unequal) mainnet weight distribution, do not and
 remain gates. The box soak is evidence for eb5f1ffb, not for the changes
 listed in this section.
