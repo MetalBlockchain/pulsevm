@@ -37,6 +37,10 @@ use serde::{
 };
 
 use pulsevm_error::ChainError;
+use spdlog::{
+    info,
+    warn,
+};
 
 use crate::chain::{
     controller::BuiltSummary,
@@ -123,6 +127,7 @@ impl SummaryStore {
                 snapshots_with_valid_summaries.insert(summary.height);
                 entries.push(summary);
             } else {
+                Self::log_removed_summary(&name, &path);
                 if let Some(height) = name
                     .strip_suffix(".summary")
                     .and_then(|height| height.parse::<u64>().ok())
@@ -151,6 +156,26 @@ impl SummaryStore {
         };
         store.prune()?;
         Ok(store)
+    }
+
+    /// Say why a kept summary is being deleted at startup. After an upgrade
+    /// that changes the summary format every old summary goes here, and
+    /// deleting them without a word looks like the node lost its snapshots.
+    fn log_removed_summary(name: &str, meta_path: &Path) {
+        let old_format = fs::read(meta_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Meta>(&bytes).ok())
+            .and_then(|meta| hex::decode(meta.summary).ok())
+            .and_then(|summary| crate::chain::state_sync::foreign_summary_format(&summary));
+        match old_format {
+            Some(format) => info!(
+                "deleted state summary {name}: it is in the older format {format} and this build uses {}; a new one is built at the next summary height",
+                crate::chain::state_sync::summary_format()
+            ),
+            None => warn!(
+                "deleted state summary {name}: its files were incomplete or unreadable; a new one is built at the next summary height"
+            ),
+        }
     }
 
     fn load(dir: &Path, meta_path: &Path) -> Option<StoredSummary> {
@@ -574,5 +599,101 @@ mod tests {
                 .read_chunk(100, &stored.hash, offset, SNAPSHOT_CHUNK_LEN)
                 .is_err()
         );
+    }
+
+    fn damage_byte(path: &Path, at: u64) {
+        let mut bytes = fs::read(path).unwrap();
+        bytes[at as usize] ^= 0xff;
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_snapshot_file_is_dropped_the_first_time_it_is_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("summaries");
+        let store = SummaryStore::open(&path).unwrap();
+        let chunk = u64::from(SNAPSHOT_CHUNK_LEN);
+        let stored = store
+            .register(built(100, 3, 2 * SNAPSHOT_CHUNK_LEN as usize + 50))
+            .unwrap();
+        damage_byte(&path.join("100.snapshot"), chunk + 7);
+
+        assert!(
+            store
+                .read_chunk(100, &stored.hash, 0, SNAPSHOT_CHUNK_LEN)
+                .is_ok(),
+            "an undamaged chunk is still served"
+        );
+        let error = store
+            .read_chunk(100, &stored.hash, chunk, SNAPSHOT_CHUNK_LEN)
+            .unwrap_err();
+        assert!(error.to_string().contains("no longer offered"), "{error}");
+
+        assert!(store.at(100).is_none(), "no longer offered to peers");
+        assert!(!path.join("100.snapshot").exists() && !path.join("100.summary").exists());
+        assert!(SummaryStore::open(&path).unwrap().heights().is_empty());
+    }
+
+    #[test]
+    fn a_partial_chunk_read_of_a_damaged_chunk_is_also_caught() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("summaries");
+        let store = SummaryStore::open(&path).unwrap();
+        let stored = store.register(built(100, 3, 1000)).unwrap();
+        // Damage lies past the bytes requested; the chunk as a whole is bad.
+        damage_byte(&path.join("100.snapshot"), 900);
+        assert!(store.read_chunk(100, &stored.hash, 0, 10).is_err());
+        assert!(store.at(100).is_none());
+    }
+
+    #[test]
+    fn drop_if_damaged_removes_only_a_damaged_matching_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("summaries");
+        let store = SummaryStore::open(&path).unwrap();
+        let a = store.register(built(100, 1, 1000)).unwrap();
+        let b = store.register(built(200, 2, 1000)).unwrap();
+
+        assert!(!store.drop_if_damaged(100, &a.hash), "intact stays");
+        assert!(!store.drop_if_damaged(300, &a.hash), "not held");
+
+        damage_byte(&path.join("100.snapshot"), 5);
+        assert!(
+            !store.drop_if_damaged(100, &[9u8; 32]),
+            "a different snapshot's hash does not condemn this one"
+        );
+        assert!(store.at(100).is_some());
+        assert!(store.drop_if_damaged(100, &a.hash));
+        assert!(store.at(100).is_none());
+        assert!(store.at(200).is_some_and(|kept| kept.hash == b.hash));
+        assert!(!path.join("100.snapshot").exists());
+    }
+
+    #[test]
+    fn an_old_format_summary_is_deleted_at_open_and_left_no_orphan_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("summaries");
+        fs::create_dir_all(&path).unwrap();
+        // What the previous release left: a summary with the older magic and no
+        // chunk leaves, beside its snapshot.
+        let meta = Meta {
+            height: 4096,
+            id: hex::encode([1u8; 32]),
+            summary: hex::encode(b"PVMSUM02 and whatever followed"),
+            hash: hex::encode([2u8; 32]),
+            len: 10,
+            chunk_merkle_leaves: Vec::new(),
+        };
+        fs::write(
+            path.join("4096.summary"),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+        fs::write(path.join("4096.snapshot"), [0u8; 10]).unwrap();
+
+        let store = SummaryStore::open(&path).unwrap();
+
+        assert!(store.heights().is_empty());
+        assert!(!path.join("4096.summary").exists() && !path.join("4096.snapshot").exists());
     }
 }

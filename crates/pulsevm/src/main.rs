@@ -175,6 +175,40 @@ fn validate_dead_chain_shutdown_setting(config_bytes: &[u8]) -> Result<(), Strin
 }
 
 #[cfg(test)]
+mod summary_format_warning_tests {
+    use super::summary_format_mismatch_warning;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn an_old_format_summary_warns_once_naming_both_formats() {
+        let latch = AtomicBool::new(false);
+        let mut old = b"PVMSUM02".to_vec();
+        old.extend_from_slice(&[1u8; 40]);
+        let message = summary_format_mismatch_warning(&old, &latch).expect("first offer warns");
+        assert!(
+            message.contains("PVMSUM02") && message.contains("PVMSUM03"),
+            "{message}"
+        );
+        assert!(message.contains("replaying blocks"));
+        assert!(
+            summary_format_mismatch_warning(&old, &latch).is_none(),
+            "later offers are not repeated"
+        );
+    }
+
+    #[test]
+    fn a_current_or_unrelated_summary_does_not_warn() {
+        let latch = AtomicBool::new(false);
+        assert!(summary_format_mismatch_warning(b"PVMSUM03rest", &latch).is_none());
+        assert!(summary_format_mismatch_warning(&[0u8; 32], &latch).is_none());
+        assert!(
+            !latch.load(std::sync::atomic::Ordering::Relaxed),
+            "latch untouched"
+        );
+    }
+}
+
+#[cfg(test)]
 mod dead_chain_setting_tests {
     use super::validate_dead_chain_shutdown_setting;
 
@@ -1647,6 +1681,12 @@ impl Vm for VirtualMachine {
         &self,
         request: Request<vm::ParseStateSummaryRequest>,
     ) -> Result<tonic::Response<vm::ParseStateSummaryResponse>, Status> {
+        if let Some(message) = summary_format_mismatch_warning(
+            &request.get_ref().bytes,
+            &SUMMARY_FORMAT_MISMATCH_WARNED,
+        ) {
+            warn!("{message}");
+        }
         let (id, height) = Controller::parse_state_summary(&request.get_ref().bytes)
             .map_err(|e| Status::invalid_argument(format!("invalid state summary: {}", e)))?;
         let interval = self.controller.read().await.state_summary_interval();
@@ -1705,6 +1745,12 @@ impl Vm for VirtualMachine {
             }));
         }
 
+        if let Some(message) = summary_format_mismatch_warning(
+            &request.get_ref().bytes,
+            &SUMMARY_FORMAT_MISMATCH_WARNED,
+        ) {
+            warn!("{message}");
+        }
         // Parse the commitment up front so a malformed summary is rejected here,
         // before we commit to the asynchronous DYNAMIC mode.
         let target = Controller::sync_target_from_summary(&request.get_ref().bytes)
@@ -1825,6 +1871,28 @@ impl Vm for VirtualMachine {
             err: 0,
         }))
     }
+}
+
+static SUMMARY_FORMAT_MISMATCH_WARNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// What to tell the operator, once per process, when a peer offers a summary in
+/// a different format version than this build speaks. Without it the offer is
+/// rejected as "invalid" and the node quietly replays blocks instead, which on a
+/// long chain is hours and looks like a stuck sync. `already_warned` is the
+/// once-per-process latch.
+fn summary_format_mismatch_warning(
+    bytes: &[u8],
+    already_warned: &std::sync::atomic::AtomicBool,
+) -> Option<String> {
+    let other = pulsevm_core::state_sync::foreign_summary_format(bytes)?;
+    if already_warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    Some(format!(
+        "a peer offered a state summary in format {other}, but this node speaks {}: state sync from that peer is not possible, so this node will catch up by replaying blocks. The nodes are on different releases; upgrade them to the same one to use state sync",
+        pulsevm_core::state_sync::summary_format()
+    ))
 }
 
 /// A peer's offered summary height that is not a multiple of this node's own

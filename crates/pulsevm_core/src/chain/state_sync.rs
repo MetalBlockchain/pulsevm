@@ -596,8 +596,32 @@ pub fn summary_id(
     ))
 }
 
+/// The summary format this build speaks, for log messages.
+pub fn summary_format() -> &'static str {
+    // The magic is ASCII by construction.
+    std::str::from_utf8(AUTHENTICATED_SUMMARY_MAGIC).unwrap_or("PVMSUM??")
+}
+
+/// If `bytes` is a summary in a different version of the summary format (a
+/// `PVMSUM` magic other than this build's), that other magic. A peer on another
+/// release offers these, and the node can't sync from it.
+pub fn foreign_summary_format(bytes: &[u8]) -> Option<String> {
+    let magic = bytes.get(..AUTHENTICATED_SUMMARY_MAGIC.len())?;
+    if magic.starts_with(b"PVMSUM") && magic != AUTHENTICATED_SUMMARY_MAGIC {
+        Some(String::from_utf8_lossy(magic).into_owned())
+    } else {
+        None
+    }
+}
+
 /// Parse a state summary into a [`SyncTarget`].
 pub fn decode_summary_bytes(bytes: &[u8]) -> Result<SyncTarget, ChainError> {
+    if let Some(other) = foreign_summary_format(bytes) {
+        return Err(ChainError::InternalError(format!(
+            "summary: format {other} is not supported by this node, which speaks {}",
+            summary_format()
+        )));
+    }
     let bytes = bytes
         .strip_prefix(AUTHENTICATED_SUMMARY_MAGIC)
         .ok_or_else(|| {
@@ -695,6 +719,24 @@ mod tests {
     #[test]
     fn chunk_request_rejects_wrong_size() {
         assert!(ChunkRequest::decode(&[0u8; 10]).is_err());
+    }
+
+    #[test]
+    fn a_summary_in_another_format_version_is_named_not_just_rejected() {
+        let mut old = b"PVMSUM02".to_vec();
+        old.extend_from_slice(&[0u8; 64]);
+        assert_eq!(foreign_summary_format(&old).as_deref(), Some("PVMSUM02"));
+        let error = decode_summary_bytes(&old).unwrap_err().to_string();
+        assert!(
+            error.contains("PVMSUM02") && error.contains(summary_format()),
+            "{error}"
+        );
+
+        // This build's own magic, a pre-magic legacy summary and short input
+        // are not "another version".
+        assert_eq!(foreign_summary_format(AUTHENTICATED_SUMMARY_MAGIC), None);
+        assert_eq!(foreign_summary_format(&[0u8; 64]), None);
+        assert_eq!(foreign_summary_format(b"PVMSU"), None);
     }
 
     #[test]
