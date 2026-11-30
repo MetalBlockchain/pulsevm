@@ -243,6 +243,16 @@ pub struct RowPage {
     pub take: usize,
 }
 
+/// [`RowPage`] for an idx_double table, whose secondary key is a float and so
+/// cannot be bounded by the integer `lower`/`upper` of a `RowPage`.
+#[derive(Clone, Copy, Debug)]
+pub struct DoubleRowPage {
+    pub lower: f64,
+    pub upper: f64,
+    pub reverse: bool,
+    pub take: usize,
+}
+
 /// Chainbase `elastic_limit_parameters` for one resource, as plain values pulled
 /// from config so the database can run `update_elastic_limit` itself.
 #[derive(Clone, Copy)]
@@ -5283,6 +5293,49 @@ impl ChainDatabase {
         }
     }
 
+    /// A bounded page of an idx_double table: rows whose secondary key lies in
+    /// `[lower, upper]` under the chainbase float order, in `(secondary, primary)`
+    /// order or its reverse, at most `take`, as `(secondary, primary, payer)`.
+    pub fn idx_double_page_with_payer(
+        &self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        page: DoubleRowPage,
+    ) -> Vec<(f64, u64, u64)> {
+        use std::ops::Bound;
+        let DoubleRowPage {
+            lower,
+            upper,
+            reverse,
+            take,
+        } = page;
+        if DoubleKey(lower) > DoubleKey(upper) || take == 0 {
+            return Vec::new();
+        }
+        let db = self.read();
+        let Some(t_id) = self.resolve_t_id(&db, code, scope, table) else {
+            return Vec::new();
+        };
+        let Ok(tbl) = db.table::<ContractIndexDoubleRow>() else {
+            return Vec::new();
+        };
+        let index = tbl.get_index::<ContractIdxDoubleBySecondary>();
+        let range = index.range((
+            Bound::Included((t_id, DoubleKey(lower), u64::MIN)),
+            Bound::Included((t_id, DoubleKey(upper), u64::MAX)),
+        ));
+        let row = |(&(_, secondary, primary), row): (
+            &(i64, DoubleKey, u64),
+            &ContractIndexDoubleRow,
+        )| (secondary.0, primary, row.payer);
+        if reverse {
+            range.rev().take(take).map(row).collect()
+        } else {
+            range.take(take).map(row).collect()
+        }
+    }
+
     /// idx128 secondary-index positioning, same semantics as the idx64 family but
     /// over a `u128` secondary key: `(primary, secondary)` of the landing row,
     /// in `(secondary, primary)` order.
@@ -6880,6 +6933,73 @@ mod tests {
         assert_eq!(
             s.idx256_find_secondary(code, scope, table, key(25)),
             Some(9)
+        );
+    }
+
+    /// A float page is bounded by value, ordered like the point reads, and
+    /// reversible, with the secondary's payer riding along.
+    #[test]
+    fn idx_double_pages_follow_float_order_within_bounds() {
+        let s = ChainDatabase::new().unwrap();
+        let (code, scope, table) = (1u64, 2u64, 3u64);
+        for &(primary, secondary, payer) in &[
+            (7u64, 3.5f64, 70u64),
+            (5, 2.0, 50),
+            (2, 2.0, 20),
+            (9, 1.0, 90),
+            (3, -1.0, 30),
+        ] {
+            s.create_idx_double_object(code, scope, table, payer, primary, secondary.to_bits())
+                .unwrap();
+        }
+        let page = |lower: f64, upper: f64, reverse: bool, take: usize| {
+            s.idx_double_page_with_payer(
+                code,
+                scope,
+                table,
+                DoubleRowPage {
+                    lower,
+                    upper,
+                    reverse,
+                    take,
+                },
+            )
+        };
+
+        assert_eq!(
+            page(f64::MIN, f64::MAX, false, 10),
+            [
+                (-1.0, 3, 30),
+                (1.0, 9, 90),
+                (2.0, 2, 20),
+                (2.0, 5, 50),
+                (3.5, 7, 70)
+            ]
+        );
+        // Bounds are inclusive on both ends, and equal keys are all returned.
+        assert_eq!(
+            page(1.0, 2.0, false, 10),
+            [(1.0, 9, 90), (2.0, 2, 20), (2.0, 5, 50)]
+        );
+        assert_eq!(page(1.0, 2.0, true, 2), [(2.0, 5, 50), (2.0, 2, 20)]);
+        assert_eq!(page(f64::MIN, f64::MAX, false, 2).len(), 2);
+        assert!(page(2.0, 1.0, false, 10).is_empty());
+        assert!(page(f64::MIN, f64::MAX, false, 0).is_empty());
+        assert!(page(10.0, 20.0, false, 10).is_empty());
+        // Another table's rows never leak in.
+        assert!(
+            s.idx_double_page_with_payer(
+                code,
+                scope,
+                table + 1,
+                DoubleRowPage {
+                    lower: f64::MIN,
+                    upper: f64::MAX,
+                    reverse: false,
+                    take: 10
+                }
+            )
+            .is_empty()
         );
     }
 

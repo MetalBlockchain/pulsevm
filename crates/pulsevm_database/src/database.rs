@@ -1724,6 +1724,18 @@ impl Database {
         self.backend.idx64_page_with_payer(code, scope, table, page)
     }
 
+    /// A bounded page of an idx_double table, `(secondary, primary, payer)`.
+    pub fn arena_idx_double_page_with_payer(
+        &self,
+        code: u64,
+        scope: u64,
+        table: u64,
+        page: pulsevm_chaindb::DoubleRowPage,
+    ) -> Vec<(f64, u64, u64)> {
+        self.backend
+            .idx_double_page_with_payer(code, scope, table, page)
+    }
+
     /// An idx64 table's rows as `(secondary_key, primary_key, payer)`, ordered
     /// by secondary then primary. Empty
     pub fn arena_idx64_range_with_payer(
@@ -6561,7 +6573,8 @@ impl Database {
                 "key type required for non-primary index".into(),
             ));
         }
-        if !primary && !matches!(key_type, "i64" | "name") {
+        // float128 / i128 / sha256 / ripemd160 secondary keys are not served yet.
+        if !primary && !matches!(key_type, "i64" | "name" | "float64") {
             return Err(ChainError::InternalError(format!(
                 "unsupported secondary index type {key_type:?}"
             )));
@@ -6591,6 +6604,21 @@ impl Database {
                 "invalid table index type {:?}",
                 abi.table_index_type(table)
             )));
+        }
+
+        if !primary && key_type == "float64" {
+            return self.rpc_table_rows_by_double(
+                json,
+                code,
+                scope,
+                table,
+                index_table,
+                (&abi, &row_type),
+                (lower_bound, upper_bound),
+                limit,
+                reverse,
+                show_payer,
+            );
         }
 
         let lower = if lower_bound.is_empty() {
@@ -6663,6 +6691,86 @@ impl Database {
             json,
             Some(&abi),
             &row_type,
+            &rows,
+            more,
+            &next_key,
+            show_payer,
+        )
+        .map_err(|e| ChainError::InternalError(format!("format table_rows: {e}")))?;
+        Ok(serde_json::to_string(&value).unwrap())
+    }
+
+    /// `get_table_rows` over a `float64` secondary index (`key_type: "float64"`),
+    /// which is how voting UIs read producers by votes. Bounds are decimal
+    /// numbers, ordered by the chain's float order; with no bound the page
+    /// spans every finite double, as nodeos's `lowest()`/`max()` defaults do.
+    #[allow(clippy::too_many_arguments)]
+    fn rpc_table_rows_by_double(
+        &self,
+        json: bool,
+        code: u64,
+        scope: u64,
+        table: u64,
+        index_table: u64,
+        (abi, row_type): (&pulsevm_abi::Abi, &String),
+        (lower_bound, upper_bound): (&str, &str),
+        limit: u32,
+        reverse: bool,
+        show_payer: bool,
+    ) -> Result<String, ChainError> {
+        let parse = |text: &str, default: f64, description: &str| -> Result<f64, ChainError> {
+            if text.is_empty() {
+                return Ok(default);
+            }
+            text.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|value| !value.is_nan())
+                .ok_or_else(|| {
+                    ChainError::InternalError(format!(
+                        "could not convert {description} {text:?} to float64"
+                    ))
+                })
+        };
+        let lower = parse(lower_bound, f64::MIN, "lower_bound")?;
+        let upper = parse(upper_bound, f64::MAX, "upper_bound")?;
+
+        // One row past the page tells us `more` and the key to resume from.
+        let take = (limit.min(RPC_TABLE_ROWS_MAX) as usize).saturating_add(1);
+        let page = self.arena_idx_double_page_with_payer(
+            code,
+            scope,
+            index_table,
+            pulsevm_chaindb::DoubleRowPage {
+                lower,
+                upper,
+                reverse,
+                take,
+            },
+        );
+        let mut page: Vec<(f64, u64, Vec<u8>)> = page
+            .into_iter()
+            .filter_map(|(secondary, primary, payer)| {
+                self.arena_kv_get(code, scope, table, primary)
+                    .map(|data| (secondary, payer, data))
+            })
+            .collect();
+        let limit = limit.min(RPC_TABLE_ROWS_MAX) as usize;
+        let more = page.len() > limit;
+        let next_key = page
+            .get(limit)
+            .map(|(secondary, _, _)| secondary.to_string())
+            .unwrap_or_default();
+        page.truncate(limit);
+        let rows: Vec<pulsevm_rpc::TableRow> = page
+            .into_iter()
+            .map(|(_, payer, data)| pulsevm_rpc::TableRow { payer, data })
+            .collect();
+
+        let value = pulsevm_rpc::format_table_rows(
+            json,
+            Some(abi),
+            row_type,
             &rows,
             more,
             &next_key,
@@ -7117,6 +7225,101 @@ mod tests {
         assert!(page.is_empty());
         assert!(more);
         assert_eq!(next, "7");
+    }
+
+    /// `fc::raw` bytes of a one-table ABI: `producers` rows are
+    /// `{owner: name, votes: float64}`.
+    fn votes_table_abi() -> Vec<u8> {
+        fn string(out: &mut Vec<u8>, s: &str) {
+            out.push(s.len() as u8);
+            out.extend_from_slice(s.as_bytes());
+        }
+        let mut abi = Vec::new();
+        string(&mut abi, "eosio::abi/1.2");
+        abi.push(0); // types
+        abi.push(1); // structs
+        string(&mut abi, "row");
+        string(&mut abi, "");
+        abi.push(2);
+        string(&mut abi, "owner");
+        string(&mut abi, "name");
+        string(&mut abi, "votes");
+        string(&mut abi, "float64");
+        abi.push(0); // actions
+        abi.push(1); // tables
+        abi.extend_from_slice(&name_u64("producers").to_le_bytes());
+        string(&mut abi, "i64");
+        abi.push(0); // key_names
+        abi.push(0); // key_types
+        string(&mut abi, "row");
+        abi.extend_from_slice(&[0, 0, 0]); // ricardian_clauses, error_messages, abi_extensions
+        abi
+    }
+
+    #[test]
+    fn table_rows_serves_a_float64_secondary_index_in_value_order() {
+        // Arrange
+        let dir = TempDir::new().unwrap();
+        let mut db = Database::new(dir.path().to_str().unwrap(), TEST_DB_SIZE).unwrap();
+        db.add_indices().unwrap();
+        let code = name_u64("votes.test");
+        db.create_account(code, 0).unwrap();
+        db.create_account_metadata(code, false).unwrap();
+        db.update_account_abi(code, &votes_table_abi()).unwrap();
+        let table = name_u64("producers");
+        for (owner, votes) in [("alice", 3.5f64), ("bob", -2.0), ("carol", 10.25)] {
+            let primary = name_u64(owner);
+            let mut row = primary.to_le_bytes().to_vec();
+            row.extend_from_slice(&votes.to_le_bytes());
+            db.create_key_value_object_standalone(code, code, table, code, primary, &row)
+                .unwrap();
+            db.create_idx_double_object_standalone(code, code, table, code, primary, votes.to_bits())
+                .unwrap();
+        }
+        let query = |lower: &str, upper: &str, limit: u32, reverse: bool| {
+            let out = db
+                .rpc_get_table_rows(
+                    true, code, "votes.test", table, lower, upper, limit, "float64", "2", reverse,
+                    false,
+                )
+                .unwrap();
+            serde_json::from_str::<serde_json::Value>(&out).unwrap()
+        };
+        let owners = |v: &serde_json::Value| -> Vec<String> {
+            v["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["owner"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        // Act / Assert
+        let all = query("", "", 10, false);
+        assert_eq!(owners(&all), ["bob", "alice", "carol"]);
+        assert_eq!(all["more"], false);
+        assert_eq!(all["next_key"], "");
+
+        assert_eq!(owners(&query("", "", 10, true)), ["carol", "alice", "bob"]);
+
+        let paged = query("", "", 2, false);
+        assert_eq!(owners(&paged), ["bob", "alice"]);
+        assert_eq!(paged["more"], true);
+        assert_eq!(paged["next_key"], "10.25");
+
+        // Bounds are inclusive and parsed as numbers, not names.
+        assert_eq!(owners(&query("0", "3.5", 10, false)), ["alice"]);
+        assert_eq!(owners(&query("-2", "", 10, false)), ["bob", "alice", "carol"]);
+        assert!(owners(&query("11", "", 10, false)).is_empty());
+        assert!(owners(&query("5", "1", 10, false)).is_empty());
+
+        // A bound that is not a number is an error, not an empty page.
+        assert!(
+            db.rpc_get_table_rows(
+                true, code, "votes.test", table, "abc", "", 10, "float64", "2", false, false,
+            )
+            .is_err()
+        );
     }
 
     #[test]
