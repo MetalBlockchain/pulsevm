@@ -195,6 +195,12 @@ struct LoadedConfig {
     /// would end pause enforcement and a nodeos restart would resume
     /// production past P. Signing refuses until the operator fixes the value.
     fed_inputs_error: Option<String>,
+    /// The signing id wallets will use on the successor chain equals the
+    /// source chain's. The restore gate and the offline verifier refuse that
+    /// after XPR has been paused, so it is checked from the first load on.
+    /// Only ever set for an operator-fed config (anything else refuses to
+    /// load): the pause must keep running, but nothing is voted or signed.
+    signing_domain_error: Option<String>,
     /// Remembers that this voter's own ceremony finalized, so the fallback
     /// pause still works after a restart while the chain reads fail.
     finalized_marker: std::path::PathBuf,
@@ -566,6 +572,40 @@ fn missing_confirmation_inputs(confirmation: &ConfirmationConfig) -> Vec<&'stati
     missing
 }
 
+/// The same rule the restore gate and the offline verifier apply (one
+/// function in `pulsevm_chain_types`), run on what the voter knows so far:
+/// the pinned genesis id decides when the genesis has one, else the platform
+/// chain id. An unreadable genesis or an unparsable id is reported by the
+/// input validation, not here.
+fn check_signing_domain(
+    source_chain_id: &str,
+    confirmation: &ConfirmationConfig,
+) -> Result<(), String> {
+    let platform = confirmation
+        .platform_chain_id
+        .as_deref()
+        .and_then(|text| pulsevm_crypto::parse_chain_id(text).ok());
+    let genesis = confirmation
+        .migration_genesis
+        .as_deref()
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| pulsevm_database::GenesisState::from_bytes(&bytes).ok());
+    HaltDeclaration::check_successor_signing_domain(source_chain_id, genesis.as_ref(), platform)
+        .map_err(|error| error.to_string())
+}
+
+fn preflight_signing_domain(config: &LoadedConfig) -> Result<String, String> {
+    match &config.signing_domain_error {
+        Some(error) => Err(format!(
+            "{error}: wallets would sign transactions that replay on the source chain; fix confirmation.platform_chain_id or the genesis chain_id now, not after XPR is paused"
+        )),
+        None => Ok(
+            "the successor signing id differs from the source chain id (checked again when the platform id or genesis arrive)"
+                .to_string(),
+        ),
+    }
+}
+
 fn load_loaded_config(path: &str) -> Result<LoadedConfig, String> {
     let inner = load_config(path)?;
     if !inner.enabled {
@@ -655,6 +695,13 @@ fn load_loaded_config(path: &str) -> Result<LoadedConfig, String> {
         Err(error) if inner.confirmation.operator_fed => Some(error),
         Err(error) => return Err(error),
     };
+    let signing_domain_error =
+        check_signing_domain(&inner.source_chain_id, &inner.confirmation).err();
+    if let Some(error) = &signing_domain_error
+        && !inner.confirmation.operator_fed
+    {
+        return Err(error.clone());
+    }
     let missing = missing_confirmation_inputs(&inner.confirmation);
     if !missing.is_empty() && !inner.confirmation.operator_fed {
         return Err(format!(
@@ -670,6 +717,7 @@ fn load_loaded_config(path: &str) -> Result<LoadedConfig, String> {
         expected_digest,
         schedule_pin,
         fed_inputs_error,
+        signing_domain_error,
         finalized_marker: finalized_marker_path(path),
     })
 }
@@ -761,6 +809,14 @@ fn decide(config: &LoadedConfig, view: &CeremonyView) -> Decision {
             "ceremony digest does not match the locally recomputed declaration: refusing to sign a foreign freeze"
                 .to_string(),
         );
+    }
+    // A declaration vote commits the whole quorum to a ceremony whose restore
+    // gate refuses a successor that signs under the source chain's id. Say so
+    // before anyone votes, not after XPR is paused.
+    if let Some(error) = &config.signing_domain_error {
+        return Decision::Refuse(format!(
+            "signing domain: {error}: refusing to vote on a declaration the restore gate would refuse"
+        ));
     }
     // The contract init params (H, chain id, schedule version, schedule)
     // must equal the live schedule exactly: names and keys are pinned by
@@ -2113,6 +2169,7 @@ async fn preflight(config: &LoadedConfig) -> ExitCode {
         validate_stop_config(&config.inner.stop_producer)
             .map(|()| "armed or off, never half".to_string()),
     ];
+    check!["successor signing domain", preflight_signing_domain(config)];
     let client = match build_client(config) {
         Ok(client) => client,
         Err(error) => {
@@ -2865,6 +2922,12 @@ async fn run(config: &LoadedConfig, dry_run: bool, max_polls: u64) -> Result<(),
     if let Some(error) = &config.fed_inputs_error {
         log_line!(
             "ALARM event=cutover.signing_inputs_invalid producer={} outcome=failure: {error}; the pause stays enforced and signing is blocked until the value is fixed and the voter restarted",
+            config.inner.producer
+        );
+    }
+    if let Some(error) = &config.signing_domain_error {
+        log_line!(
+            "ALARM event=cutover.signing_domain_invalid producer={} outcome=failure: {error}; no declaration is voted and nothing is signed until confirmation.platform_chain_id (or the genesis chain_id) is fixed and the voter restarted; the pause is unaffected",
             config.inner.producer
         );
     }
@@ -3738,6 +3801,7 @@ mod tests {
             expected_digest: digest,
             schedule_pin: [0x5C; 32],
             fed_inputs_error: None,
+            signing_domain_error: None,
             finalized_marker: std::path::PathBuf::from("/nonexistent/voter.finalized"),
         }
     }
@@ -4636,6 +4700,131 @@ mod tests {
             assert!(reason.contains(expected), "{reason} (wanted {expected})");
         }
         assert!(good.fed_inputs_error.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The offline verifier refuses a successor signing id equal to the
+    /// source chain's, but only after XPR was paused. The voter has to say
+    /// the same thing at load, in --preflight and before it votes on the
+    /// declaration.
+    #[test]
+    fn a_signing_id_equal_to_the_source_chain_is_refused_days_ahead() {
+        let dir = std::env::temp_dir().join(format!("voter-signing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, content: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, content).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let key = write(
+            "vote.wif",
+            "PVT_K1_5G7JEG7CWZkGfnaQePCcJSNgocGFoeCxG1pU7r1B6rY2gueez",
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let real_key =
+            K1PrivateKey::from_string("PVT_K1_5G7JEG7CWZkGfnaQePCcJSNgocGFoeCxG1pU7r1B6rY2gueez")
+                .unwrap()
+                .public_key()
+                .to_string();
+        let roster = write(
+            "roster.json",
+            &format!(r#"[{{"producer":"prod.a","key":"{real_key}","weight":"1"}}]"#),
+        );
+        let source = "41".repeat(32);
+        let own = "ab".repeat(32);
+        let pin = "cd".repeat(32);
+        let genesis_with = |name: &str, chain_id: Option<&str>| {
+            let id = chain_id
+                .map(|id| format!(r#","chain_id":"{id}""#))
+                .unwrap_or_default();
+            write(
+                name,
+                &format!(
+                    r#"{{"initial_timestamp":"2023-01-01T00:00:00","initial_key":"PUB_K1_8fsJkG5ka4o1G1wBhySUavHuGqstcjtXMrquxiRWVcYw8ZvZLX","initial_configuration":{{"max_block_net_usage":1048576,"target_block_net_usage_pct":1000,"max_transaction_net_usage":524288,"base_per_transaction_net_usage":12,"net_usage_leeway":500,"context_free_discount_net_usage_num":20,"context_free_discount_net_usage_den":100,"max_block_cpu_usage":3000000000,"target_block_cpu_usage_pct":2500,"max_transaction_cpu_usage":1000000000,"min_transaction_cpu_usage":100000,"max_transaction_lifetime":3600,"deferred_trx_expiration_window":600,"max_transaction_delay":3888000,"max_inline_action_size":4096,"max_inline_action_depth":6,"max_authority_depth":6,"max_action_return_value_size":256}},"migration_checkpoint_sha256":"{own}","migration_schedule_sha256":"{pin}"{id}}}"#
+                ),
+            )
+        };
+        let plain = genesis_with("plain.json", None);
+        let pinned_to_source = genesis_with("pinned-source.json", Some(&source));
+        let pinned_elsewhere = genesis_with("pinned-elsewhere.json", Some(&"bb".repeat(32)));
+        let config_with = |confirmation: String| {
+            write(
+                "voter.json",
+                &format!(
+                    r#"{{"nodeos_url":"http://x","contract":"cutover","producer":"prod.a","source_chain_id":"{source}","height":100,"pause_height":120,"schedule_version":7,"roster_file":"{roster}","vote_key_file":"{key}","payer_account":"prod.a","payer_key_file":"{key}","confirmation":{{"schedule_sha256":"{pin}",{confirmation}}}}}"#
+                ),
+            )
+        };
+        let complete = |genesis: &str, platform: &str| {
+            format!(
+                r#""migration_genesis":"{genesis}","checkpoint_sha256":"{own}","platform_chain_id":"{platform}""#
+            )
+        };
+        let different = "51".repeat(32);
+
+        // The platform id wallets sign under equals the source chain.
+        let error = load_loaded_config(&config_with(complete(&plain, &source)))
+            .err()
+            .expect("a platform id equal to the source chain must refuse to load");
+        assert!(
+            error.contains("must differ from the source chain id"),
+            "{error}"
+        );
+        // A pinned genesis id equal to the source chain, whatever the platform id says.
+        let error = load_loaded_config(&config_with(complete(&pinned_to_source, &different)))
+            .err()
+            .expect("a pin equal to the source chain must refuse to load");
+        assert!(
+            error.contains("must differ from the source chain id"),
+            "{error}"
+        );
+        // The pin is what wallets sign under, so it decides over the platform id:
+        // a platform id equal to the source is harmless when the pin differs.
+        assert!(load_loaded_config(&config_with(complete(&pinned_elsewhere, &source))).is_ok());
+        assert!(load_loaded_config(&config_with(complete(&plain, &different))).is_ok());
+
+        // An operator-fed voter is already enforcing the pause, so it keeps
+        // running; but it must say so in --preflight and must not vote.
+        let fed = load_loaded_config(&config_with(format!(
+            r#""operator_fed":true,"platform_chain_id":"{source}""#
+        )))
+        .expect("an operator-fed config keeps the pause even with a bad value");
+        let reason = fed
+            .signing_domain_error
+            .clone()
+            .expect("the reason is recorded");
+        assert!(
+            reason.contains("must differ from the source chain id"),
+            "{reason}"
+        );
+        let error = preflight_signing_domain(&fed).expect_err("preflight must fail");
+        assert!(
+            error.contains("must differ from the source chain id"),
+            "{error}"
+        );
+        let mut good = fed.clone();
+        good.signing_domain_error = None;
+        assert!(preflight_signing_domain(&good).is_ok());
+
+        // The declaration vote: same view, same key, only the domain differs.
+        let view = view_with(
+            &good,
+            90,
+            0,
+            Some(live_singleton(&good)),
+            Some(live_member(&good, false)),
+        );
+        assert!(matches!(decide(&good, &view), Decision::Vote));
+        let mut bad = good.clone();
+        bad.signing_domain_error = Some(reason);
+        match decide(&bad, &view) {
+            Decision::Refuse(why) => assert!(why.contains("signing"), "{why}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

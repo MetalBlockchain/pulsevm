@@ -681,7 +681,36 @@ impl HaltDeclaration {
 
     /// Require a distinct transaction replay domain for the successor chain.
     pub fn validate_successor_signing_id(&self, signing_id: &[u8; 32]) -> Result<(), ChainError> {
-        let source = decode_hex_32(&self.source_chain_id)
+        Self::check_successor_signing_id(&self.source_chain_id, signing_id)
+    }
+
+    /// Run the rule on whatever is known so far: the genesis (if there is
+    /// one, its pinned id decides) and the platform chain id (if configured).
+    /// With neither there is nothing to compare yet and the check passes; it
+    /// is run again each time one of them arrives.
+    pub fn check_successor_signing_domain(
+        source_chain_id: &str,
+        genesis: Option<&crate::GenesisState>,
+        platform_chain_id: Option<[u8; 32]>,
+    ) -> Result<(), ChainError> {
+        let signing_id = match genesis {
+            Some(genesis) => genesis.successor_signing_id(platform_chain_id),
+            None => platform_chain_id,
+        };
+        match signing_id {
+            Some(signing_id) => Self::check_successor_signing_id(source_chain_id, &signing_id),
+            None => Ok(()),
+        }
+    }
+
+    /// The one rule behind `validate_successor_signing_id`, for callers that
+    /// know the source chain id but have no declaration yet (the voter and
+    /// the ceremony tool run it days before the restore gate does).
+    pub fn check_successor_signing_id(
+        source_chain_id: &str,
+        signing_id: &[u8; 32],
+    ) -> Result<(), ChainError> {
+        let source = decode_hex_32(source_chain_id)
             .map_err(|e| ChainError::GenesisError(format!("invalid source chain id: {e}")))?;
         if source == *signing_id {
             return Err(ChainError::GenesisError(
@@ -1774,6 +1803,32 @@ mod tests {
                 .validate_successor_signing_id(&[0x22; 32])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn the_domain_check_uses_the_pin_over_the_platform_id_and_passes_with_neither() {
+        let source = "11".repeat(32);
+        // Nothing known yet: nothing to compare.
+        assert!(HaltDeclaration::check_successor_signing_domain(&source, None, None).is_ok());
+        // A platform id equal to the source is refused, a different one passes.
+        assert!(
+            HaltDeclaration::check_successor_signing_domain(&source, None, Some([0x11; 32]))
+                .is_err()
+        );
+        assert!(
+            HaltDeclaration::check_successor_signing_domain(&source, None, Some([0x22; 32]))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn the_source_id_check_needs_no_declaration() {
+        // The voter and the ceremony tool hold a source id string before any
+        // declaration exists; they must run the same rule the verifier does.
+        let source = "11".repeat(32);
+        assert!(HaltDeclaration::check_successor_signing_id(&source, &[0x11; 32]).is_err());
+        assert!(HaltDeclaration::check_successor_signing_id(&source, &[0x22; 32]).is_ok());
+        assert!(HaltDeclaration::check_successor_signing_id("zz", &[0x22; 32]).is_err());
     }
 
     /// Pause head the confirmation tests attest: three blocks past H, so

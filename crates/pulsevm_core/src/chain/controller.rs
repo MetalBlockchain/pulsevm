@@ -1904,11 +1904,9 @@ impl Controller {
                 .map_err(ChainError::GenesisError)?;
                 // A valid quorum can still sign an unsafe replay domain. Wallet
                 // signatures must never be reusable on the source chain.
-                let signing_id = if rust_genesis.chain_id_override.is_some() {
-                    rust_genesis.compute_chain_id()
-                } else {
-                    chain_id.0.0
-                };
+                let signing_id = rust_genesis
+                    .successor_signing_id(Some(chain_id.0.0))
+                    .unwrap_or(chain_id.0.0);
                 if let Some(declaration) = &manifest.halt_declaration {
                     declaration.validate_successor_signing_id(&signing_id)?;
                 }

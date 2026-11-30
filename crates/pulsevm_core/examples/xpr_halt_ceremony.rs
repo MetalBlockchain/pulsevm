@@ -32,7 +32,10 @@ use pulsevm_database::{
 
 fn usage() {
     eprintln!(
-        "Usage: xpr_halt_ceremony declare --height H --source-chain HEX --roster roster.json [--contract ACCOUNT] (--key-file PATH | --key WIF)... --out declaration.json"
+        "Usage: xpr_halt_ceremony declare --height H --source-chain HEX --roster roster.json [--contract ACCOUNT] [--platform-chain-id HEX-or-base58] [--genesis migration-genesis.json] (--key-file PATH | --key WIF)... --out declaration.json"
+    );
+    eprintln!(
+        "  declare refuses a successor signing id (the genesis chain_id pin, else --platform-chain-id) equal to --source-chain; pass whichever is known"
     );
     eprintln!(
         "       xpr_halt_ceremony confirm --declaration declaration.json --height H --pause-height P --pause-block-id HEX --block-id HEX --checkpoint HEX --genesis migration-genesis.json --platform-chain-id HEX-or-base58 (--key-file PATH | --key WIF)... [--pause-height P...] --out confirmation.json"
@@ -108,6 +111,11 @@ struct DeclareRequest {
     /// declarations: bound into the digest the BPs sign. Unset for the memo
     /// vehicle.
     contract: Option<String>,
+    /// Optional, but when either is known the declaration refuses a successor
+    /// signing id equal to the source chain's: the restore gate refuses that
+    /// later, when the quorum has already signed and XPR is paused.
+    platform_chain_id: Option<String>,
+    genesis: Option<String>,
     keys: Vec<String>,
     out: String,
 }
@@ -172,10 +180,16 @@ impl DeclareRequest {
         let mut source_chain = None;
         let mut roster = None;
         let mut contract = None;
+        let mut platform_chain_id = None;
+        let mut genesis = None;
         let mut keys = Vec::new();
         let mut out = None;
         while let Some(arg) = args.next() {
-            if arg == "--height" {
+            if arg == "--platform-chain-id" {
+                platform_chain_id = Some(take_value(&mut args, "--platform-chain-id")?);
+            } else if arg == "--genesis" {
+                genesis = Some(take_value(&mut args, "--genesis")?);
+            } else if arg == "--height" {
                 height = Some(parse_height(&take_value(&mut args, "--height")?)?);
             } else if arg == "--source-chain" {
                 source_chain = Some(take_value(&mut args, "--source-chain")?);
@@ -203,6 +217,8 @@ impl DeclareRequest {
             source_chain: source_chain.ok_or_else(|| "declare needs --source-chain".to_string())?,
             roster: roster.ok_or_else(|| "declare needs --roster".to_string())?,
             contract,
+            platform_chain_id,
+            genesis,
             keys,
             out: out.ok_or_else(|| "declare needs --out".to_string())?,
         })
@@ -320,7 +336,39 @@ fn write_json<T: serde::Serialize>(path: &str, value: &T) -> Result<(), String> 
     Ok(())
 }
 
+/// The distinct-signing-id rule is `HaltDeclaration::check_successor_signing_id`,
+/// shared with the restore gate, the offline verifier and the voter; this only
+/// reads the inputs. A genesis or id that was named but cannot be read is an
+/// error: passing on it would hide exactly the typo this check is for.
+fn check_signing_domain(
+    source_chain_id: &str,
+    genesis_path: Option<&str>,
+    platform_chain_id: Option<&str>,
+) -> Result<(), String> {
+    let platform = platform_chain_id
+        .map(|text| {
+            pulsevm_crypto::parse_chain_id(text)
+                .map_err(|error| format!("--platform-chain-id: {error}"))
+        })
+        .transpose()?;
+    let genesis = genesis_path
+        .map(|path| {
+            let bytes = fs::read(path)
+                .map_err(|error| format!("read migration genesis {path}: {error}"))?;
+            pulsevm_database::GenesisState::from_bytes(&bytes)
+                .map_err(|error| format!("parse migration genesis {path}: {error}"))
+        })
+        .transpose()?;
+    HaltDeclaration::check_successor_signing_domain(source_chain_id, genesis.as_ref(), platform)
+        .map_err(|error| error.to_string())
+}
+
 fn declare(request: &DeclareRequest) -> Result<String, String> {
+    check_signing_domain(
+        &request.source_chain,
+        request.genesis.as_deref(),
+        request.platform_chain_id.as_deref(),
+    )?;
     let roster = read_roster(&request.roster)?;
     let mut members: Vec<HaltDeclarationMember> = roster
         .into_iter()
@@ -542,6 +590,7 @@ mod tests {
     use super::{
         HaltDeclarationMember,
         HaltSignature,
+        check_signing_domain,
         quorum_reached,
         read_key_file,
     };
@@ -551,6 +600,52 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ceremony-key-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Declaring signs the freeze the whole quorum will honour; the restore
+    /// gate later refuses a successor whose signing id equals the source
+    /// chain's. The declaration step has to refuse the same thing, with the
+    /// same rule, while it can still be fixed.
+    #[test]
+    fn declaring_refuses_a_signing_id_equal_to_the_source_chain() {
+        let source = "41".repeat(32);
+        let dir = scratch("domain");
+        let genesis = |name: &str, chain_id: Option<&str>| {
+            let id = chain_id
+                .map(|id| format!(r#","chain_id":"{id}""#))
+                .unwrap_or_default();
+            let path = dir.join(name);
+            std::fs::write(
+                &path,
+                format!(
+                    r#"{{"initial_timestamp":"2023-01-01T00:00:00","initial_key":"PUB_K1_8fsJkG5ka4o1G1wBhySUavHuGqstcjtXMrquxiRWVcYw8ZvZLX","initial_configuration":{{"max_block_net_usage":1048576,"target_block_net_usage_pct":1000,"max_transaction_net_usage":524288,"base_per_transaction_net_usage":12,"net_usage_leeway":500,"context_free_discount_net_usage_num":20,"context_free_discount_net_usage_den":100,"max_block_cpu_usage":3000000000,"target_block_cpu_usage_pct":2500,"max_transaction_cpu_usage":1000000000,"min_transaction_cpu_usage":100000,"max_transaction_lifetime":3600,"deferred_trx_expiration_window":600,"max_transaction_delay":3888000,"max_inline_action_size":4096,"max_inline_action_depth":6,"max_authority_depth":6,"max_action_return_value_size":256}}{id}}}"#
+                ),
+            )
+            .unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        // Nothing pinned yet: nothing to compare, the declaration may proceed.
+        assert!(check_signing_domain(&source, None, None).is_ok());
+        // A platform id equal to the source, as a hex string or as the base58 form.
+        let error = check_signing_domain(&source, None, Some(&source)).unwrap_err();
+        assert!(
+            error.contains("must differ from the source chain id"),
+            "{error}"
+        );
+        assert!(check_signing_domain(&source, None, Some(&"51".repeat(32))).is_ok());
+        // A genesis pin decides over the platform id, in both directions.
+        let pinned_to_source = genesis("pinned-source.json", Some(&source));
+        let error = check_signing_domain(&source, Some(&pinned_to_source), Some(&"51".repeat(32)))
+            .unwrap_err();
+        assert!(
+            error.contains("must differ from the source chain id"),
+            "{error}"
+        );
+        let pinned_elsewhere = genesis("pinned-elsewhere.json", Some(&"bb".repeat(32)));
+        assert!(check_signing_domain(&source, Some(&pinned_elsewhere), Some(&source)).is_ok());
+        // A genesis that was named but cannot be read is an error, not a pass.
+        assert!(check_signing_domain(&source, Some("/nonexistent/genesis.json"), None).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
