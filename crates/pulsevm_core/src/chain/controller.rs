@@ -5495,10 +5495,7 @@ impl Controller {
                 }
             };
             if let Some(onblock_trace) = onblock_trace
-                && (onblock_trace.block_num != height
-                    || onblock_trace.action_traces.len() != 1
-                    || onblock_trace.action_traces[0].act.account != system
-                    || onblock_trace.action_traces[0].act.name != ONBLOCK_NAME)
+                && !onblock_trace_is_well_formed(onblock_trace, height, system)
             {
                 return Err(ChainError::DatabaseError(format!(
                     "trace log entry at block {height} has a malformed leading onblock trace"
@@ -6657,6 +6654,41 @@ impl Controller {
 
         Ok(())
     }
+}
+
+/// Whether `trace` is the implicit `onblock` transaction of block `height`.
+///
+/// The first action trace is the onblock call to the system account itself. A
+/// system contract may notify other accounts or send inline actions from it, and
+/// each shows up as a further action trace, so any number of them may follow. They
+/// must still be what execution produces: ordinals run 1, 2, 3 in order, only the
+/// first is a root, every other one was created by an earlier action, and all
+/// belong to this transaction and block. Anything else is a damaged entry.
+fn onblock_trace_is_well_formed(trace: &TransactionTrace, height: u32, system: Name) -> bool {
+    if trace.block_num != height {
+        return false;
+    }
+    let Some(first) = trace.action_traces.first() else {
+        return false;
+    };
+    if first.act.account != system
+        || first.act.name != ONBLOCK_NAME
+        || first.receiver != system
+        || first.creator_action_ordinal != 0
+    {
+        return false;
+    }
+    trace
+        .action_traces
+        .iter()
+        .enumerate()
+        .all(|(index, action)| {
+            let ordinal = index as u32 + 1;
+            action.action_ordinal == ordinal
+                && action.block_num == height
+                && action.trx_id == trace.id
+                && (index == 0 || (1..ordinal).contains(&action.creator_action_ordinal))
+        })
 }
 
 #[cfg(test)]
@@ -10414,6 +10446,148 @@ mod tests {
         // persisted log.
         chain.open()?;
         Ok(())
+    }
+
+    // A system contract's onblock may notify another account (or send inline
+    // actions), and then the implicit transaction has several action traces: the
+    // onblock itself, then one per notification. The restart check used to demand
+    // exactly one, so a clean restart of a history node refused its own log while
+    // the chain kept accepting blocks.
+    #[tokio::test]
+    async fn an_onblock_that_notifies_another_account_restarts_cleanly() -> Result<(), ChainError> {
+        let chain = CrashChain::new(json!({}))?;
+        let mut controller = chain.open()?;
+        let mut mempool = Mempool::new();
+        let carol = Name::from_str("carol")?;
+        mempool.add_transaction(create_account(&chain.private_key, carol, chain.chain_id)?);
+        let account_block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&account_block.id()?, &mut mempool)?;
+        controller.set_preferred_id(account_block.id()?);
+
+        let notifier = format!(
+            r#"(module
+                (import "env" "require_recipient" (func $notify (param i64)))
+                (memory (export "memory") 1)
+                (func (export "apply") (param i64 i64 i64)
+                    (call $notify (i64.const {}))))"#,
+            carol.as_u64() as i64
+        );
+        mempool.add_transaction(set_code(
+            &chain.private_key,
+            PULSE_NAME,
+            wat::parse_str(notifier).expect("valid notifier contract"),
+            chain.chain_id,
+        )?);
+        let deployment = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&deployment.id()?, &mut mempool)?;
+        controller.set_preferred_id(deployment.id()?);
+
+        // From here every block's onblock notifies carol, beside one ordinary
+        // transaction.
+        mempool.add_transaction(create_account(
+            &chain.private_key,
+            Name::from_str("dave")?,
+            chain.chain_id,
+        )?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+
+        let bytes = controller
+            .trace_log()
+            .unwrap()
+            .read_block(block.block_num())
+            .unwrap();
+        let mut pos = 0;
+        let traces = Vec::<TransactionTrace>::read(&bytes, &mut pos).unwrap();
+        let onblock = &traces[0];
+        assert_eq!(
+            onblock.action_traces.len(),
+            2,
+            "onblock plus its notification"
+        );
+        assert_eq!(onblock.action_traces[1].receiver, carol);
+        drop(controller);
+
+        chain.open()?;
+        Ok(())
+    }
+
+    fn onblock_action_trace(
+        system: Name,
+        receiver: Name,
+        ordinal: u32,
+        creator: u32,
+        height: u32,
+        trx_id: Id,
+    ) -> crate::chain::transaction::ActionTrace {
+        let act = Action::new(system, ONBLOCK_NAME, vec![], vec![]);
+        crate::chain::transaction::ActionTrace::new(
+            trx_id,
+            height,
+            BlockTimestamp::new(1),
+            act,
+            receiver,
+            false,
+            ordinal,
+            creator,
+            0,
+            CanonicalMap::default(),
+        )
+    }
+
+    #[test]
+    fn onblock_trace_shape_accepts_notifications_and_refuses_the_malformed() {
+        let system = Name::from_str("pulse").unwrap();
+        let carol = Name::from_str("carol").unwrap();
+        let id = Id::new([7; 32]);
+        let at = |receiver, ordinal, creator| {
+            onblock_action_trace(system, receiver, ordinal, creator, 9, id)
+        };
+        let trace_of = |action_traces| {
+            let mut trace = TransactionTrace::default();
+            trace.id = id;
+            trace.block_num = 9;
+            trace.action_traces = action_traces;
+            trace
+        };
+        let ok = |trace: &TransactionTrace| onblock_trace_is_well_formed(trace, 9, system);
+
+        assert!(ok(&trace_of(vec![at(system, 1, 0)])), "the plain shape");
+        assert!(
+            ok(&trace_of(vec![
+                at(system, 1, 0),
+                at(carol, 2, 1),
+                at(carol, 3, 1)
+            ])),
+            "notifications"
+        );
+        assert!(!ok(&trace_of(vec![])), "no action at all");
+        assert!(
+            !ok(&trace_of(vec![at(carol, 1, 0)])),
+            "first action not the system's"
+        );
+        assert!(
+            !ok(&trace_of(vec![at(system, 1, 0), at(carol, 2, 0)])),
+            "a second root action"
+        );
+        assert!(
+            !ok(&trace_of(vec![at(system, 1, 0), at(carol, 3, 1)])),
+            "ordinals must run 1, 2, 3"
+        );
+        assert!(
+            !ok(&trace_of(vec![at(system, 1, 0), at(carol, 2, 2)])),
+            "an action cannot be its own creator"
+        );
+        assert!(
+            !ok(&trace_of(vec![at(system, 1, 0), at(carol, 2, 5)])),
+            "creator must be an earlier action"
+        );
+        let mut foreign = trace_of(vec![at(system, 1, 0)]);
+        foreign.block_num = 8;
+        assert!(!ok(&foreign), "wrong block");
+        let mut other_trx = trace_of(vec![at(system, 1, 0), at(carol, 2, 1)]);
+        other_trx.action_traces[1].trx_id = Id::new([8; 32]);
+        assert!(!ok(&other_trx), "an action from another transaction");
     }
 
     #[tokio::test]
