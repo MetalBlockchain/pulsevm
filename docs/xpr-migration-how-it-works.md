@@ -142,8 +142,12 @@ No migration doc is credible without this. Each risk names its backstop:
   nobody uses yet; XPR is unaffected.
 - **Gateway flip goes wrong.** Routes flip one at a time, each with a
   smoke check and an abort that re-points that route at the XPR follow
-  stack — which keeps running read-only for a week as the audit source
-  and instant fallback. A bad flip is a re-point, not an incident. The
+  stack — which keeps running read-only for a week as the audit source.
+  Before A-Chain has accepted any user-visible write, a bad flip is a
+  re-point, not an incident. After one, a re-point alone can lose or
+  strand those writes: freeze the affected operations and take a
+  governance recovery decision (see the rollback section of the migration
+  plan). The
   frozen XPR full-replay index remains as the permanent pre-H archive.
 - **Exchange credits the wrong chain.** New chain ID makes protocol
   replay impossible; the remaining risk is a venue crediting an XPR-side
@@ -199,7 +203,9 @@ date gets set once every box has something checkable in it.
 - [ ] TLS certs, tunnel IDs, and A-Chain backend ports per route
   (RPC, SHiP, Hyperion, status).
 - [ ] Per-route smoke check: exact request, expected response, abort
-  action that re-points the route at the follow stack.
+  action that re-points the route at the follow stack. The re-point is
+  valid only while A-Chain has accepted no user-visible writes through
+  that route.
 - [ ] WebAuth submission endpoint URL.
 
 **Wallet, explorer, and indexer teams:**
@@ -210,7 +216,8 @@ date gets set once every box has something checkable in it.
 - [ ] XPR full-replay archive size measured, backup restored in a drill, and
   a named long-term host and storage owner assigned.
 - [ ] Explorer cutover order: RPC adapter first, history source
-  second, each with its rollback step.
+  second, each with its rollback step (a route re-point is a rollback
+  only before A-Chain has accepted user-visible writes).
 - [ ] SHiP continuity check: overlapping block numbers between old
   and new stream before the old one retires.
 

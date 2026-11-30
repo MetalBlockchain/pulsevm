@@ -511,5 +511,7 @@ recomputed at the destination.
 
 H and H+1 linkage lives in A-Chain blocks (`previous == H_ID`). The proof
 is historical from there — archived with the migration genesis, not
-re-verified per block. There is no reverse migration and no coexistence:
-XPR is abandoned at H, so every gate fails closed before H+1.
+re-verified per block. There is no reverse migration: state is never
+carried back from A-Chain to XPR, and every gate fails closed before H+1.
+XPR recovery stays available only until CONFIRMED, and only before
+A-Chain has accepted user-visible writes (see the operations runbook).

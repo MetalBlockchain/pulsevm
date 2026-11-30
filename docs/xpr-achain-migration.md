@@ -176,7 +176,7 @@ cutover keeps every hostname and only re-points backends:
 3. DNS and tunnels do not change; no client reconfiguration is required
    beyond the WebAuth submission endpoint already communicated.
 4. Keep the XPR follow stack (feed, replay, Hyperion) read-only for the
-   one-week observation window. At the end of that week stop live following,
+   one-week XPR follow period. At the end of that week stop live following,
    but retain the H-frozen XPR full-replay index and its verified backup
    permanently behind the pre-H history route. Archive storage ownership,
    access control, restore drills, and funding must be assigned before LIVE.
@@ -241,8 +241,9 @@ name an owner and block the cited phase gate until closed.
 2. Quorum-vs-flip ordering needs an abort threshold. Section 4.3 bars APIs
    below two-thirds agreeing on head, but section 6 flips routes one by
    one. Rule: if agreement drops below two-thirds mid-flip, freeze
-   remaining flips and re-point completed routes to the follow stack
-   (section 9). The two-thirds figure is a declared operational
+   remaining flips. Re-point a completed route to the follow stack only
+   if A-Chain has accepted no user-visible writes through it; otherwise
+   freeze it and take the governance recovery decision (section 9). The two-thirds figure is a declared operational
    threshold; the exact MetalGo subnet stake mechanics live outside this
    repo and must be confirmed against the deployed subnet config before
    validator boot. Owner: chain operators. Blocks validator boot.

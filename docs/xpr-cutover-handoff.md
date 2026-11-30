@@ -184,8 +184,10 @@ against independently replayed XPR state:
   closed (roster no longer matches state) and restarts the ceremony. Freeze
   close to H.
 - **Gateways and RPC.** JSON-RPC/HTTPS endpoints, exchanges, and indexers
-  cut over at H+1 to the A-Chain; XPR endpoints are abandoned at H with no
-  coexistence period. Coordinate the switch per client, not per block.
+  cut over at H+1 to the A-Chain. XPR endpoints are retired at H for
+  new traffic, but XPR recovery stays available until CONFIRMED and only
+  before A-Chain accepts user-visible writes. Coordinate the switch per
+  client, not per block.
 - **XPR may continue or fork; the cutover does not stop it.** A-Chain becomes
   canonical because governance, applications, wallets, exchanges, and public
   endpoints move there. Do not promise that XPR halts, stalls at H, or cannot
@@ -198,7 +200,7 @@ against independently replayed XPR state:
   onward. The XPR full-replay index is frozen at H and retained permanently
   as the pre-cut archive; a history router sends pre-H transaction lookups
   there and newer queries to A-Chain Hyperion. Live XPR following ends after
-  the one-week observation window, but the archive remains backed up and
+  the one-week XPR follow period, but the archive remains backed up and
   queryable. Its production size still needs a mainnet-volume measurement.
 
 ## 5. Files
