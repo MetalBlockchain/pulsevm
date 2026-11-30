@@ -995,6 +995,13 @@ impl Vm for VirtualMachine {
             Err(error) if error.is_fatal_consistency() => {
                 abort_on_fatal_consistency("block building", &error)
             }
+            Err(error) if error.is_empty_block_skipped() => {
+                // Every producer that is not currently producing lands here on
+                // each wake-up, so it is debug: the real failures below stay at
+                // error level.
+                debug!("no block built: {error}");
+                return Err(Status::internal(format!("could not build block: {error}")));
+            }
             Err(error) => {
                 // A failed build is otherwise silent: MetalGo only retries on
                 // new mempool activity, so log the cause where operators look.

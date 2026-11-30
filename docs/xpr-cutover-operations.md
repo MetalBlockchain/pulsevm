@@ -1165,6 +1165,17 @@ block timestamp stays the source of `head_block_time`. This refreshes client
 expiry anchors after idle periods. Empty blocks run onblock and consume history
 storage; their cadence is a local production policy, not a new validation rule.
 
+The interval is the node setting `empty_block_interval_ms` (default 5000, allowed
+500 to 60000, rounded up to whole 500 ms slots; a value outside the range stops the
+node at start with a config error). It also sets how fast an idle chain grows, and
+so how long a validator can be down before it is far enough behind to state-sync:
+`state_sync_min_blocks_behind` (1024) times the interval, which is about 85 minutes
+at the default. Raise the interval to lengthen that window; clients then see head
+time advance less often on an idle chain. Producers that are not the scheduled one
+log "no block built: ... built block has no transactions" at debug level on each
+wake-up: it is the normal outcome for them, not a failure, and every other build
+error is still logged at error level.
+
 For a continuous-history provider configure `history_provider=true`,
 `block_production_enabled=false`, `state_sync_enabled=false`, and
 `state_history_enabled=true`, with no producer key. Use the same canonical

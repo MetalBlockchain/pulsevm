@@ -1701,6 +1701,9 @@ impl Controller {
             ChainError::ParseError(format!("failed to parse node config JSON: {e}"))
         })?);
         let node_config = self.node_config.as_ref().unwrap();
+        node_config
+            .validate_empty_block_interval()
+            .map_err(ChainError::ParseError)?;
         if node_config.history_provider
             && (node_config.state_sync_enabled
                 || node_config.block_production_enabled
@@ -2939,6 +2942,10 @@ impl Controller {
         // advance to the first slot after the parent when wall-clock time has
         // not moved far enough yet.
         let wall_clock_timestamp: BlockTimestamp = TimePoint::now().into();
+        let empty_block_interval_slots = self
+            .node_config
+            .as_ref()
+            .map_or(10, |config| config.empty_block_interval_slots());
         let parent_timestamp = self.timestamp_for_parent(&self.preferred_id)?;
         let timestamp = BlockTimestamp::new(
             wall_clock_timestamp
@@ -3233,9 +3240,9 @@ impl Controller {
         let rejected_batch_without_deferred =
             rejected_input_transaction && !had_deferred_transactions;
 
-        // Rate-limit empty-pool builds to one per five seconds (ten slots). This
-        // keeps head time current for clients after quiet periods. If woken by
-        // transactions and every input transaction was rejected during
+        // Rate-limit empty-pool builds to one per `empty_block_interval_ms`
+        // (five seconds by default). This keeps head time current for clients after quiet periods.
+        // If woken by transactions and every input transaction was rejected during
         // execution, return an empty block instead of an RPC build error.
         // Otherwise the VM reports a failed build after correctly dropping the
         // bad transactions; the engine may stop its current production attempt
@@ -3243,11 +3250,11 @@ impl Controller {
         // verification path.
         if transaction_receipts.is_empty()
             && !rejected_batch_without_deferred
-            && timestamp.slot().saturating_sub(parent_timestamp.slot()) < 10
+            && timestamp.slot().saturating_sub(parent_timestamp.slot()) < empty_block_interval_slots
         {
             db.arena_undo(); // discard the empty block's session
-            return Err(ChainError::NetworkError(format!(
-                "built block has no transactions"
+            return Err(ChainError::EmptyBlockSkipped(format!(
+                "empty-block interval of {empty_block_interval_slots} slots not reached"
             )));
         }
 
@@ -8884,6 +8891,33 @@ mod tests {
         init_test_controller_with_protocol_upgrades(&[])
     }
 
+    fn init_test_controller_with_config(
+        extra: serde_json::Value,
+    ) -> Result<(Controller, PrivateKey, Id, TempDir), ChainError> {
+        let chain_id =
+            Id::from_str("c8c4a47932fc0a938972f48f32489e7e91f024697e498ceb3d3c3afcf28f68b6")
+                .unwrap();
+        let private_key =
+            PrivateKey::from_str("PVT_K1_5G7JEG7CWZkGfnaQePCcJSNgocGFoeCxG1pU7r1B6rY2gueez")?;
+        let mut controller = Controller::new();
+        let temp_path = get_temp_dir();
+        let mut config = json!({
+            "producer_name": "pulse",
+            "producer_key": private_key.to_string(),
+        });
+        config
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        controller.initialize(
+            &chain_id,
+            &config.to_string().into_bytes(),
+            &generate_genesis(&private_key).to_vec(),
+            temp_path.path().to_str().unwrap(),
+        )?;
+        Ok((controller, private_key, chain_id, temp_path))
+    }
+
     fn init_test_controller_with_protocol_upgrades(
         upgrade_bytes: &[u8],
     ) -> Result<(Controller, PrivateKey, Id, TempDir), ChainError> {
@@ -9495,6 +9529,50 @@ mod tests {
             "building must evict expired transactions even when called without the timer"
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_second_empty_build_inside_the_interval_is_the_expected_skip()
+    -> Result<(), ChainError> {
+        let (mut controller, _key, _chain_id, _temp) = init_test_controller()?;
+        let mut mempool = Mempool::new();
+        let first = controller.build_block(&mut mempool).await?;
+        controller.set_preferred_id(first.id()?);
+
+        let error = controller.build_block(&mut mempool).await.unwrap_err();
+
+        assert!(error.is_empty_block_skipped(), "{error}");
+        assert!(!error.is_fatal_consistency());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_empty_block_interval_comes_from_the_node_config() -> Result<(), ChainError> {
+        // One slot: any later build is already past the interval.
+        let (mut controller, _key, _chain_id, _temp) =
+            init_test_controller_with_config(json!({"empty_block_interval_ms": 500}))?;
+        let mut mempool = Mempool::new();
+        let first = controller.build_block(&mut mempool).await?;
+        controller.set_preferred_id(first.id()?);
+
+        let second = controller.build_block(&mut mempool).await?;
+
+        assert!(second.transactions.is_empty());
+        assert_eq!(second.block_num(), first.block_num() + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn an_out_of_range_empty_block_interval_refuses_to_start() {
+        for ms in [0u64, 100, 3_600_000] {
+            let error = init_test_controller_with_config(json!({"empty_block_interval_ms": ms}))
+                .err()
+                .expect("must refuse");
+            assert!(
+                error.to_string().contains("empty_block_interval_ms"),
+                "{error}"
+            );
+        }
     }
 
     // Rejecting a retained pending block undoes its state and restores the base.
