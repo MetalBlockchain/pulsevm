@@ -70,6 +70,7 @@ use crate::{
         TransactionStatus,
         leap_error::{
             ACCOUNT_QUERY,
+            CONTRACT_TABLE_QUERY,
             EXPIRED_TX,
             PACKED_TRANSACTION_TYPE,
             TRANSACTION_EXCEPTION,
@@ -236,6 +237,16 @@ pub(crate) fn admission_error(error: ChainError) -> ErrorObjectOwned {
     match typed {
         Some(typed) => typed.rpc_error(error.to_string()),
         None => error.into(),
+    }
+}
+
+/// A `get_table_rows` failure as nodeos reports it: a request that names a
+/// table, index or key the chain cannot serve is a `contract_table_query_exception`,
+/// anything else keeps the generic fault shape.
+fn table_query_error(error: ChainError) -> ErrorObjectOwned {
+    match error {
+        ChainError::TableQuery(message) => CONTRACT_TABLE_QUERY.rpc_error(message),
+        other => other.into(),
     }
 }
 
@@ -1023,23 +1034,7 @@ impl RpcServer for RpcService {
             packed_trx,
         )
         .map_err(admission_error)?;
-
-        // Validate and admit; only gossip a transaction we hadn't already seen.
-        let newly_added = self
-            .admit_transaction(packed_trx.clone())
-            .await
-            .map_err(admission_error)?;
-        if newly_added {
-            let nm = self.network_manager.read().await;
-            let gossipable_msg = Gossipable::new(GossipType::Transaction, packed_trx.clone())?;
-            nm.gossip(gossipable_msg).await?;
-        }
-
-        // Return a simple response
-        Ok(IssueTxResponse {
-            tx_id: packed_trx.id().clone(),
-            status: TransactionStatus::Admitted,
-        })
+        self.issue_packed(packed_trx).await
     }
 
     async fn get_required_keys(
@@ -1107,21 +1102,23 @@ impl RpcServer for RpcService {
         let controller = self.controller.read().await;
         let db = controller.database();
         require_account(&db, code)?;
-        let response = db.get_table_rows(
-            json.unwrap_or(false),
-            code.as_u64(),
-            &scope,
-            table.as_u64(),
-            &table_key.unwrap_or_default(),
-            &lower_bound.unwrap_or_default().0,
-            &upper_bound.unwrap_or_default().0,
-            limit.unwrap_or(I32Flex(10)).0 as u32,
-            &key_type,
-            &index_position.map_or_else(|| "1".to_string(), |position| position.0),
-            &encode_type.unwrap_or_else(|| "dec".to_string()),
-            reverse.unwrap_or(false),
-            show_payer.unwrap_or(false),
-        )?;
+        let response = db
+            .get_table_rows(
+                json.unwrap_or(false),
+                code.as_u64(),
+                &scope,
+                table.as_u64(),
+                &table_key.unwrap_or_default(),
+                &lower_bound.unwrap_or_default().0,
+                &upper_bound.unwrap_or_default().0,
+                limit.unwrap_or(I32Flex(10)).0 as u32,
+                &key_type,
+                &index_position.map_or_else(|| "1".to_string(), |position| position.0),
+                &encode_type.unwrap_or_else(|| "dec".to_string()),
+                reverse.unwrap_or(false),
+                show_payer.unwrap_or(false),
+            )
+            .map_err(table_query_error)?;
 
         let rows: Value = serde_json::from_str(&response).map_err(|e| {
             ErrorObjectOwned::owned(500, "serialization_error", Some(format!("{}", e)))
@@ -1131,8 +1128,185 @@ impl RpcServer for RpcService {
     }
 }
 
+impl RpcService {
+    /// Validate and admit an already-packed transaction; only gossip one we had
+    /// not seen before.
+    async fn issue_packed(
+        &self,
+        packed_trx: PackedTransaction,
+    ) -> Result<IssueTxResponse, ErrorObjectOwned> {
+        let newly_added = self
+            .admit_transaction(packed_trx.clone())
+            .await
+            .map_err(admission_error)?;
+        if newly_added {
+            let nm = self.network_manager.read().await;
+            let gossipable_msg = Gossipable::new(GossipType::Transaction, packed_trx.clone())?;
+            nm.gossip(gossipable_msg).await?;
+        }
+
+        Ok(IssueTxResponse {
+            tx_id: packed_trx.id().clone(),
+            status: TransactionStatus::Admitted,
+        })
+    }
+}
+
 // Public wrapper methods for nodeos compatibility layer
 impl RpcService {
+    /// Pack the pieces of a pushed transaction without admitting it. The
+    /// transaction routes that can answer with a failure trace need the id of a
+    /// transaction admission is about to reject.
+    pub fn pack_tx_compat(
+        signatures: Vec<Signature>,
+        compression: TransactionCompression,
+        packed_context_free_data: Bytes,
+        packed_trx: Bytes,
+    ) -> Result<PackedTransaction, ErrorObjectOwned> {
+        PackedTransaction::new(
+            signatures,
+            compression,
+            packed_context_free_data,
+            packed_trx,
+        )
+        .map_err(admission_error)
+    }
+
+    pub async fn issue_packed_tx_compat(
+        &self,
+        packed_trx: PackedTransaction,
+    ) -> Result<crate::api::IssueTxResponse, ErrorObjectOwned> {
+        self.issue_packed(packed_trx).await
+    }
+
+    /// The active schedule as `(version, [(producer, block signing key)])`.
+    pub async fn get_producer_schedule_compat(&self) -> (u32, Vec<(Name, String)>) {
+        let controller = self.controller.read().await;
+        let schedule = controller.active_producer_schedule();
+        (
+            schedule.version,
+            schedule
+                .producers
+                .iter()
+                .map(|p| (p.producer_name, p.block_signing_key.to_string()))
+                .collect(),
+        )
+    }
+
+    /// Protocol upgrades this chain has activated, oldest first, as
+    /// `(digest, activation block)`.
+    pub async fn get_activated_protocol_features_compat(
+        &self,
+    ) -> Result<Vec<([u8; 32], u32)>, ErrorObjectOwned> {
+        let controller = self.controller.read().await;
+        Ok(controller.database().activated_protocol_features()?)
+    }
+
+    /// The system contract's `producers` rows, ABI-decoded and ordered by the
+    /// votes index, which is what `get_producers` lists.
+    pub async fn get_producers_table_compat(&self) -> Result<Value, ErrorObjectOwned> {
+        let system = {
+            let controller = self.controller.read().await;
+            controller.database().system_accounts().system
+        };
+        self.get_table_rows_compat(
+            Some(true),
+            system,
+            system.to_string(),
+            Name::from_str("producers").expect("static name"),
+            None,
+            None,
+            None,
+            Some(I32Flex(1000)),
+            "float64".to_string(),
+            Some(StringFlex("2".to_string())),
+            None,
+            Some(false),
+            Some(false),
+        )
+        .await
+    }
+
+    /// `get_consensus_parameters`: the live `chain_config` plus the WASM limits,
+    /// which are a build constant rather than chain state.
+    pub async fn get_consensus_parameters_compat(&self) -> Result<Value, ErrorObjectOwned> {
+        let controller = self.controller.read().await;
+        let config = controller.database().chain_config()?;
+        let [
+            max_mutable_global_bytes,
+            max_table_elements,
+            max_section_elements,
+            max_linear_memory_init,
+            max_func_local_bytes,
+            max_nested_structures,
+            max_symbol_bytes,
+            max_module_bytes,
+            max_code_bytes,
+            max_pages,
+            max_call_depth,
+        ] = pulsevm_chaindb::WASM_CONFIG;
+        Ok(serde_json::json!({
+            "chain_config": {
+                "max_block_net_usage": config.max_block_net_usage,
+                "target_block_net_usage_pct": config.target_block_net_usage_pct,
+                "max_transaction_net_usage": config.max_transaction_net_usage,
+                "base_per_transaction_net_usage": config.base_per_transaction_net_usage,
+                "net_usage_leeway": config.net_usage_leeway,
+                "context_free_discount_net_usage_num": config.context_free_discount_net_usage_num,
+                "context_free_discount_net_usage_den": config.context_free_discount_net_usage_den,
+                "max_block_cpu_usage": config.max_block_cpu_usage,
+                "target_block_cpu_usage_pct": config.target_block_cpu_usage_pct,
+                "max_transaction_cpu_usage": config.max_transaction_cpu_usage,
+                "min_transaction_cpu_usage": config.min_transaction_cpu_usage,
+                "max_transaction_lifetime": config.max_transaction_lifetime,
+                "deferred_trx_expiration_window": config.deferred_trx_expiration_window,
+                "max_transaction_delay": config.max_transaction_delay,
+                "max_inline_action_size": config.max_inline_action_size,
+                "max_inline_action_depth": config.max_inline_action_depth,
+                "max_authority_depth": config.max_authority_depth,
+            },
+            "wasm_config": {
+                "max_mutable_global_bytes": max_mutable_global_bytes,
+                "max_table_elements": max_table_elements,
+                "max_section_elements": max_section_elements,
+                "max_linear_memory_init": max_linear_memory_init,
+                "max_func_local_bytes": max_func_local_bytes,
+                "max_nested_structures": max_nested_structures,
+                "max_symbol_bytes": max_symbol_bytes,
+                "max_module_bytes": max_module_bytes,
+                "max_code_bytes": max_code_bytes,
+                "max_pages": max_pages,
+                "max_call_depth": max_call_depth,
+            },
+        }))
+    }
+
+    /// An account's `(code_hash, wasm, abi)` bytes; empty wasm/abi for an
+    /// account that has no contract.
+    pub async fn get_code_and_abi_compat(
+        &self,
+        account: Name,
+        what: &str,
+    ) -> Result<(Id, Vec<u8>, Vec<u8>), ErrorObjectOwned> {
+        let controller = self.controller.read().await;
+        let db = controller.database();
+        if !db.is_account(account.as_u64())? {
+            return Err(ACCOUNT_QUERY.rpc_error(format!(
+                "unable to retrieve account {what} (unknown key (eosio::chain::name): {account})"
+            )));
+        }
+        let (code_hash, vm_type, vm_version) = db.account_code_hash_vm(account.as_u64())?;
+        let wasm = if code_hash == [0u8; 32] {
+            Vec::new()
+        } else {
+            db.get_code_bytes_by_hash(&code_hash, vm_type, vm_version)?
+        };
+        let abi = db
+            .arena_account_abi_bytes(account.as_u64())
+            .unwrap_or_default();
+        Ok((Id::new(code_hash), wasm, abi))
+    }
+
     pub async fn get_info_compat(&self) -> Result<crate::api::GetInfoResponse, ErrorObjectOwned> {
         <Self as RpcServer>::get_info(self).await
     }
@@ -2444,7 +2618,8 @@ mod tests {
 
         let (code, body) = nodeos_response(&service, "/v1/chain/unknown", "{}").await;
         assert_eq!(code, 404);
-        assert_eq!(body["error"]["name"], "unknown_method");
+        assert_eq!(body["error"]["name"], "exception");
+        assert_eq!(body["error"]["details"][0]["message"], "Unknown Endpoint");
 
         let status = crate::api::nodeos_compat::handle_nodeos_request(&service, "/rpc", "{}")
             .await
@@ -3039,5 +3214,418 @@ mod tests {
         let response: serde_json::Value = serde_json::from_str(&response).unwrap();
         assert_eq!(response["id"], 1);
         assert_eq!(response["result"]["head_block_num"], 1);
+    }
+
+    // ---- native routes beyond the core query set -----------------------------
+
+    #[tokio::test]
+    async fn supported_apis_lists_exactly_the_routes_that_are_served() {
+        // Arrange
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+        let (code, listed) = nodeos_response(&service, "/v1/node/get_supported_apis", "").await;
+        assert_eq!(code, 200);
+        let listed: Vec<String> = listed["apis"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|api| api.as_str().unwrap().to_string())
+            .collect();
+
+        // Act: probe every registered route with an empty query body. A served
+        // route answers anything but a 404/501 routing answer.
+        let mut served = Vec::new();
+        for method in crate::api::nodeos_compat::CHAIN_HANDLER_METHODS {
+            let url = format!("/v1/chain/{method}");
+            let (code, body) = nodeos_response(&service, &url, "{}").await;
+            let unserved_shape =
+                (code == 404 || code == 501) && body["error"]["name"] == "exception";
+            if !unserved_shape {
+                served.push(url);
+            }
+        }
+        served.push("/v1/node/get_supported_apis".to_string());
+        served.sort();
+
+        // Assert
+        assert_eq!(listed, served);
+        for unserved in [
+            "get_block_header_state",
+            "get_scheduled_transactions",
+            "get_accounts_by_authorizers",
+        ] {
+            assert!(
+                !listed.contains(&format!("/v1/chain/{unserved}")),
+                "{unserved}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn routes_pulsevm_cannot_serve_answer_in_nodeos_json_shape_not_plain_text() {
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+        for method in [
+            "get_block_header_state",
+            "get_scheduled_transactions",
+            "compute_transaction",
+            "send_read_only_transaction",
+        ] {
+            let (code, body) =
+                nodeos_response(&service, &format!("/v1/chain/{method}"), "{}").await;
+            assert_eq!(code, 501, "{method}");
+            assert_eq!(body["code"], 501);
+            assert_eq!(body["error"]["name"], "exception");
+            assert!(
+                body["error"]["details"][0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(method)
+            );
+        }
+        // nodeos 5.0.3 does not route this one at all.
+        let (code, body) = nodeos_response(
+            &service,
+            "/v1/chain/get_accounts_by_authorizers",
+            r#"{"accounts":["pulse"]}"#,
+        )
+        .await;
+        assert_eq!(code, 404);
+        assert_eq!(body["error"]["details"][0]["message"], "Unknown Endpoint");
+        let (code, _) = nodeos_response(&service, "/v1/node/nothing", "{}").await;
+        assert_eq!(code, 404);
+    }
+
+    #[tokio::test]
+    async fn send_transaction2_answers_failure_traces_only_for_execution_time_failures() {
+        let (service, _mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let send = |packed: &PackedTransaction, trace: bool| {
+            let body = format!(
+                r#"{{"return_failure_trace":{trace},"retry_trx":false,"transaction":{}}}"#,
+                push_body(packed)
+            );
+            let service = service.clone();
+            async move { nodeos_response(&service, "/v1/chain/send_transaction2", &body).await }
+        };
+        let missing = action_tx(
+            "nocontract",
+            TimePointSec::maximum(),
+            &genesis_key,
+            &chain_id,
+        );
+
+        // Without the flag the failure is the usual typed error.
+        let (code, body) = send(&missing, false).await;
+        assert_typed(code, &body, 500, 3_040_000, "transaction_exception");
+
+        // With it nodeos answers 202 and puts the failure in `processed.except`.
+        let (code, body) = send(&missing, true).await;
+        assert_eq!(code, 202, "{body}");
+        assert_eq!(body["transaction_id"], missing.id().to_string());
+        assert_eq!(body["processed"]["id"], missing.id().to_string());
+        assert_eq!(body["processed"]["except"]["name"], "transaction_exception");
+        assert_eq!(body["processed"]["except"]["code"], 3_040_000);
+        assert!(body["processed"]["receipt"].is_null());
+
+        // Expiry is decided before execution, so it stays an error.
+        let expired = action_tx(
+            "nocontract",
+            TimePointSec::new(1_577_836_800),
+            &genesis_key,
+            &chain_id,
+        );
+        let (code, body) = send(&expired, true).await;
+        assert_typed(code, &body, 500, 3_040_005, "expired_tx_exception");
+    }
+
+    #[tokio::test]
+    async fn push_transactions_reports_each_transaction_and_writes_failures_as_text() {
+        let (service, _mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        // A test node has no peers to gossip to, so an admitted transaction cannot
+        // be pushed here; the success entry is covered by the response builder's
+        // unit test. Two failures of different kinds exercise the batch.
+        let expired = action_tx(
+            "nocontract",
+            TimePointSec::new(1_577_836_800),
+            &genesis_key,
+            &chain_id,
+        );
+        let missing = action_tx(
+            "nocontract",
+            TimePointSec::maximum(),
+            &genesis_key,
+            &chain_id,
+        );
+        let body = format!("[{},{}]", push_body(&expired), push_body(&missing));
+
+        let (code, results) = nodeos_response(&service, "/v1/chain/push_transactions", &body).await;
+
+        assert_eq!(code, 202, "{results}");
+        assert_eq!(results[0]["transaction_id"], "0".repeat(64));
+        assert!(
+            results[0]["processed"]["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("3040005 expired_tx_exception: ")
+        );
+        assert_eq!(results[1]["transaction_id"], "0".repeat(64));
+        let error = results[1]["processed"]["error"].as_str().unwrap();
+        assert!(
+            error.starts_with("3040000 transaction_exception: Transaction exception\n"),
+            "{error}"
+        );
+        assert!(error.contains("nocontract"), "{error}");
+        let (code, empty) = nodeos_response(&service, "/v1/chain/push_transactions", "[]").await;
+        assert_eq!((code, empty), (202, json!([])));
+    }
+
+    #[tokio::test]
+    async fn block_routes_carry_extensions_and_the_raw_block_drops_derived_fields() {
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+
+        let (code, block) =
+            nodeos_response(&service, "/v1/chain/get_block", r#"{"block_num_or_id":1}"#).await;
+        assert_eq!(code, 200);
+        assert_eq!(block["header_extensions"], json!([]));
+        assert_eq!(block["block_extensions"], json!([]));
+        assert!(block["producer_signature"].is_string());
+        assert!(block["id"].is_string());
+
+        let (code, raw) = nodeos_response(
+            &service,
+            "/v1/chain/get_raw_block",
+            r#"{"block_num_or_id":"1"}"#,
+        )
+        .await;
+        assert_eq!(code, 200);
+        let mut keys: Vec<&str> = raw
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "action_mroot",
+                "block_extensions",
+                "confirmed",
+                "header_extensions",
+                "new_producers",
+                "previous",
+                "producer",
+                "producer_signature",
+                "schedule_version",
+                "timestamp",
+                "transaction_mroot",
+                "transactions"
+            ]
+        );
+
+        let (code, header) = nodeos_response(
+            &service,
+            "/v1/chain/get_block_header",
+            r#"{"block_num_or_id":1}"#,
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(header["id"], block["id"]);
+        assert_eq!(
+            header["signed_block_header"]["producer_signature"],
+            block["producer_signature"]
+        );
+        assert_eq!(
+            header["signed_block_header"]["header_extensions"],
+            json!([])
+        );
+        assert!(header.get("block_extensions").is_none());
+        let (_, with) = nodeos_response(
+            &service,
+            "/v1/chain/get_block_header",
+            r#"{"block_num_or_id":1,"include_extensions":true}"#,
+        )
+        .await;
+        assert_eq!(with["block_extensions"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn chain_description_routes_serve_what_the_node_holds() {
+        let (service, _mempool, genesis_key, _chain_id, _temp) = service_with_genesis();
+
+        let (code, schedule) =
+            nodeos_response(&service, "/v1/chain/get_producer_schedule", "{}").await;
+        assert_eq!(code, 200);
+        let producer = &schedule["active"]["producers"][0];
+        assert_eq!(producer["producer_name"], "pulse");
+        let legacy = AuthorityPublicKey::from_string(&genesis_key.get_public_key().to_string())
+            .unwrap()
+            .to_legacy_string();
+        assert_eq!(producer["authority"][1]["keys"][0]["key"], legacy);
+        assert!(schedule["pending"].is_null() && schedule["proposed"].is_null());
+
+        let (code, params) =
+            nodeos_response(&service, "/v1/chain/get_consensus_parameters", "").await;
+        assert_eq!(code, 200);
+        assert_eq!(params["chain_config"]["max_block_net_usage"], 1_048_576);
+        assert_eq!(params["wasm_config"]["max_call_depth"], 251);
+
+        let (code, features) =
+            nodeos_response(&service, "/v1/chain/get_activated_protocol_features", "{}").await;
+        assert_eq!(code, 200);
+        assert_eq!(features["activated_protocol_features"], json!([]));
+
+        let (code, code_info) = nodeos_response(
+            &service,
+            "/v1/chain/get_code",
+            r#"{"account_name":"pulse","code_as_wasm":true}"#,
+        )
+        .await;
+        assert_eq!(code, 200, "{code_info}");
+        assert_eq!(code_info["account_name"], "pulse");
+        assert_eq!(code_info["wasm"], "");
+        // The system account carries the built-in ABI, decoded here and base64 below.
+        assert!(code_info["abi"]["structs"].is_array(), "{code_info}");
+        let (code, raw) = nodeos_response(
+            &service,
+            "/v1/chain/get_raw_code_and_abi",
+            r#"{"account_name":"pulse"}"#,
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(!raw["abi"].as_str().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_transaction_id_matches_the_id_nodeos_computed_for_the_same_transaction() {
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+        // The un-exploded form (action data as hex) from the recorded corpus,
+        // for which nodeos 5.0.3 answered the id asserted below.
+        let transaction = r#"{"expiration":"2020-01-01T00:00:00","ref_block_num":29813,"ref_block_prefix":3336436344,"max_net_usage_words":0,"max_cpu_usage_ms":0,"delay_sec":0,"context_free_actions":[],"actions":[{"account":"eosio.token","name":"transfer","authorization":[{"actor":"eosio","permission":"active"}],"data":"0000000000ea305500408c7a02ea3055102700000000000004585052000000000b636f6e666f726d616e6365"}],"transaction_extensions":[]}"#;
+
+        let (code, id) =
+            nodeos_response(&service, "/v1/chain/get_transaction_id", transaction).await;
+
+        assert_eq!(code, 200);
+        assert_eq!(
+            id,
+            "d729b223bda4ae74a49d742c15dfbc64cb1ff31197b37cd0c147b81348aa128e"
+        );
+        let (code, body) =
+            nodeos_response(&service, "/v1/chain/get_transaction_id", "[1,2,3]").await;
+        assert_typed(code, &body, 400, 3_200_006, "invalid_http_request");
+    }
+
+    #[tokio::test]
+    async fn producers_without_a_system_contract_report_a_table_query_error() {
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+
+        let (code, body) = nodeos_response(
+            &service,
+            "/v1/chain/get_producers",
+            r#"{"json":true,"limit":5}"#,
+        )
+        .await;
+        assert_typed(
+            code,
+            &body,
+            500,
+            3_060_003,
+            "contract_table_query_exception",
+        );
+        assert!(
+            body["error"]["details"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not specified in the ABI")
+        );
+
+        // nodeos reads an empty object as a missing body on this route.
+        let (code, body) = nodeos_response(&service, "/v1/chain/get_producers", "{}").await;
+        assert_typed(code, &body, 400, 3_200_006, "invalid_http_request");
+    }
+
+    #[tokio::test]
+    async fn table_rows_mistakes_carry_contract_table_query_codes() {
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+        for request in [
+            r#"{"code":"pulse","scope":"pulse","table":"global","json":true}"#,
+            r#"{"code":"pulse","scope":"pulse","table":"producers","json":true,"index_position":2,"key_type":"foo"}"#,
+            r#"{"code":"pulse","scope":"pulse","table":"producers","json":true,"index_position":"nonsense","key_type":"float64"}"#,
+        ] {
+            let (code, body) = nodeos_response(&service, "/v1/chain/get_table_rows", request).await;
+            assert_typed(
+                code,
+                &body,
+                500,
+                3_060_003,
+                "contract_table_query_exception",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn get_required_keys_without_a_transaction_is_a_500_invalid_transaction() {
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+        for request in [
+            r#"{"available_keys":[]}"#,
+            r#"{"transaction":null,"available_keys":[]}"#,
+        ] {
+            let (code, body) =
+                nodeos_response(&service, "/v1/chain/get_required_keys", request).await;
+            assert_typed(code, &body, 500, 3_010_006, "transaction_type_exception");
+        }
+        // A non-object body is still an unparsable request.
+        let (code, body) =
+            nodeos_response(&service, "/v1/chain/get_required_keys", "[1,2,3]").await;
+        assert_typed(code, &body, 400, 3_200_006, "invalid_http_request");
+    }
+
+    /// Replay request bodies from nodeos 5.0.3's conformance corpus and compare
+    /// the HTTP status, `error.name` and top-level key set with what nodeos
+    /// answered. The fixture is a hand-picked subset (only requests whose answer
+    /// does not depend on the contracts of the recorded chain), so the test is
+    /// offline and deterministic.
+    #[tokio::test]
+    async fn recorded_nodeos_answers_match_on_status_error_name_and_keys() {
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+        let fixture = include_str!("../../tests/fixtures/leap_corpus_subset.jsonl");
+        let mut replayed = 0;
+        for line in fixture.lines().filter(|line| !line.trim().is_empty()) {
+            let case: serde_json::Value = serde_json::from_str(line).unwrap();
+            let id = case["id"].as_str().unwrap();
+            let body = case["body"].as_str().unwrap_or("");
+
+            let (code, answer) =
+                nodeos_response(&service, case["path"].as_str().unwrap(), body).await;
+
+            assert_eq!(
+                code as i64,
+                case["status"].as_i64().unwrap(),
+                "{id}: {answer}"
+            );
+            if let Some(name) = case["error_name"].as_str() {
+                assert_eq!(answer["error"]["name"], name, "{id}: {answer}");
+            }
+            match &case["keys"] {
+                serde_json::Value::Array(expected) => {
+                    let mut actual: Vec<&str> = answer
+                        .as_object()
+                        .unwrap()
+                        .keys()
+                        .map(String::as_str)
+                        .collect();
+                    actual.sort_unstable();
+                    let expected: Vec<&str> =
+                        expected.iter().map(|k| k.as_str().unwrap()).collect();
+                    assert_eq!(actual, expected, "{id}");
+                }
+                // A bare JSON string, as `get_transaction_id` answers.
+                serde_json::Value::String(kind) if kind == "str" => {
+                    assert!(answer.is_string(), "{id}")
+                }
+                other => panic!("{id}: unexpected key spec {other}"),
+            }
+            replayed += 1;
+        }
+        assert!(replayed >= 20, "fixture shrank to {replayed} cases");
     }
 }

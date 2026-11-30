@@ -14,23 +14,77 @@ not work with the supported MetalGo router.
 
 ## Supported chain methods
 
-PulseVM currently registers these `/v1/chain` methods:
+Every route below is registered as an exact path. Served natively:
 
-- `get_info`, `get_account`, `get_block`, `get_block_info`
-- `get_abi`, `get_raw_abi`, `get_table_rows`, `get_table_by_scope`
-- `get_currency_balance`, `get_currency_stats`, `get_code_hash`
-- `get_required_keys`, `push_transaction`, and `send_transaction`
+- `get_info`, `get_account`, `get_block`, `get_block_info`, `get_block_header`,
+  `get_raw_block`
+- `get_abi`, `get_raw_abi`, `get_code`, `get_raw_code_and_abi`, `get_code_hash`
+- `get_table_rows`, `get_table_by_scope`, `get_currency_balance`,
+  `get_currency_stats`
+- `get_required_keys`, `get_transaction_id`, `get_transaction_status`
+- `get_producers`, `get_producer_schedule`, `get_activated_protocol_features`,
+  `get_consensus_parameters`
+- `push_transaction`, `send_transaction`, `push_transactions`, `send_transaction2`
+- `/v1/node/get_supported_apis`, which lists exactly the routes above (a test
+  compares it with what the router actually serves)
 
-Requests use JSON POST bodies. `push_transaction` and `send_transaction`
-accept the Antelope packed transaction fields and submit through PulseVM's
-transaction admission path. Unsupported methods return an Antelope-shaped
-404 response.
+Requests use JSON POST bodies. Submission routes accept the Antelope packed
+transaction fields and go through PulseVM's admission path.
 
-`get_block` returns each packed transaction together with its structurally
-decoded transaction and action objects (account, action name, authorization,
-and raw action data bytes). It does not ABI-decode action data into contract
-fields; pollers use the chain's ABI for that step. Generated receipts that only
-carry a transaction ID cannot return the original packed transaction.
+Routes nodeos 5 serves that PulseVM cannot answer, and what they return instead.
+Each is registered so the answer is nodeos's JSON error and not the router's
+plain-text `404 page not found`:
+
+| Route | Answer | Why |
+|---|---|---|
+| `get_block_header_state` | 501 | PulseVM has no DPoS `block_header_state` |
+| `get_scheduled_transactions` | 501 | the deferred-transaction table is not exposed over HTTP |
+| `compute_transaction`, `send_read_only_transaction` | 501 | a transaction runs only when a block is built |
+| `get_accounts_by_authorizers` | 404 `Unknown Endpoint` | nodeos 5.0.3 does not serve it either |
+| any other path | 404 `Unknown Endpoint` | as nodeos |
+
+A path that was never registered with the MetalGo router still gets the
+router's own plain-text 404: the node cannot answer a path it is not routed.
+
+Notes on individual routes:
+
+- `get_block` returns each packed transaction with its structurally decoded
+  transaction and action objects (action data stays raw bytes; pollers use the
+  chain's ABI). Blocks carry `header_extensions` (as `[[id, "hex"]]`) and
+  `block_extensions`. `get_raw_block` is the block without the derived `id`,
+  `block_num` and `ref_block_prefix`; `get_block_header` answers
+  `{id, signed_block_header}` (plus `block_extensions` with
+  `include_extensions`).
+- `send_transaction2` answers 202 with `{transaction_id, processed}`. With
+  `return_failure_trace: true`, a failure raised while nodeos would execute the
+  transaction (a transaction exception, expiration too far, unsatisfied
+  authorization) is a 202 whose `processed.except` carries it; expiry, a
+  duplicate and an undecodable transaction stay errors, as in nodeos. Because
+  PulseVM runs a transaction only when its block is built, `processed` has no
+  receipt and no action traces: poll `get_transaction_status`. `retry_trx` is
+  accepted and ignored.
+- `push_transactions` takes an array and answers 202 with one entry per
+  transaction; a failed one has an all-zero id and the failure as text in
+  `processed.error`. An empty array answers `[]` (nodeos 5.0.3 fails with a
+  C++ `out_of_range` there; that is not copied).
+- `get_producers` reads the system contract's `producers` table through its
+  votes index and lists `owner`, `producer_authority`, `url`, `total_votes`,
+  `producer_key` for active producers. `json` is ignored (nodeos always decodes).
+  `total_votes` is the contract's value; nodeos's own figure differed from the
+  table value in the conformance run and the cause is not established, so
+  treat the vote numbers as the contract's. As in nodeos, an empty object body
+  is a 400 "A Request body is required". A chain without the system contract
+  answers the table-query error below.
+- `get_activated_protocol_features` lists PulseVM's own protocol upgrades by
+  digest and activation block. They are not nodeos's built-in features, so
+  `description_digest` is zeros and `dependencies` / `specification` are empty.
+- `get_consensus_parameters` returns the live `chain_config` and the (constant)
+  WASM limits; `max_call_depth` is 251 where nodeos reports 300.
+- `get_producer_schedule` has no `pending` or `proposed`: a schedule change
+  applies at once.
+- `get_code` / `get_raw_code_and_abi` return the wasm as base64 (`code_as_wasm`
+  is ignored); an account with no contract has empty `wasm`.
+- `get_transaction_id` takes the un-exploded transaction (action data as hex).
 
 ## Errors
 
@@ -49,6 +103,9 @@ failure and a body `code` equal to it:
 | Duplicate of an already included transaction | 409 | `tx_duplicate` (3040008) |
 | Malformed packed transaction or signature | 500 | `packed_transaction_type_exception` (3010010) |
 | Any other rejected transaction (for example a missing contract account) | 500 | `transaction_exception` (3040000) |
+| `get_table_rows` for a table not in the ABI, an unsupported secondary key type or a bad `index_position` | 500 | `contract_table_query_exception` (3060003) |
+| `get_required_keys` with no `transaction` | 500 | `transaction_type_exception` (3010006) |
+| `send_transaction2` with no `transaction` | 500 | `packed_transaction_type_exception` (3010010) |
 
 Submitting a transaction that is still waiting in the mempool is not an error:
 the route answers 200 with the same transaction id. `invalid_ref_block_exception`
@@ -57,8 +114,17 @@ the route answers 200 with the same transaction id. `invalid_ref_block_exception
 `get_info.earliest_available_block_num` is the lowest block the node can serve.
 `block_cpu_limit` is in PulseVM CPU points, not microseconds (a converted chain
 scales it by 15000 against its source), and the `uint64` fields of `get_info`
-above 2^32 are JSON strings, as in nodeos. K1 public keys in `get_account` and
-`get_required_keys` are printed in the legacy `EOS...` spelling.
+above 2^32 are JSON strings, as in nodeos. K1 public keys in `get_account`,
+`get_required_keys`, `get_producer_schedule` and in ABI-decoded `get_table_rows`
+and `get_producers` rows are printed in the legacy `EOS...` spelling on this
+route (the JSON-RPC route keeps `PUB_K1_`). Rows are decoded without type
+information at that point, so a string field whose whole value is a valid
+`PUB_K1_` key is respelled too; a string that merely contains one is not.
+
+`get_table_rows` secondary indexes: `i64`, `name` and `float64`. `i128`,
+`float128`, `sha256` and `ripemd160` are stored by the database but have no
+range reader yet, so they answer `contract_table_query_exception` with
+"Unsupported secondary index type".
 
 ## Browser clients
 

@@ -614,13 +614,15 @@ fn rpc_u64(s: &str, description: &str) -> Result<u64, ChainError> {
         Some(symbol_code_from_str(s))
     };
     symbol.ok_or_else(|| {
-        ChainError::InternalError(format!("could not convert {description} {s:?} to uint64"))
+        ChainError::TableQuery(format!("could not convert {description} {s:?} to uint64"))
     })
 }
 
 fn rpc_bound(s: &str, key_type: &str, description: &str) -> Result<u64, ChainError> {
     if key_type == "name" {
-        name_u64(s)
+        name_u64(s).map_err(|_| {
+            ChainError::TableQuery(format!("could not convert {description} {s:?} to a name"))
+        })
     } else {
         rpc_u64(s, description)
     }
@@ -630,7 +632,7 @@ fn rpc_bound(s: &str, key_type: &str, description: &str) -> Result<u64, ChainErr
 /// and ordinal spellings for `index_position`.
 fn rpc_table_index(table: u64, position: &str) -> Result<(bool, u64), ChainError> {
     if table & 0x0f != 0 {
-        return Err(ChainError::InternalError(format!(
+        return Err(ChainError::TableQuery(format!(
             "unsupported table name {}",
             Name::new(table)
         )));
@@ -660,9 +662,10 @@ fn rpc_table_index(table: u64, position: &str) -> Result<(bool, u64), ChainError
     } else if position.starts_with("ten") {
         8
     } else {
-        position.parse::<u64>().map_err(|_| {
-            ChainError::InternalError(format!("invalid index_position {position:?}"))
-        })? - 2
+        position
+            .parse::<u64>()
+            .map_err(|_| ChainError::TableQuery(format!("Invalid index_position: {position}")))?
+            - 2
     };
     Ok((false, table | (pos & 0x0f)))
 }
@@ -6569,39 +6572,40 @@ impl Database {
         let scope = rpc_u64(scope, "scope")?;
         let (primary, index_table) = rpc_table_index(table, index_position)?;
         if !primary && key_type.is_empty() {
-            return Err(ChainError::InternalError(
+            return Err(ChainError::TableQuery(
                 "key type required for non-primary index".into(),
             ));
         }
         // float128 / i128 / sha256 / ripemd160 secondary keys are not served yet.
         if !primary && !matches!(key_type, "i64" | "name" | "float64") {
-            return Err(ChainError::InternalError(format!(
-                "unsupported secondary index type {key_type:?}"
+            return Err(ChainError::TableQuery(format!(
+                "Unsupported secondary index type: {key_type}"
             )));
         }
 
         // C++ constructs and validates the ABI even for raw output and empty
         // tables, including checking that the requested table is declared.
-        let abi_bytes = self.arena_account_abi_bytes(code).ok_or_else(|| {
-            ChainError::InternalError(format!(
-                "failed to retrieve account for {}",
-                Name::new(code)
-            ))
-        })?;
-        let abi = pulsevm_abi::Abi::from_bytes(&abi_bytes)
-            .map_err(|e| ChainError::InternalError(format!("abi decode: {e}")))?;
-        let row_type = abi.table_row_type(table).ok_or_else(|| {
-            ChainError::InternalError(format!(
-                "table {} is not specified in the ABI",
+        let not_in_abi = || {
+            ChainError::TableQuery(format!(
+                "Table {} is not specified in the ABI",
                 Name::new(table)
             ))
-        })?;
+        };
+        // A contract with no ABI declares no tables, which nodeos reports as the
+        // same missing-table error rather than a lookup failure.
+        let abi_bytes = self
+            .arena_account_abi_bytes(code)
+            .filter(|bytes| !bytes.is_empty())
+            .ok_or_else(not_in_abi)?;
+        let abi = pulsevm_abi::Abi::from_bytes(&abi_bytes)
+            .map_err(|e| ChainError::InternalError(format!("abi decode: {e}")))?;
+        let row_type = abi.table_row_type(table).ok_or_else(not_in_abi)?;
         if primary
             && abi.table_index_type(table) != Some("i64")
             && !matches!(key_type, "i64" | "name")
         {
-            return Err(ChainError::InternalError(format!(
-                "invalid table index type {:?}",
+            return Err(ChainError::TableQuery(format!(
+                "Invalid table index type: {:?}",
                 abi.table_index_type(table)
             )));
         }
@@ -6727,7 +6731,7 @@ impl Database {
                 .ok()
                 .filter(|value| !value.is_nan())
                 .ok_or_else(|| {
-                    ChainError::InternalError(format!(
+                    ChainError::TableQuery(format!(
                         "could not convert {description} {text:?} to float64"
                     ))
                 })
@@ -7349,6 +7353,59 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn table_rows_query_mistakes_are_table_query_errors_with_nodeos_messages() {
+        // Arrange: a contract whose ABI declares only `producers`.
+        let dir = TempDir::new().unwrap();
+        let mut db = Database::new(dir.path().to_str().unwrap(), TEST_DB_SIZE).unwrap();
+        db.add_indices().unwrap();
+        let code = name_u64("votes.test");
+        db.create_account(code, 0).unwrap();
+        db.create_account_metadata(code, false).unwrap();
+        db.update_account_abi(code, &votes_table_abi()).unwrap();
+        let bare = name_u64("bare.test");
+        db.create_account(bare, 0).unwrap();
+        db.create_account_metadata(bare, false).unwrap();
+        let query = |code: u64, table: &str, key_type: &str, position: &str, lower: &str| {
+            db.rpc_get_table_rows(
+                true,
+                code,
+                "votes.test",
+                name_u64(table),
+                lower,
+                "",
+                10,
+                key_type,
+                position,
+                false,
+                false,
+            )
+            .unwrap_err()
+        };
+
+        // Act / Assert: each mistake is the typed variant, not an internal fault.
+        assert_eq!(
+            query(code, "global", "", "", ""),
+            ChainError::TableQuery("Table global is not specified in the ABI".into())
+        );
+        assert_eq!(
+            query(bare, "producers", "", "", ""),
+            ChainError::TableQuery("Table producers is not specified in the ABI".into())
+        );
+        assert_eq!(
+            query(code, "producers", "foo", "2", ""),
+            ChainError::TableQuery("Unsupported secondary index type: foo".into())
+        );
+        assert_eq!(
+            query(code, "producers", "float64", "nonsense", ""),
+            ChainError::TableQuery("Invalid index_position: nonsense".into())
+        );
+        assert!(matches!(
+            query(code, "producers", "float64", "2", "abc"),
+            ChainError::TableQuery(_)
+        ));
     }
 
     #[test]

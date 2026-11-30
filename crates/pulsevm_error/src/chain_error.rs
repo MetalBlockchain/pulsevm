@@ -13,6 +13,12 @@ pub enum ChainError {
     FatalConsistency(String),
     #[error("internal error: {0:?}")]
     InternalError(String),
+    /// A `get_table_rows` request that names a table, index or key the chain
+    /// cannot serve. nodeos reports these as `contract_table_query_exception`
+    /// (a client mistake), so the HTTP layer needs to tell them apart from a
+    /// genuine internal fault.
+    #[error("{0}")]
+    TableQuery(String),
     #[error("block error: {0}")]
     BlockError(String),
     #[error("genesis error: {0}")]

@@ -1011,6 +1011,14 @@ impl Vm for VirtualMachine {
                     server_addr: self.server_addr.to_string(),
                 }),
         );
+        handlers.extend(
+            crate::api::nodeos_compat::NODE_HANDLER_METHODS
+                .iter()
+                .map(|method| Handler {
+                    prefix: format!("/v1/node/{method}"),
+                    server_addr: self.server_addr.to_string(),
+                }),
+        );
         Ok(Response::new(vm::CreateHandlersResponse { handlers }))
     }
 
@@ -1978,7 +1986,7 @@ impl Http for VirtualMachine {
             .map_err(|_| Status::invalid_argument("invalid utf-8"))?;
 
         // Dispatch based on URL path
-        if url.contains("/v1/chain/") {
+        if url.contains("/v1/chain/") || url.contains("/v1/node/") {
             // Handle nodeos compatibility API
             return api::nodeos_compat::handle_nodeos_request(&self.rpc_service, url, body).await;
         }
@@ -2112,6 +2120,7 @@ mod ram_usage_metric_tests {
         assert_eq!(
             handlers.len(),
             1 + crate::api::nodeos_compat::CHAIN_HANDLER_METHODS.len()
+                + crate::api::nodeos_compat::NODE_HANDLER_METHODS.len()
         );
         assert_eq!(handlers[0].prefix, "/rpc");
         assert_eq!(handlers[1].prefix, "/v1/chain/get_info");
@@ -2201,7 +2210,7 @@ mod ram_usage_metric_tests {
         assert!(
             String::from_utf8(nodeos.body)
                 .unwrap()
-                .contains("unknown_method")
+                .contains("Unknown Endpoint")
         );
 
         let utf8_status = vm
