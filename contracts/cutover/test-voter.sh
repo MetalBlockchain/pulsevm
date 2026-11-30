@@ -1004,9 +1004,27 @@ echo "cutover-voter-test: freezing round 2 on a fresh contract account (cutover2
 mk_push newaccount "$CHAIN_ID" "$DEV_WIF" cutover2 >/dev/null
 mk_push setcode "$CHAIN_ID" "$DEV_WIF" cutover2 "$SCRIPT_DIR/cutover.wasm" >/dev/null
 mk_push setabi "$CHAIN_ID" "$DEV_WIF" cutover2 "$SCRIPT_DIR/cutover.abi" >/dev/null
-H2="$(rpc /v1/chain/get_info '{}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["head_block_num"])')"
-mk_push raw "$CHAIN_ID" "$DEV_WIF" cutover2 init cutover2 \
-    "$(python3 - "$H2" "$CHAIN_ID" "$SCHED_VERSION" "eosio" "$PUB33" <<'PYEOF'
+head_num() {
+    rpc /v1/chain/get_info '{}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["head_block_num"])'
+}
+# A freeze at the current head is already closed to votes when it lands: the
+# voter refuses to vote once head >= H ("vote window closed"), and the chain
+# keeps producing while this script drives the naive attempt, the release and
+# the coordinator start-ups. So H2 is placed ahead of the head as it is NOW,
+# by as many blocks as the chain makes in LEAD_SECS (measured, not assumed),
+# which has to cover the voter's start plus a few of its 1 s polls.
+LEAD_SECS=30
+freeze_cutover2() { # $1=lead in seconds; sets H2 from the live head
+    local before after lead
+    before="$(head_num)"
+    sleep 2
+    after="$(head_num)"
+    lead=$(( (after - before) * $1 / 2 ))
+    [[ "$lead" -ge $((PAUSE_K + 10)) ]] \
+        || fail "the chain made $((after - before)) blocks in 2 s, so a ${1} s lead is only $lead blocks: too few to vote before H2"
+    H2=$(( after + lead ))
+    mk_push raw "$CHAIN_ID" "$DEV_WIF" cutover2 init cutover2 \
+        "$(python3 - "$H2" "$CHAIN_ID" "$SCHED_VERSION" "eosio" "$PUB33" <<'PYEOF'
 import struct, sys
 def varuint(v):
     out = b""
@@ -1033,10 +1051,12 @@ out += varuint(1) + struct.pack("<Q", name_to_u64(sys.argv[4])) + varuint(0) + b
 print(bytes(out).hex())
 PYEOF
 )" >/dev/null
+}
+freeze_cutover2 "$LEAD_SECS"
 ROUND2_DIGEST="$(table_rows cutover2 cutover2 ceremony | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["declaration_digest"])')"
 [[ -n "$ROUND2_DIGEST" ]] || fail "no frozen round 2 ceremony"
 [[ "$ROUND2_DIGEST" != "$ROUND1_DIGEST" ]] || fail "round 2's digest must differ from round 1's"
-pass "round 2 frozen on cutover2 at H2=$H2, digest differs from round 1"
+pass "round 2 frozen on cutover2 at H2=$H2 (head $(head_num)), digest differs from round 1"
 
 echo "cutover-voter-test: round 2, started naively, holds round 1's pause forever and casts no vote..."
 python3 "$WORK/coordinator.py" "$API" good "$WORK/confirmations-round2.jsonl" "$H2" "$WORK/coord-round2.port" "$PLATFORM" "$NEW_CHAIN" >>"$WORK/coordinator-round2.log" 2>&1 &
@@ -1084,6 +1104,12 @@ grep -q "^resume$" "$WORK/stateful-hits" || fail "the stub's resume endpoint was
 pass "release-old-pause verified the digest, resumed the producer, and archived round 1's record"
 
 echo "cutover-voter-test: round 2 now completes: votes, confirms and arms its own pause..."
+# The naive attempt and the release took tens of seconds of chain time, which
+# is exactly why H2 from the first freeze is behind the head by now. Nobody
+# had voted on cutover2 (asserted above), so init may re-freeze it; take a new
+# H2 from the live head so the vote window is open when the voter starts.
+freeze_cutover2 "$LEAD_SECS"
+echo "cutover-voter-test: round 2 re-frozen at H2=$H2 (head $(head_num))"
 python3 "$WORK/coordinator.py" "$API" good "$WORK/confirmations-round2b.jsonl" "$H2" "$WORK/coord-round2b.port" "$PLATFORM" "$NEW_CHAIN" >>"$WORK/coordinator-round2b.log" 2>&1 &
 ROUND2B_COORD_PID=$!
 for _ in $(seq 1 30); do
@@ -1093,6 +1119,9 @@ for _ in $(seq 1 30); do
 done
 ROUND2B_COORD_PORT="$(cat "$WORK/coord-round2b.port")"
 mk_config_at "$ROUND_CFG" cutover2 "$H2" "$ROUND2B_COORD_PORT" "$STATEFUL_URL"
+# The voter refuses once head >= H2; fail here, naming the cause, if the setup
+# above has already eaten the lead.
+[[ "$(head_num)" -lt "$H2" ]] || fail "head passed H2=$H2 before the round 2 voter started: the lead is too short for the setup steps, raise LEAD_SECS"
 "$VOTER_BIN" --config "$ROUND_CFG" >"$WORK/round2-final.log" 2>&1 &
 ROUND2_VOTER_PID=$!
 ROUND2_PAUSED=""

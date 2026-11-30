@@ -1,15 +1,24 @@
 name: Benching at scale
 
-# Whether a 21-equal-weight-validator committee tolerates one silent member,
-# where a 5-equal-weight one does not. MetalGo's benching cap is
-# (1 - alpha_confidence / k) / 3: with the reported consensus-poll settings
-# that is 8.33% at five validators, so a 20%-weight validator can never be
-# benched and the other four stall when it goes silent (see
-# docs/xpr-cutover-operations.md, "benching"). At 21 it is about 4.76%, just
-# above a 21st's own ~4.76% weight. This boots a real 21-node MetalGo+PulseVM
-# cluster (no XPR/Leap/migration involved; a plain genesis boot is enough to
-# test MetalGo-level consensus liveness), kills one validator, and requires
-# every other node to keep advancing.
+# What one failing validator does to the others' block production in a
+# 21-equal-weight-validator committee, where a 5-equal-weight one stalls.
+# MetalGo benches a validator whose polls keep failing, up to a cap of
+# (1 - alpha_confidence / k) / 3 of the stake: 8.33% with the settings the
+# rehearsal reported, at ANY validator count. What the count changes is one
+# node's weight: 20% at five (above the cap, never benched, the other four
+# stall while it fails polls), 4.76% at 21 (below the cap, so it can be
+# benched). See docs/xpr-cutover-operations.md, "benching". This boots a real
+# 21-node MetalGo+PulseVM cluster (no XPR/Leap/migration involved; a plain
+# genesis boot is enough for MetalGo-level liveness) and then, per scenario,
+# judges every 10 s window for every surviving node:
+#   stop     a validator that is up but not answering (SIGSTOP), the case that
+#            matters; its polls time out instead of being refused
+#   restart  a validator that is killed and then replays or syncs
+#   kill     a dead validator; the easy case, and it alone proved little (a
+#            five-node kill also made 92 blocks in 180 s)
+# `restart` is implemented but not scheduled: see PULSEVM_BENCHING_SCENARIOS
+# below. It fails, rather than passing on nothing, when the catch-up ends before
+# one full window closes.
 #
 # 21 real node processes is a materially bigger ask than the 5-node cutover
 # rehearsal, so this does not run on every push/PR: schedule and
@@ -38,6 +47,12 @@ jobs:
       LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
       PULSEVM_NODE_COUNT: '21'
       PULSEVM_BENCHING_VICTIM_PATTERN: 'node21/configs'
+      # `restart` is left out of the scheduled run on purpose: on a plain-genesis
+      # chain a restarted node catches up in seconds, before one 10 s window
+      # (after the grace period) can close, and the script then refuses to call
+      # that a pass. It needs state that takes longer than ~40 s to sync; run it
+      # with workflow_dispatch against such a chain, not here.
+      PULSEVM_BENCHING_SCENARIOS: 'stop,kill'
 
     steps:
       - name: Free disk space
@@ -117,10 +132,15 @@ jobs:
           grep -q "live replay passed" "$RUNNER_TEMP/boot.log" || { echo "21-node cluster never converged"; cat "$RUNNER_TEMP/boot.log"; exit 1; }
           echo "$BOOT_PID" > "$RUNNER_TEMP/boot.pid"
 
-      - name: Kill one validator and require the other 20 to keep advancing
+      - name: Check the window verdict logic can fail
+        run: ./scripts/verify-benching-at-scale.sh --self-test
+
+      - name: Fail one validator three ways and judge the other 20 per window
         env:
           METAL_NETWORK_RUNNER_PATH: ${{ github.workspace }}/metal-network-runner/bin/metal-network-runner
-        run: ./scripts/verify-benching-at-scale.sh 2>&1 | tee "$RUNNER_TEMP/benching.log"
+        run: |
+          set -o pipefail
+          ./scripts/verify-benching-at-scale.sh 2>&1 | tee "$RUNNER_TEMP/benching.log"
 
       - name: Collect logs
         if: always()

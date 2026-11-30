@@ -135,6 +135,16 @@ impl GenesisState {
         self.compute_ceremony_chain_id()
     }
 
+    /// The id wallets sign transactions under on the successor chain: the
+    /// pinned override when the genesis has one, else the platform
+    /// (blockchain) id, which is `None` while it is still unknown. One
+    /// definition, so the restore gate, the offline verifier, the voter and
+    /// the ceremony tool cannot disagree about which id must differ from the
+    /// source chain's.
+    pub fn successor_signing_id(&self, platform_chain_id: Option<[u8; 32]>) -> Option<[u8; 32]> {
+        self.chain_id_override.or(platform_chain_id)
+    }
+
     /// The chain id the cutover ceremony binds: the hash of the genesis fields
     /// (initial key, timestamp, configuration, the migration checkpoint hash,
     /// the published schedule hash) and, when present, the `chain_id`
@@ -513,6 +523,47 @@ mod tests {
         assert_eq!(pinned.compute_chain_id(), [0xbb; 32]);
         assert_eq!(pinned.migration_checkpoint_sha256, Some([0xaa; 32]));
         assert_eq!(pinned.chain_id_override, Some([0xbb; 32]));
+    }
+
+    #[test]
+    fn the_signing_id_is_the_pin_when_set_and_the_platform_id_otherwise() {
+        let json = |chain_id: Option<&str>| {
+            let mut genesis: serde_json::Value = serde_json::from_str(
+                r#"{
+                "initial_timestamp": "2023-01-01T00:00:00",
+                "initial_key": "PUB_K1_8fsJkG5ka4o1G1wBhySUavHuGqstcjtXMrquxiRWVcYw8ZvZLX",
+                "initial_configuration": {
+                    "max_block_net_usage": 1048576, "target_block_net_usage_pct": 1000,
+                    "max_transaction_net_usage": 524288, "base_per_transaction_net_usage": 12,
+                    "net_usage_leeway": 500, "context_free_discount_net_usage_num": 20,
+                    "context_free_discount_net_usage_den": 100, "max_block_cpu_usage": 3000000000,
+                    "target_block_cpu_usage_pct": 2500, "max_transaction_cpu_usage": 1000000000,
+                    "min_transaction_cpu_usage": 100000, "max_transaction_lifetime": 3600,
+                    "deferred_trx_expiration_window": 600, "max_transaction_delay": 3888000,
+                    "max_inline_action_size": 4096, "max_inline_action_depth": 6,
+                    "max_authority_depth": 6, "max_action_return_value_size": 256
+                }
+            }"#,
+            )
+            .unwrap();
+            if let Some(id) = chain_id {
+                genesis["chain_id"] = id.into();
+            }
+            GenesisState::from_json(&genesis.to_string()).unwrap()
+        };
+        let pinned = json(Some(&"bb".repeat(32)));
+        assert_eq!(
+            pinned.successor_signing_id(Some([0x11; 32])),
+            Some([0xbb; 32])
+        );
+        // The pin decides even before the platform id exists.
+        assert_eq!(pinned.successor_signing_id(None), Some([0xbb; 32]));
+        let plain = json(None);
+        assert_eq!(
+            plain.successor_signing_id(Some([0x11; 32])),
+            Some([0x11; 32])
+        );
+        assert_eq!(plain.successor_signing_id(None), None);
     }
 
     #[test]
