@@ -1,5 +1,11 @@
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{
+            AtomicBool,
+            Ordering,
+        },
+    },
     time::Duration,
 };
 
@@ -21,6 +27,9 @@ pub struct BlockTimer {
     pub production_enabled: bool,
     pub mempool: Arc<RwLock<Mempool>>,
     pub notify_block_build: Arc<Notify>,
+    // Set when the wake-up does not depend on the pool having transactions
+    // (the quiet-chain heartbeat), so the waiter must not second-guess it.
+    unconditional_build: Arc<AtomicBool>,
     pub server_address: Arc<RwLock<Option<String>>>,
     pub block_timer: Arc<RwLock<Option<JoinHandle<()>>>>,
 }
@@ -31,6 +40,7 @@ impl BlockTimer {
             production_enabled: true,
             mempool,
             notify_block_build: Arc::new(Notify::new()),
+            unconditional_build: Arc::new(AtomicBool::new(false)),
             server_address: Arc::new(RwLock::new(None)),
             block_timer: Arc::new(RwLock::new(None)),
         }
@@ -47,7 +57,16 @@ impl BlockTimer {
         }
     }
 
+    /// Ask for a build that is wanted whether or not the pool has anything,
+    /// such as the heartbeat that keeps head time moving on a quiet chain.
     pub async fn request_block_build(&self) {
+        if self.production_enabled {
+            self.unconditional_build.store(true, Ordering::SeqCst);
+            self.notify_block_build.notify_one();
+        }
+    }
+
+    async fn request_transaction_build(&self) {
         if self.production_enabled {
             self.notify_block_build.notify_one();
         }
@@ -70,12 +89,25 @@ impl BlockTimer {
         };
 
         if has_transactions {
-            self.request_block_build().await;
+            self.request_transaction_build().await;
         }
     }
 
     pub async fn wait_for_block_build(&self) {
-        self.notify_block_build.notified().await;
+        loop {
+            self.notify_block_build.notified().await;
+            if self.unconditional_build.swap(false, Ordering::SeqCst) {
+                return;
+            }
+            // A wake-up stored while the pool still held transactions goes
+            // stale once another producer's block takes them. Every scheduled
+            // producer is woken for the same transactions, so the losers would
+            // each ask the engine for a build that can only come back empty
+            // (and refused). Keep waiting instead.
+            if self.mempool.read().await.has_transactions() {
+                return;
+            }
+        }
     }
 }
 
@@ -109,5 +141,56 @@ mod tests {
         timer.production_enabled = true;
         timer.request_block_build().await;
         assert!(timer.wait_for_block_build().now_or_never().is_some());
+    }
+
+    #[tokio::test]
+    async fn stale_transaction_wake_is_dropped_once_the_pool_is_empty() {
+        let timer = BlockTimer::new(Arc::new(RwLock::new(Mempool::new())));
+        // A transaction-driven wake whose transactions another block already took.
+        timer.request_transaction_build().await;
+        assert!(
+            timer.wait_for_block_build().now_or_never().is_none(),
+            "a wake with nothing left to build must not reach the engine"
+        );
+    }
+
+    #[tokio::test]
+    async fn transaction_wake_reaches_the_engine_while_the_pool_has_transactions() {
+        use pulsevm_core::{
+            time::TimePointSec,
+            transaction::{
+                PackedTransaction,
+                Transaction,
+                TransactionCompression,
+                TransactionHeader,
+            },
+        };
+        let trx = Transaction::new(
+            TransactionHeader::new(TimePointSec::maximum(), 1, 0, 0u32.into(), 0, 0u32.into()),
+            vec![],
+            vec![],
+        );
+        let packed = PackedTransaction::new(
+            Vec::new(),
+            TransactionCompression::None,
+            pulsevm_crypto::Bytes::default(),
+            pulsevm_serialization::Write::pack(&trx).unwrap().into(),
+        )
+        .unwrap();
+        let mempool = Arc::new(RwLock::new(Mempool::new()));
+        mempool.write().await.add_transaction(packed);
+        let timer = BlockTimer::new(mempool);
+        timer.request_transaction_build().await;
+        assert!(timer.wait_for_block_build().now_or_never().is_some());
+    }
+
+    #[tokio::test]
+    async fn heartbeat_wake_reaches_the_engine_with_an_empty_pool() {
+        let timer = BlockTimer::new(Arc::new(RwLock::new(Mempool::new())));
+        timer.request_block_build().await;
+        assert!(timer.wait_for_block_build().now_or_never().is_some());
+        // The flag is consumed: the next stale wake is dropped again.
+        timer.request_transaction_build().await;
+        assert!(timer.wait_for_block_build().now_or_never().is_none());
     }
 }

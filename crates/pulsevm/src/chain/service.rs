@@ -236,6 +236,11 @@ mod transaction_status_store_tests {
 struct TransactionStatusStore {
     order: VecDeque<Id>,
     entries: HashMap<Id, GetTransactionStatusResponse>,
+    // Effective mempool expiry (seconds) of each admitted transaction, kept
+    // only while its status is `Admitted`. A pool that drops a transaction
+    // past its expiry leaves no trace of it, so this is how a later lookup
+    // can tell "expired" apart from "never seen".
+    admitted_expiry: HashMap<Id, u32>,
 }
 
 impl TransactionStatusStore {
@@ -244,16 +249,22 @@ impl TransactionStatusStore {
         if !self.entries.contains_key(&id) {
             self.order.push_back(id.clone());
         }
+        self.admitted_expiry.remove(&id);
         self.entries.insert(id, status);
         self.evict_oldest();
     }
 
-    fn admit(&mut self, tx_id: Id) {
-        let should_refresh = self
-            .entries
-            .get(&tx_id)
-            .is_none_or(|status| status.status != TransactionStatus::Admitted);
+    fn admit(&mut self, tx_id: Id, expiry_sec: u32) {
+        // An included transaction stays included: a late duplicate must not
+        // rewrite history. Failed and expired ones may be resubmitted.
+        let should_refresh = self.entries.get(&tx_id).is_none_or(|status| {
+            !matches!(
+                status.status,
+                TransactionStatus::Admitted | TransactionStatus::Included
+            )
+        });
         if should_refresh {
+            self.admitted_expiry.insert(tx_id.clone(), expiry_sec);
             self.order.retain(|id| id != &tx_id);
             self.order.push_back(tx_id.clone());
             self.entries.insert(
@@ -275,7 +286,30 @@ impl TransactionStatusStore {
                 break;
             };
             self.entries.remove(&oldest);
+            self.admitted_expiry.remove(&oldest);
         }
+    }
+
+    /// If `tx_id` was admitted, is no longer held by the pool, and its expiry
+    /// has passed, record and return `Expired`. Only an `Admitted` entry is
+    /// ever rewritten, so an included or failed status cannot be overwritten.
+    fn expire_if_due(&mut self, tx_id: &Id, now_sec: u32) -> Option<GetTransactionStatusResponse> {
+        let still_admitted = self
+            .entries
+            .get(tx_id)
+            .is_some_and(|status| status.status == TransactionStatus::Admitted);
+        let expiry = *self.admitted_expiry.get(tx_id)?;
+        if !still_admitted || expiry >= now_sec {
+            return None;
+        }
+        let expired = GetTransactionStatusResponse {
+            tx_id: tx_id.clone(),
+            status: TransactionStatus::Expired,
+            block_num: None,
+            error: None,
+        };
+        self.insert(expired.clone());
+        Some(expired)
     }
 }
 
@@ -396,6 +430,50 @@ impl RpcService {
         Ok(resp.get().to_owned())
     }
 
+    /// Status lookup with the clock passed in so expiry is testable.
+    async fn transaction_status_at(
+        &self,
+        tx_id: Id,
+        now_sec: u32,
+    ) -> Result<GetTransactionStatusResponse, ErrorObjectOwned> {
+        let status = self
+            .transaction_statuses
+            .read()
+            .expect("transaction status lock poisoned")
+            .entries
+            .get(&tx_id)
+            .cloned();
+        if let Some(status) = status {
+            if status.status != TransactionStatus::Admitted {
+                return Ok(status);
+            }
+        }
+        if self.mempool.read().await.contains(&tx_id) {
+            return Ok(GetTransactionStatusResponse {
+                tx_id,
+                status: TransactionStatus::Admitted,
+                block_num: None,
+                error: None,
+            });
+        }
+        // Admitted once, gone from the pool, and past its expiry: the pool
+        // dropped it unincluded.
+        if let Some(expired) = self
+            .transaction_statuses
+            .write()
+            .expect("transaction status lock poisoned")
+            .expire_if_due(&tx_id, now_sec)
+        {
+            return Ok(expired);
+        }
+        Ok(GetTransactionStatusResponse {
+            tx_id,
+            status: TransactionStatus::Unknown,
+            block_num: None,
+            error: None,
+        })
+    }
+
     pub async fn get_transaction_status_compat(
         &self,
         tx_id: Id,
@@ -507,6 +585,17 @@ impl RpcService {
         // A full pool is an error to the sender, not a silent "accepted":
         // `issueTx` used to answer it with a tx id it would never build.
         let tx_id = packed_trx.id().clone();
+        // Same bound the pool applies, so "expired" lines up with the moment
+        // the pool actually lets the transaction go.
+        let expiry_sec = packed_trx
+            .get_transaction()
+            .header
+            .expiration()
+            .sec_since_epoch()
+            .min(
+                now.sec_since_epoch()
+                    .saturating_add(pulsevm_core::mempool::DEFAULT_MEMPOOL_TRANSACTION_TTL_SECS),
+            );
         let newly_added = mempool.try_add_transaction(packed_trx).map_err(|e| {
             ChainError::TransactionError(format!("mempool refused transaction: {e}"))
         })?;
@@ -514,7 +603,7 @@ impl RpcService {
             self.transaction_statuses
                 .write()
                 .expect("transaction status lock poisoned")
-                .admit(tx_id);
+                .admit(tx_id, expiry_sec);
         }
         Ok(newly_added)
     }
@@ -614,32 +703,8 @@ impl RpcServer for RpcService {
         &self,
         tx_id: Id,
     ) -> Result<GetTransactionStatusResponse, ErrorObjectOwned> {
-        let status = self
-            .transaction_statuses
-            .read()
-            .expect("transaction status lock poisoned")
-            .entries
-            .get(&tx_id)
-            .cloned();
-        if let Some(status) = status {
-            if status.status != TransactionStatus::Admitted {
-                return Ok(status);
-            }
-        }
-        if self.mempool.read().await.contains(&tx_id) {
-            return Ok(GetTransactionStatusResponse {
-                tx_id,
-                status: TransactionStatus::Admitted,
-                block_num: None,
-                error: None,
-            });
-        }
-        Ok(GetTransactionStatusResponse {
-            tx_id,
-            status: TransactionStatus::Unknown,
-            block_num: None,
-            error: None,
-        })
+        self.transaction_status_at(tx_id, TimePoint::now().sec_since_epoch())
+            .await
     }
 
     async fn get_abi(&self, account_name: Name) -> Result<AbiDefinition, ErrorObjectOwned> {
@@ -2218,6 +2283,100 @@ mod tests {
             .await
             .expect_err("non-nodeos URL should be rejected");
         assert_eq!(status.code(), tonic::Code::NotFound);
+    }
+
+    // A transaction answered "admitted" that the pool later drops unincluded
+    // (expiry passed) used to read `unknown`, indistinguishable from one the
+    // node never saw. Drive the real pool pruning, then look it up.
+    #[tokio::test]
+    async fn admitted_transaction_dropped_at_expiry_reads_expired() {
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let tx = newaccount_tx(&genesis_key, &genesis_key, "alice", &chain_id);
+        assert!(service.admit_transaction(tx.clone()).await.unwrap());
+
+        let admitted_at = TimePoint::now().sec_since_epoch();
+        let ttl = pulsevm_core::mempool::DEFAULT_MEMPOOL_TRANSACTION_TTL_SECS;
+        let past_expiry: TimePoint =
+            pulsevm_core::time::TimePointSec::new(admitted_at + ttl + 5).into();
+        assert_eq!(mempool.write().await.prune_expired(&past_expiry), 1);
+
+        // Before its expiry the lookup must not claim expiry.
+        let early = service
+            .transaction_status_at(tx.id().clone(), admitted_at)
+            .await
+            .unwrap();
+        assert_eq!(early.status, TransactionStatus::Unknown);
+
+        let status = service
+            .transaction_status_at(tx.id().clone(), admitted_at + ttl + 5)
+            .await
+            .unwrap();
+        assert_eq!(status.status, TransactionStatus::Expired);
+        // And it stays expired once recorded.
+        let again = service
+            .transaction_status_at(tx.id().clone(), admitted_at + ttl + 500)
+            .await
+            .unwrap();
+        assert_eq!(again.status, TransactionStatus::Expired);
+        let json = serde_json::to_value(&again).unwrap();
+        assert_eq!(json["status"], "expired");
+    }
+
+    #[tokio::test]
+    async fn never_seen_transaction_stays_unknown_even_far_in_the_future() {
+        let (service, _mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let tx = newaccount_tx(&genesis_key, &genesis_key, "alice", &chain_id);
+        let status = service
+            .transaction_status_at(tx.id().clone(), u32::MAX)
+            .await
+            .unwrap();
+        assert_eq!(status.status, TransactionStatus::Unknown);
+    }
+
+    #[tokio::test]
+    async fn included_transaction_is_never_downgraded_to_expired_or_readmitted() {
+        let (service, _mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let tx = newaccount_tx(&genesis_key, &genesis_key, "alice", &chain_id);
+        assert!(service.admit_transaction(tx.clone()).await.unwrap());
+        let block = service.build_block().await.unwrap();
+        service.note_accepted_block(&block);
+        let included = service
+            .transaction_status_at(tx.id().clone(), 0)
+            .await
+            .unwrap();
+        assert_eq!(included.status, TransactionStatus::Included);
+
+        // Late duplicate: whether admission refuses it or accepts it, the
+        // recorded status must stay included, now and past any expiry.
+        let _ = service.admit_transaction(tx.clone()).await;
+        for now in [0, u32::MAX] {
+            let status = service
+                .transaction_status_at(tx.id().clone(), now)
+                .await
+                .unwrap();
+            assert_eq!(status.status, TransactionStatus::Included);
+            assert_eq!(status.block_num, included.block_num);
+        }
+    }
+
+    #[test]
+    fn status_store_expiry_only_rewrites_admitted_entries() {
+        let mut store = TransactionStatusStore::default();
+        let id = Id::default();
+        store.admit(id.clone(), 10);
+        assert!(
+            store.expire_if_due(&id, 10).is_none(),
+            "expiry second is still live"
+        );
+        store.insert(GetTransactionStatusResponse {
+            tx_id: id.clone(),
+            status: TransactionStatus::Included,
+            block_num: Some(7),
+            error: None,
+        });
+        assert!(store.expire_if_due(&id, 99).is_none());
+        store.admit(id.clone(), 10);
+        assert_eq!(store.entries[&id].status, TransactionStatus::Included);
     }
 
     #[tokio::test]

@@ -144,6 +144,7 @@ pub enum TransactionStatus {
     Admitted,
     Included,
     ExecutionFailed,
+    Expired,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
