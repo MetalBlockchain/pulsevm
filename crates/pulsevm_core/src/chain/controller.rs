@@ -5574,6 +5574,13 @@ impl Controller {
                     "chain state log entry at block {height} is damaged: {error}"
                 ))
             })?;
+            // The structure check above cannot see a few bytes changed inside a
+            // row: it still decodes. The checksum recorded at append can.
+            log.verify_checksum(height, &bytes).map_err(|_| {
+                ChainError::DatabaseError(format!(
+                    "chain state log entry at block {height} is damaged: its payload does not match the checksum recorded when it was written"
+                ))
+            })?;
         }
         Ok(())
     }
@@ -10493,6 +10500,141 @@ mod tests {
                 "unexpected diagnostic: {error}"
             ),
             Ok(_) => panic!("a zeroed in-place chain-state entry must not be served"),
+        }
+        Ok(())
+    }
+
+    /// Run a node for three accepted blocks, then damage 8 bytes of its
+    /// chain-state log and return the data directory. `at` picks the 8 bytes
+    /// within one entry: an offset into the entry (header included), or `None`
+    /// for the last 8 bytes of its payload. `entry` is the index of the entry.
+    async fn chain_state_log_with_damage(
+        entry: usize,
+        at: Option<usize>,
+        flip: bool,
+    ) -> Result<CrashChain, ChainError> {
+        let chain = CrashChain::new(json!({}))?;
+        let mut controller = chain.open()?;
+        for name in ["aa", "bb", "cc"] {
+            chain.accept(&mut controller, name).await?;
+        }
+        drop(controller);
+        let path = Path::new(chain.path()).join("chain_state_log.log");
+        let mut bytes = fs::read(&path).unwrap();
+        let mut starts = vec![];
+        let mut pos = 0usize;
+        while pos + 48 <= bytes.len() {
+            starts.push(pos);
+            let size = u64::from_le_bytes(bytes[pos + 40..pos + 48].try_into().unwrap()) as usize;
+            pos += 48 + size;
+        }
+        let start = starts[entry];
+        let size = u64::from_le_bytes(bytes[start + 40..start + 48].try_into().unwrap()) as usize;
+        let from = start + at.unwrap_or(48 + size - 8);
+        for byte in &mut bytes[from..from + 8] {
+            *byte = if flip { *byte ^ 0xff } else { 0 };
+        }
+        fs::write(&path, bytes).unwrap();
+        Ok(chain)
+    }
+
+    fn history_files(chain: &CrashChain) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<(String, Vec<u8>)> = fs::read_dir(chain.path())
+            .unwrap()
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (name.starts_with("chain_state_log") || name.starts_with("trace_log"))
+                    .then(|| (name, fs::read(entry.path()).unwrap()))
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    // Paul's rehearsal: 8 changed bytes inside a chain-state entry were kept and
+    // served, while a wholesale zeroed payload was refused. A row that is still
+    // a well-formed row decodes, so the structure check cannot see it; the
+    // checksum recorded at append can.
+    #[tokio::test]
+    async fn eight_damaged_bytes_inside_a_chain_state_entry_are_refused_on_restart()
+    -> Result<(), ChainError> {
+        for (entry, at, flip) in [
+            (2usize, None, false), // the newest entry's last 8 payload bytes, zeroed
+            (2, None, true),       // ... or flipped
+            (2, Some(100), false), // inside the newest entry's payload
+            (0, Some(100), true),  // an older entry, still within the checked tail
+        ] {
+            let chain = chain_state_log_with_damage(entry, at, flip).await?;
+            let error = chain
+                .open()
+                .err()
+                .unwrap_or_else(|| panic!("entry {entry} at {at:?} flip={flip}: must refuse"))
+                .to_string();
+            assert!(
+                error.contains("chain state log entry at block") && error.contains("is damaged"),
+                "{error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_undamaged_chain_state_log_still_restarts_with_checksums_present()
+    -> Result<(), ChainError> {
+        let chain = CrashChain::new(json!({}))?;
+        let mut controller = chain.open()?;
+        for name in ["aa", "bb", "cc"] {
+            chain.accept(&mut controller, name).await?;
+        }
+        drop(controller);
+        assert!(
+            Path::new(chain.path())
+                .join("chain_state_log.sums")
+                .exists()
+        );
+        let mut reopened = chain.open()?;
+        chain.accept(&mut reopened, "dd").await?;
+        drop(reopened);
+        chain.open()?;
+        Ok(())
+    }
+
+    // A log written before checksums existed has no sidecar: it must keep
+    // starting (absence of a record is not damage).
+    #[tokio::test]
+    async fn a_chain_state_log_without_a_checksum_file_still_restarts() -> Result<(), ChainError> {
+        let chain = CrashChain::new(json!({}))?;
+        let mut controller = chain.open()?;
+        chain.accept(&mut controller, "aa").await?;
+        drop(controller);
+        fs::remove_file(Path::new(chain.path()).join("chain_state_log.sums")).unwrap();
+        chain.open()?;
+        Ok(())
+    }
+
+    // Both ways a damaged history log is refused at open must leave every file
+    // as it was found: a refusal that first rewrote the index or cut the log
+    // destroys the evidence and, for a cut, the entries after the damage.
+    #[tokio::test]
+    async fn refusing_a_damaged_chain_state_log_does_not_touch_its_files() -> Result<(), ChainError>
+    {
+        for (entry, at, what) in [
+            (
+                0usize,
+                8usize,
+                "a damaged block id (the log cannot be re-indexed)",
+            ),
+            (0, 40, "a damaged size field in the first entry"),
+        ] {
+            let chain = chain_state_log_with_damage(entry, Some(at), true).await?;
+            let before = history_files(&chain);
+            assert!(chain.open().is_err(), "{what}: must refuse");
+            assert_eq!(
+                history_files(&chain),
+                before,
+                "{what}: refusing must not change any file"
+            );
         }
         Ok(())
     }
