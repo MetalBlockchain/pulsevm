@@ -2585,6 +2585,40 @@ fn own_finalized(config: &LoadedConfig, view: &CeremonyView) -> bool {
     })
 }
 
+/// What one readable view says about this voter's own ceremony: still the
+/// finalized one it armed, replaced by something else, or nothing it can judge
+/// (an empty table reads as unverifiable, the same as in the degraded voter).
+fn view_round_status(config: &LoadedConfig, view: &CeremonyView) -> RoundStatus {
+    match view.singleton.as_ref() {
+        None => RoundStatus::Unverifiable("the ceremony table has no row".to_string()),
+        Some(_) if own_finalized(config, view) => RoundStatus::Armed,
+        Some(row) => RoundStatus::Replaced(format!(
+            "the chain's ceremony is declaration {} at H={} (finalized={}), not this voter's {} at H={}",
+            row.digest,
+            row.h,
+            row.finalized,
+            hex::encode(config.expected_digest),
+            config.inner.height
+        )),
+    }
+}
+
+/// Whether the running voter still believes its ceremony finalized, after one
+/// more readable view. It used to be set once and never cleared, so a round the
+/// chain replaced while the process ran (re-declared, or a finalization undone
+/// by a microfork) kept pausing the producer until a restart. The same bar as
+/// the degraded voter applies, for the same reason: one odd read must not
+/// disarm a live pause, so it takes `REPLACED_READS_BEFORE_STOP` in a row. An
+/// armed read restores the belief, an unreadable one changes nothing.
+fn finalized_belief_step(believed: bool, status: &RoundStatus, replaced_reads: u32) -> (bool, u32) {
+    let (reads, verdict) = pause_only_step(status, replaced_reads);
+    match status {
+        RoundStatus::Armed => (true, 0),
+        _ if verdict == PauseOnlyVerdict::Stop => (false, reads),
+        _ => (believed, reads),
+    }
+}
+
 /// Marks a refusal to sign because P or the schedule version changed for a
 /// declaration this voter already armed. `main` turns it into holding the
 /// recorded pause, not an exit.
@@ -2677,7 +2711,14 @@ async fn pause_producer(client: &reqwest::Client, api_url: &str) -> Result<(), S
 /// Explicit break-glass reset between rounds on one producer. The operator
 /// supplies the old declaration digest; this never runs from the normal voter
 /// loop or from observing a new config alone.
-async fn release_old_pause(config: &LoadedConfig, expected_old_digest: &str) -> Result<(), String> {
+///
+/// `--dry-run` (or `dry_run` in the config) runs every check and then stops:
+/// it used to be ignored here, so a rehearsal resumed the real producer.
+async fn release_old_pause(
+    config: &LoadedConfig,
+    expected_old_digest: &str,
+    dry_run: bool,
+) -> Result<(), String> {
     let marker = &config.finalized_marker;
     let state = read_pause_state(marker)
         .ok_or_else(|| format!("no readable finalized pause state at {}", marker.display()))?;
@@ -2703,6 +2744,16 @@ async fn release_old_pause(config: &LoadedConfig, expected_old_digest: &str) -> 
         || state.source_chain_id != config.inner.source_chain_id
     {
         return Err("the recorded pause belongs to another producer or source chain".into());
+    }
+    if dry_run {
+        log_line!(
+            "DRY RUN: would resume {} via {} and archive {} as the record of old digest {}; nothing was sent and the record is untouched",
+            state.producer,
+            state.producer_api_url,
+            marker.display(),
+            expected_old_digest
+        );
+        return Ok(());
     }
 
     let client = reqwest::Client::builder()
@@ -2732,6 +2783,18 @@ async fn release_old_pause(config: &LoadedConfig, expected_old_digest: &str) -> 
         aside.display()
     );
     Ok(())
+}
+
+/// Seconds before the next try after a chain read failed. A config with
+/// `poll_secs` = 30 is a sensible quiet cadence for a healthy node, but a read
+/// that just failed near H or P is exactly when the pause cannot wait half a
+/// minute for another look (and a node that was down for a while may have moved
+/// a long way since the last head this voter saw), so a failed read is retried
+/// at the fast cadence whatever the head was.
+const FAILED_READ_RETRY_SECS: u64 = 1;
+
+fn failed_read_retry_secs(poll_secs: u64) -> u64 {
+    poll_secs.min(FAILED_READ_RETRY_SECS)
 }
 
 /// Blocks of lookahead that switch the loop to 1s polling: discovering H
@@ -2805,6 +2868,7 @@ async fn run(config: &LoadedConfig, dry_run: bool, max_polls: u64) -> Result<(),
     // so a restart does not drop the fallback pause until one chain read
     // succeeds and a different round never inherits it.
     let mut finalized_seen = false;
+    let mut replaced_views = 0u32;
     let mut state_persisted = false;
     let mut state_note = String::new();
     let recorded = classify_recorded_round(&config.finalized_marker, config);
@@ -2982,7 +3046,10 @@ async fn run(config: &LoadedConfig, dry_run: bool, max_polls: u64) -> Result<(),
                         &mut polls,
                     );
                 }
-                tokio::time::sleep(Duration::from_secs(config.inner.poll_secs)).await;
+                tokio::time::sleep(Duration::from_secs(failed_read_retry_secs(
+                    config.inner.poll_secs,
+                )))
+                .await;
                 continue;
             }
         };
@@ -3100,8 +3167,32 @@ async fn run(config: &LoadedConfig, dry_run: bool, max_polls: u64) -> Result<(),
         // chain for a round that cannot restore, so it waits for the
         // contract to show the ceremony finalized (remembered, so a later
         // read failure does not lose it).
-        if own_finalized(config, &view) {
-            finalized_seen = true;
+        let believed_before = finalized_seen;
+        (finalized_seen, replaced_views) = finalized_belief_step(
+            finalized_seen,
+            &view_round_status(config, &view),
+            replaced_views,
+        );
+        if believed_before && !finalized_seen {
+            log_line!(
+                "ALARM event=cutover.voter_finalization_replaced producer={} outcome=failure: the chain showed this voter's ceremony replaced or unfinalized on {replaced_views} reads in a row; no longer enforcing its pause or signing for it. The producer is NOT resumed (that stays an operator decision, see --release-old-pause); restart the voter for the current round",
+                config.inner.producer
+            );
+            // The record has to go with the belief, or a restart would restore
+            // the round the chain no longer shows (the restart path would catch
+            // it too, but a config failure would not).
+            if !dry_run && config.finalized_marker.exists() {
+                match supersede_pause_state(&config.finalized_marker) {
+                    Ok(aside) => log_line!(
+                        "the record of the replaced round was moved to {}",
+                        aside.display()
+                    ),
+                    Err(error) => log_line!(
+                        "ALARM event=cutover.pause_state_stale outcome=failure: the record of the replaced round could not be moved aside ({error}); a config failure would enforce its pause"
+                    ),
+                }
+            }
+            state_persisted = false;
         }
         // Keep trying until the write lands: a read-only config directory is
         // fixed by an operator some time after the first failure.
@@ -3702,7 +3793,7 @@ async fn main() -> ExitCode {
             eprintln!("xpr_cutover_voter: --release-old-pause requires --expected-old-digest");
             return ExitCode::from(1);
         };
-        return match release_old_pause(&config, &digest).await {
+        return match release_old_pause(&config, &digest, dry_run || config.inner.dry_run).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("xpr_cutover_voter: {error}");
@@ -5842,6 +5933,215 @@ mod tests {
         );
     }
 
+    // F7: --dry-run was ignored by --release-old-pause, so a rehearsal resumed
+    // the real producer and archived the real record.
+    #[tokio::test]
+    async fn a_dry_run_release_sends_nothing_and_keeps_the_record() {
+        let dir = scratch_dir("release-dry");
+        let config = offline_config(&dir);
+        let (url, seen) =
+            spawn_http_server(|_: &str, _: &serde_json::Value| serde_json::json!(false));
+        let mut state = PauseState::from_config(&config).unwrap();
+        state.digest = "ab".repeat(32);
+        state.producer_api_url = url;
+        write_pause_state(&config.finalized_marker, &state).unwrap();
+
+        release_old_pause(&config, &state.digest, true)
+            .await
+            .unwrap();
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "a dry run never touches the producer API"
+        );
+        assert_eq!(
+            read_pause_state(&config.finalized_marker),
+            Some(state.clone())
+        );
+        assert!(!dir.join("voter.json.finalized.superseded").exists());
+        // The checks still run: a dry run that skipped them would say "would
+        // resume" for a release the real run refuses.
+        let error = release_old_pause(&config, &"cd".repeat(32), true)
+            .await
+            .unwrap_err();
+        assert!(error.contains("does not match"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // F5: a failed chain read was retried after a whole `poll_secs`. With the
+    // quiet cadence an operator would pick for a healthy node (30 s) that is
+    // half a minute blind near P. Three polls against a dead node need two
+    // waits: 60 s at the configured cadence, 2 s at the retry cadence.
+    #[tokio::test]
+    async fn a_failed_chain_read_is_retried_at_the_fast_cadence() {
+        let dir = scratch_dir("retry-cadence");
+        let mut config = offline_config(&dir);
+        config.inner.poll_secs = 30;
+        let outcome = tokio::time::timeout(Duration::from_secs(15), run(&config, false, 3)).await;
+        let finished = outcome.expect("a failed read waited out poll_secs before retrying");
+        finished.unwrap();
+        assert_eq!(failed_read_retry_secs(30), 1);
+        assert_eq!(failed_read_retry_secs(1), 1);
+        assert_eq!(failed_read_retry_secs(0), 0, "never slower than poll_secs");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // F2, sequence B: the process that saw its ceremony finalized believed it
+    // for good. The model check: every sequence of up to nine views, from a
+    // voter that believes and from one that does not. The belief ends exactly
+    // when three replaced views arrive in a row, an armed view restores it,
+    // and an unreadable one neither ends it nor counts towards the three.
+    #[test]
+    fn the_running_voter_drops_its_finalization_exactly_on_three_replaced_views() {
+        let answers = [
+            RoundStatus::Armed,
+            RoundStatus::Replaced("gone".into()),
+            RoundStatus::Unverifiable("unreadable".into()),
+        ];
+        let mut checked = 0u32;
+        for starts_believing in [true, false] {
+            for length in 1..=9u32 {
+                for code in 0..3u32.pow(length) {
+                    let sequence: Vec<&RoundStatus> = (0..length)
+                        .map(|position| &answers[(code / 3u32.pow(position) % 3) as usize])
+                        .collect();
+                    let (mut believed, mut count) = (starts_believing, 0u32);
+                    let (mut run, mut model) = (0u32, starts_believing);
+                    for status in &sequence {
+                        (believed, count) = finalized_belief_step(believed, status, count);
+                        run = if matches!(status, RoundStatus::Replaced(_)) {
+                            run + 1
+                        } else {
+                            0
+                        };
+                        model = match status {
+                            RoundStatus::Armed => true,
+                            _ if run >= REPLACED_READS_BEFORE_STOP => false,
+                            _ => model,
+                        };
+                        assert_eq!(believed, model, "sequence {sequence:?}");
+                    }
+                    // The safety half, stated without the model: a voter that
+                    // believes never lets go before three replaced views in a row.
+                    let mut streak = 0u32;
+                    let mut longest = 0u32;
+                    for status in &sequence {
+                        streak = if matches!(status, RoundStatus::Replaced(_)) {
+                            streak + 1
+                        } else {
+                            0
+                        };
+                        longest = longest.max(streak);
+                    }
+                    if starts_believing && longest < REPLACED_READS_BEFORE_STOP {
+                        assert!(
+                            believed,
+                            "let go after at most {longest} replaced: {sequence:?}"
+                        );
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 2 * (1..=9u32).map(|n| 3u32.pow(n)).sum::<u32>());
+    }
+
+    /// A node that serves the whole of what `read_view` reads, with the ceremony
+    /// row's finalized flag taken from `finalized_on_read` (indexed by read,
+    /// the last entry repeating).
+    fn serve_ceremony(
+        config: &LoadedConfig,
+        finalized_on_read: Vec<bool>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let key = config.vote_key.public_key().to_string();
+        let chain = config.inner.source_chain_id.clone();
+        let digest = hex::encode(config.expected_digest);
+        let (height, version) = (config.inner.height, config.inner.schedule_version);
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        spawn_http_server(move |path: &str, body: &serde_json::Value| match path {
+            "/v1/chain/get_info" => serde_json::json!({
+                "head_block_num": 50,
+                "last_irreversible_block_num": 45,
+                "chain_id": chain,
+            }),
+            "/v1/chain/get_table_rows" if body["table"] == "ceremony" => {
+                let read = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let finalized = finalized_on_read[read.min(finalized_on_read.len() - 1)];
+                // A replaced ceremony is another declaration, unfinalized.
+                let shown = if finalized {
+                    digest.clone()
+                } else {
+                    "ff".repeat(32)
+                };
+                serde_json::json!({"rows": [{
+                    "h": height,
+                    "source_chain_id": chain,
+                    "schedule_version": version,
+                    "finalized": finalized,
+                    "declaration_digest": shown,
+                    "init_time": "1700000000000000",
+                }]})
+            }
+            "/v1/chain/get_table_rows" => {
+                serde_json::json!({"rows": [{"producer": "prod.a", "key": key, "voted": true}]})
+            }
+            "/v1/chain/get_producer_schedule" => serde_json::json!({
+                "active": {"version": version, "producers": [{
+                    "producer_name": "prod.a",
+                    "authority": [0, {"threshold": 1, "keys": [{"key": key, "weight": 1}]}],
+                }]},
+                "pending": null,
+                "proposed": null,
+            }),
+            "/v1/chain/get_block" => serde_json::json!({"timestamp": "2023-11-14T22:13:20.000"}),
+            _ => serde_json::json!({}),
+        })
+    }
+
+    /// `offline_config` pointed at `serve_ceremony`'s node, with the schedule
+    /// pin the live schedule hashes to and a P far enough past H for the
+    /// finality window check.
+    fn live_voter_config(dir: &std::path::Path, finalized_on_read: Vec<bool>) -> LoadedConfig {
+        let mut config = offline_config(dir);
+        config.inner.pause_height = Some(config.inner.height + 40);
+        let member = (
+            Name::from_str("prod.a").unwrap().as_u64(),
+            config.vote_key.public_key().compressed(),
+        );
+        config.schedule_pin =
+            pulsevm_database::pack_schedule_hash(config.inner.schedule_version, &[member]);
+        let (url, _) = serve_ceremony(&config, finalized_on_read);
+        config.inner.nodeos_url = url;
+        config
+    }
+
+    // The same, end to end through `run`: the chain stops showing the round
+    // after the voter armed it. Two replaced views and then the round again
+    // leave the record alone; three in a row move it aside.
+    #[tokio::test]
+    async fn a_round_the_chain_replaces_while_the_voter_runs_stops_being_enforced() {
+        // finalized, then two replaced reads, then finalized again.
+        let dir = scratch_dir("belief-blip");
+        let config = live_voter_config(&dir, vec![true, false, false, true]);
+        run(&config, false, 7).await.unwrap();
+        assert!(
+            config.finalized_marker.exists(),
+            "two odd reads must not disarm a live pause"
+        );
+        assert!(!dir.join("voter.json.finalized.superseded").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // finalized once, then never again.
+        let dir = scratch_dir("belief-gone");
+        let config = live_voter_config(&dir, vec![true, false]);
+        run(&config, false, 7).await.unwrap();
+        assert!(
+            !config.finalized_marker.exists(),
+            "a round the chain stopped showing must not stay recorded as armed"
+        );
+        assert!(dir.join("voter.json.finalized.superseded").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     // Paul: with the same declaration and P+1 the voter refused and exited, the
     // unit did not restart it, and a nodeos restart then resumed production past
     // P. It now keeps enforcing the recorded P and still signs nothing.
@@ -6126,7 +6426,9 @@ mod tests {
         state.producer_api_url = stub_producer_api_shaped(false, true);
         write_pause_state(&config.finalized_marker, &state).unwrap();
 
-        release_old_pause(&config, &state.digest).await.unwrap();
+        release_old_pause(&config, &state.digest, false)
+            .await
+            .unwrap();
         assert!(!config.finalized_marker.exists());
         let archived = dir.join("voter.json.finalized.superseded");
         let archived_state = read_pause_state(&archived).unwrap();
