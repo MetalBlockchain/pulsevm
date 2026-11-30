@@ -776,6 +776,32 @@ case on a node. An all-zero remainder is now trimmed whatever the magic; zeros
 followed by data are still refused. The in-place case (the last entry zeroed) drops
 that entry.
 
+**Chain-state log damage.** A few bytes changed inside a chain-state entry (a row
+that still decodes) used to be kept and served; only a wholesale-zeroed payload was
+refused. Each append now also records the entry's block, position, size and SHA-256
+in `chain_state_log.sums` (52 bytes per block), and start-up checks the newest 16
+entries against it and refuses a mismatch ("its payload does not match the checksum
+recorded when it was written"). A log with no `.sums` file, or entries with no
+record, is not refused: absence of a checksum is not damage, so existing data
+directories keep starting. Entries older than the newest 16 are not re-checked.
+A damaged size field in the first entry used to read as a torn tail and silently
+cut every entry after it; when the index shows later entries existed it is now
+refused. Both refusals, and the refusal for a log whose block ids no longer run in
+sequence, now leave every log and index file exactly as found (the index used to be
+rewritten before the refusal). A damaged size inside a log whose index is also
+gone cannot be told from a torn tail and is still cut.
+
+**State sync across mixed releases and damaged snapshots.** A peer on the older
+summary format (`PVMSUM02`) offers summaries this build cannot use; the node logs one
+WARN naming both formats and that it will replay blocks, and the older summaries it
+kept on disk are deleted at start with an info line for each. The older node cannot
+be changed from here: it needs the same release. When a snapshot chunk fails its
+proof from one peer the next peer is asked only from that offset, not from zero. If
+every peer's copy fails, the node falls back to replaying blocks, and a summary this
+node itself keeps at that height is re-checked against the chunk hashes recorded when
+it was built and dropped if damaged. A node also checks each chunk it serves against
+those hashes and stops offering a snapshot whose file no longer matches.
+
 **The write-ahead log checksum is keyed** (`PVMWAL04`). A plain hash of length and
 payload can be computed by anyone, and a payload carries contract row bytes
 verbatim, so a transaction could store 56 bytes that read as a valid record. Inside
@@ -1166,6 +1192,17 @@ normal-operation timer requests one every five seconds. The actual accepted
 block timestamp stays the source of `head_block_time`. This refreshes client
 expiry anchors after idle periods. Empty blocks run onblock and consume history
 storage; their cadence is a local production policy, not a new validation rule.
+
+The interval is the node setting `empty_block_interval_ms` (default 5000, allowed
+500 to 60000, rounded up to whole 500 ms slots; a value outside the range stops the
+node at start with a config error). It also sets how fast an idle chain grows, and
+so how long a validator can be down before it is far enough behind to state-sync:
+`state_sync_min_blocks_behind` (1024) times the interval, which is about 85 minutes
+at the default. Raise the interval to lengthen that window; clients then see head
+time advance less often on an idle chain. Producers that are not the scheduled one
+log "no block built: ... built block has no transactions" at debug level on each
+wake-up: it is the normal outcome for them, not a failure, and every other build
+error is still logged at error level.
 
 For a continuous-history provider configure `history_provider=true`,
 `block_production_enabled=false`, `state_sync_enabled=false`, and

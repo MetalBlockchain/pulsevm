@@ -175,6 +175,40 @@ fn validate_dead_chain_shutdown_setting(config_bytes: &[u8]) -> Result<(), Strin
 }
 
 #[cfg(test)]
+mod summary_format_warning_tests {
+    use super::summary_format_mismatch_warning;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn an_old_format_summary_warns_once_naming_both_formats() {
+        let latch = AtomicBool::new(false);
+        let mut old = b"PVMSUM02".to_vec();
+        old.extend_from_slice(&[1u8; 40]);
+        let message = summary_format_mismatch_warning(&old, &latch).expect("first offer warns");
+        assert!(
+            message.contains("PVMSUM02") && message.contains("PVMSUM03"),
+            "{message}"
+        );
+        assert!(message.contains("replaying blocks"));
+        assert!(
+            summary_format_mismatch_warning(&old, &latch).is_none(),
+            "later offers are not repeated"
+        );
+    }
+
+    #[test]
+    fn a_current_or_unrelated_summary_does_not_warn() {
+        let latch = AtomicBool::new(false);
+        assert!(summary_format_mismatch_warning(b"PVMSUM03rest", &latch).is_none());
+        assert!(summary_format_mismatch_warning(&[0u8; 32], &latch).is_none());
+        assert!(
+            !latch.load(std::sync::atomic::Ordering::Relaxed),
+            "latch untouched"
+        );
+    }
+}
+
+#[cfg(test)]
 mod dead_chain_setting_tests {
     use super::validate_dead_chain_shutdown_setting;
 
@@ -995,6 +1029,13 @@ impl Vm for VirtualMachine {
             Err(error) if error.is_fatal_consistency() => {
                 abort_on_fatal_consistency("block building", &error)
             }
+            Err(error) if error.is_empty_block_skipped() => {
+                // Every producer that is not currently producing lands here on
+                // each wake-up, so it is debug: the real failures below stay at
+                // error level.
+                debug!("no block built: {error}");
+                return Err(Status::internal(format!("could not build block: {error}")));
+            }
             Err(error) => {
                 // A failed build is otherwise silent: MetalGo only retries on
                 // new mempool activity, so log the cause where operators look.
@@ -1640,6 +1681,12 @@ impl Vm for VirtualMachine {
         &self,
         request: Request<vm::ParseStateSummaryRequest>,
     ) -> Result<tonic::Response<vm::ParseStateSummaryResponse>, Status> {
+        if let Some(message) = summary_format_mismatch_warning(
+            &request.get_ref().bytes,
+            &SUMMARY_FORMAT_MISMATCH_WARNED,
+        ) {
+            warn!("{message}");
+        }
         let (id, height) = Controller::parse_state_summary(&request.get_ref().bytes)
             .map_err(|e| Status::invalid_argument(format!("invalid state summary: {}", e)))?;
         let interval = self.controller.read().await.state_summary_interval();
@@ -1698,6 +1745,12 @@ impl Vm for VirtualMachine {
             }));
         }
 
+        if let Some(message) = summary_format_mismatch_warning(
+            &request.get_ref().bytes,
+            &SUMMARY_FORMAT_MISMATCH_WARNED,
+        ) {
+            warn!("{message}");
+        }
         // Parse the commitment up front so a malformed summary is rejected here,
         // before we commit to the asynchronous DYNAMIC mode.
         let target = Controller::sync_target_from_summary(&request.get_ref().bytes)
@@ -1749,16 +1802,16 @@ impl Vm for VirtualMachine {
         let controller = self.controller.clone();
         let network = self.network_manager.clone();
         let sync_finished = self.sync_finished.clone();
+        let summaries = self.summaries.clone();
         tokio::spawn(async move {
             let height = target.height;
             let hash = target.hash;
             let peers = network.read().await.connected_node_ids();
-            let mut download = Err(pulsevm_core::ChainError::NetworkError(
-                "state sync: no connected peers to fetch from".into(),
-            ));
-            for peer in peers {
-                let net = network.clone();
-                match pulsevm_core::state_sync::download_snapshot(&target, move |offset, len| {
+            let net = network.clone();
+            let download = pulsevm_core::state_sync::download_snapshot_from_peers(
+                &target,
+                &peers,
+                move |peer, offset, len| {
                     let net = net.clone();
                     async move {
                         let req = pulsevm_core::state_sync::ChunkRequest {
@@ -1769,21 +1822,14 @@ impl Vm for VirtualMachine {
                         };
                         chain::NetworkManager::request_chunk_from_peer(&net, peer, &req).await
                     }
-                })
-                .await
-                {
-                    Ok(envelope) => {
-                        download = Ok(envelope);
-                        break;
-                    }
-                    Err(error) => {
-                        warn!(
-                            "state sync snapshot from peer {} failed integrity or transfer checks: {error}; trying another peer",
-                            hex::encode(peer.0)
-                        );
-                        download = Err(error);
-                    }
-                }
+                },
+            )
+            .await;
+            if download.is_err() {
+                // Every peer's copy failed. If this node keeps a summary with the
+                // same hash, it may be the damaged one: check it, and stop
+                // offering it if so, so the next node is not sent the same bad file.
+                summaries.drop_if_damaged(height, hash).await;
             }
 
             match download {
@@ -1825,6 +1871,28 @@ impl Vm for VirtualMachine {
             err: 0,
         }))
     }
+}
+
+static SUMMARY_FORMAT_MISMATCH_WARNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// What to tell the operator, once per process, when a peer offers a summary in
+/// a different format version than this build speaks. Without it the offer is
+/// rejected as "invalid" and the node quietly replays blocks instead, which on a
+/// long chain is hours and looks like a stuck sync. `already_warned` is the
+/// once-per-process latch.
+fn summary_format_mismatch_warning(
+    bytes: &[u8],
+    already_warned: &std::sync::atomic::AtomicBool,
+) -> Option<String> {
+    let other = pulsevm_core::state_sync::foreign_summary_format(bytes)?;
+    if already_warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    Some(format!(
+        "a peer offered a state summary in format {other}, but this node speaks {}: state sync from that peer is not possible, so this node will catch up by replaying blocks. The nodes are on different releases; upgrade them to the same one to use state sync",
+        pulsevm_core::state_sync::summary_format()
+    ))
 }
 
 /// A peer's offered summary height that is not a multiple of this node's own
@@ -2140,8 +2208,14 @@ mod state_summary_rpc_tests {
     fn summary_height_mismatch_detects_a_different_configured_interval() {
         assert!(!summary_height_mismatches_interval(4096, 4096));
         assert!(!summary_height_mismatches_interval(8192, 4096));
-        assert!(!summary_height_mismatches_interval(100, 0), "unset never flags");
-        assert!(!summary_height_mismatches_interval(0, 4096), "height 0 never flags");
+        assert!(
+            !summary_height_mismatches_interval(100, 0),
+            "unset never flags"
+        );
+        assert!(
+            !summary_height_mismatches_interval(0, 4096),
+            "height 0 never flags"
+        );
         assert!(summary_height_mismatches_interval(8192, 3000));
         assert!(summary_height_mismatches_interval(2048, 4096));
     }

@@ -100,6 +100,15 @@ pub struct NodeConfig {
     #[serde(default = "default_state_sync_min_blocks_behind")]
     pub state_sync_min_blocks_behind: u64,
 
+    /// How long a chain with an empty mempool waits before the producer emits an
+    /// empty block, in milliseconds. This keeps head time moving for clients on
+    /// an idle chain, but it also sets how fast an idle chain grows: a validator
+    /// that is down for 1024 times this interval is far enough behind to
+    /// state-sync (a snapshot install that drops its block history). Rounded up
+    /// to whole 500 ms slots; must be between 500 and 60000.
+    #[serde(default = "default_empty_block_interval_ms")]
+    pub empty_block_interval_ms: u64,
+
     /// Whether this node may install remote state summaries. History providers
     /// must disable this: snapshot installation rebases the block and SHiP logs,
     /// discarding the block-by-block history they are expected to serve.
@@ -153,6 +162,33 @@ fn default_state_summary_min_age() -> u64 {
 
 fn default_state_sync_min_blocks_behind() -> u64 {
     1024
+}
+
+pub const MIN_EMPTY_BLOCK_INTERVAL_MS: u64 = 500;
+pub const MAX_EMPTY_BLOCK_INTERVAL_MS: u64 = 60_000;
+
+fn default_empty_block_interval_ms() -> u64 {
+    5_000
+}
+
+impl NodeConfig {
+    /// Refuse an empty-block interval outside the range the block timer can
+    /// honour: below one slot it is meaningless, and far above a minute clients
+    /// see head time stall.
+    pub fn validate_empty_block_interval(&self) -> Result<(), String> {
+        let ms = self.empty_block_interval_ms;
+        if (MIN_EMPTY_BLOCK_INTERVAL_MS..=MAX_EMPTY_BLOCK_INTERVAL_MS).contains(&ms) {
+            return Ok(());
+        }
+        Err(format!(
+            "empty_block_interval_ms must be between {MIN_EMPTY_BLOCK_INTERVAL_MS} and {MAX_EMPTY_BLOCK_INTERVAL_MS}, got {ms}"
+        ))
+    }
+
+    /// The empty-block interval in 500 ms slots, rounded up.
+    pub fn empty_block_interval_slots(&self) -> u32 {
+        self.empty_block_interval_ms.div_ceil(500) as u32
+    }
 }
 
 fn default_state_sync_enabled() -> bool {
@@ -210,6 +246,8 @@ mod tests {
         assert_eq!(cfg.dead_chain_shutdown_after_secs, 0);
         assert_eq!(cfg.log_level, None);
         assert_eq!(cfg.state_sync_min_blocks_behind, 1024);
+        assert_eq!(cfg.empty_block_interval_ms, 5000);
+        assert_eq!(cfg.empty_block_interval_slots(), 10);
         assert!(cfg.state_sync_enabled);
         assert_eq!(cfg.state_summary_interval, 4096);
         assert_eq!(cfg.state_summary_min_age, 8);
@@ -290,5 +328,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.ram_usage_monitor_max_series, 512);
+    }
+
+    #[test]
+    fn empty_block_interval_is_configurable_and_range_checked() {
+        let parse = |ms: u64| -> NodeConfig {
+            serde_json::from_str(&format!(
+                r#"{{"producer_name":"pulse","block_production_enabled":false,"empty_block_interval_ms":{ms}}}"#
+            ))
+            .unwrap()
+        };
+        assert_eq!(parse(15_000).empty_block_interval_slots(), 30);
+        assert_eq!(parse(750).empty_block_interval_slots(), 2, "rounds up");
+        for ok in [500, 5_000, 60_000] {
+            assert!(parse(ok).validate_empty_block_interval().is_ok(), "{ok}");
+        }
+        for bad in [0, 499, 60_001] {
+            let error = parse(bad).validate_empty_block_interval().unwrap_err();
+            assert!(error.contains("empty_block_interval_ms"), "{error}");
+        }
     }
 }

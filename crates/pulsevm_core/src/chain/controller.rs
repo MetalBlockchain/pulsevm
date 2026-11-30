@@ -1701,6 +1701,9 @@ impl Controller {
             ChainError::ParseError(format!("failed to parse node config JSON: {e}"))
         })?);
         let node_config = self.node_config.as_ref().unwrap();
+        node_config
+            .validate_empty_block_interval()
+            .map_err(ChainError::ParseError)?;
         if node_config.history_provider
             && (node_config.state_sync_enabled
                 || node_config.block_production_enabled
@@ -2937,6 +2940,10 @@ impl Controller {
         // advance to the first slot after the parent when wall-clock time has
         // not moved far enough yet.
         let wall_clock_timestamp: BlockTimestamp = TimePoint::now().into();
+        let empty_block_interval_slots = self
+            .node_config
+            .as_ref()
+            .map_or(10, |config| config.empty_block_interval_slots());
         let parent_timestamp = self.timestamp_for_parent(&self.preferred_id)?;
         let timestamp = BlockTimestamp::new(
             wall_clock_timestamp
@@ -3231,9 +3238,9 @@ impl Controller {
         let rejected_batch_without_deferred =
             rejected_input_transaction && !had_deferred_transactions;
 
-        // Rate-limit empty-pool builds to one per five seconds (ten slots). This
-        // keeps head time current for clients after quiet periods. If woken by
-        // transactions and every input transaction was rejected during
+        // Rate-limit empty-pool builds to one per `empty_block_interval_ms`
+        // (five seconds by default). This keeps head time current for clients after quiet periods.
+        // If woken by transactions and every input transaction was rejected during
         // execution, return an empty block instead of an RPC build error.
         // Otherwise the VM reports a failed build after correctly dropping the
         // bad transactions; the engine may stop its current production attempt
@@ -3241,11 +3248,11 @@ impl Controller {
         // verification path.
         if transaction_receipts.is_empty()
             && !rejected_batch_without_deferred
-            && timestamp.slot().saturating_sub(parent_timestamp.slot()) < 10
+            && timestamp.slot().saturating_sub(parent_timestamp.slot()) < empty_block_interval_slots
         {
             db.arena_undo(); // discard the empty block's session
-            return Err(ChainError::NetworkError(format!(
-                "built block has no transactions"
+            return Err(ChainError::EmptyBlockSkipped(format!(
+                "empty-block interval of {empty_block_interval_slots} slots not reached"
             )));
         }
 
@@ -4392,9 +4399,7 @@ impl Controller {
         )?;
         let onblock_elapsed = onblock_started.map_or(Duration::ZERO, |started| started.elapsed());
         action_receipt_digests.extend(onblock_digests);
-        if collect_transaction_traces
-            && let Some(trace) = onblock_trace
-        {
+        if collect_transaction_traces && let Some(trace) = onblock_trace {
             transaction_traces.push(trace);
         }
         if schedule_promoted {
@@ -5486,10 +5491,7 @@ impl Controller {
                 }
             };
             if let Some(onblock_trace) = onblock_trace
-                && (onblock_trace.block_num != height
-                    || onblock_trace.action_traces.len() != 1
-                    || onblock_trace.action_traces[0].act.account != system
-                    || onblock_trace.action_traces[0].act.name != ONBLOCK_NAME)
+                && !onblock_trace_is_well_formed(onblock_trace, height, system)
             {
                 return Err(ChainError::DatabaseError(format!(
                     "trace log entry at block {height} has a malformed leading onblock trace"
@@ -5563,6 +5565,13 @@ impl Controller {
             pulsevm_database::parse_table_deltas(&bytes).map_err(|error| {
                 ChainError::DatabaseError(format!(
                     "chain state log entry at block {height} is damaged: {error}"
+                ))
+            })?;
+            // The structure check above cannot see a few bytes changed inside a
+            // row: it still decodes. The checksum recorded at append can.
+            log.verify_checksum(height, &bytes).map_err(|_| {
+                ChainError::DatabaseError(format!(
+                    "chain state log entry at block {height} is damaged: its payload does not match the checksum recorded when it was written"
                 ))
             })?;
         }
@@ -6641,6 +6650,41 @@ impl Controller {
 
         Ok(())
     }
+}
+
+/// Whether `trace` is the implicit `onblock` transaction of block `height`.
+///
+/// The first action trace is the onblock call to the system account itself. A
+/// system contract may notify other accounts or send inline actions from it, and
+/// each shows up as a further action trace, so any number of them may follow. They
+/// must still be what execution produces: ordinals run 1, 2, 3 in order, only the
+/// first is a root, every other one was created by an earlier action, and all
+/// belong to this transaction and block. Anything else is a damaged entry.
+fn onblock_trace_is_well_formed(trace: &TransactionTrace, height: u32, system: Name) -> bool {
+    if trace.block_num != height {
+        return false;
+    }
+    let Some(first) = trace.action_traces.first() else {
+        return false;
+    };
+    if first.act.account != system
+        || first.act.name != ONBLOCK_NAME
+        || first.receiver != system
+        || first.creator_action_ordinal != 0
+    {
+        return false;
+    }
+    trace
+        .action_traces
+        .iter()
+        .enumerate()
+        .all(|(index, action)| {
+            let ordinal = index as u32 + 1;
+            action.action_ordinal == ordinal
+                && action.block_num == height
+                && action.trx_id == trace.id
+                && (index == 0 || (1..ordinal).contains(&action.creator_action_ordinal))
+        })
 }
 
 #[cfg(test)]
@@ -8882,6 +8926,33 @@ mod tests {
         init_test_controller_with_protocol_upgrades(&[])
     }
 
+    fn init_test_controller_with_config(
+        extra: serde_json::Value,
+    ) -> Result<(Controller, PrivateKey, Id, TempDir), ChainError> {
+        let chain_id =
+            Id::from_str("c8c4a47932fc0a938972f48f32489e7e91f024697e498ceb3d3c3afcf28f68b6")
+                .unwrap();
+        let private_key =
+            PrivateKey::from_str("PVT_K1_5G7JEG7CWZkGfnaQePCcJSNgocGFoeCxG1pU7r1B6rY2gueez")?;
+        let mut controller = Controller::new();
+        let temp_path = get_temp_dir();
+        let mut config = json!({
+            "producer_name": "pulse",
+            "producer_key": private_key.to_string(),
+        });
+        config
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        controller.initialize(
+            &chain_id,
+            &config.to_string().into_bytes(),
+            &generate_genesis(&private_key).to_vec(),
+            temp_path.path().to_str().unwrap(),
+        )?;
+        Ok((controller, private_key, chain_id, temp_path))
+    }
+
     fn init_test_controller_with_protocol_upgrades(
         upgrade_bytes: &[u8],
     ) -> Result<(Controller, PrivateKey, Id, TempDir), ChainError> {
@@ -9493,6 +9564,50 @@ mod tests {
             "building must evict expired transactions even when called without the timer"
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_second_empty_build_inside_the_interval_is_the_expected_skip()
+    -> Result<(), ChainError> {
+        let (mut controller, _key, _chain_id, _temp) = init_test_controller()?;
+        let mut mempool = Mempool::new();
+        let first = controller.build_block(&mut mempool).await?;
+        controller.set_preferred_id(first.id()?);
+
+        let error = controller.build_block(&mut mempool).await.unwrap_err();
+
+        assert!(error.is_empty_block_skipped(), "{error}");
+        assert!(!error.is_fatal_consistency());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_empty_block_interval_comes_from_the_node_config() -> Result<(), ChainError> {
+        // One slot: any later build is already past the interval.
+        let (mut controller, _key, _chain_id, _temp) =
+            init_test_controller_with_config(json!({"empty_block_interval_ms": 500}))?;
+        let mut mempool = Mempool::new();
+        let first = controller.build_block(&mut mempool).await?;
+        controller.set_preferred_id(first.id()?);
+
+        let second = controller.build_block(&mut mempool).await?;
+
+        assert!(second.transactions.is_empty());
+        assert_eq!(second.block_num(), first.block_num() + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn an_out_of_range_empty_block_interval_refuses_to_start() {
+        for ms in [0u64, 100, 3_600_000] {
+            let error = init_test_controller_with_config(json!({"empty_block_interval_ms": ms}))
+                .err()
+                .expect("must refuse");
+            assert!(
+                error.to_string().contains("empty_block_interval_ms"),
+                "{error}"
+            );
+        }
     }
 
     // Rejecting a retained pending block undoes its state and restores the base.
@@ -10312,7 +10427,11 @@ mod tests {
         controller.accept_block(&mixed.id()?, &mut mempool)?;
 
         let system = controller.database().system_accounts().system;
-        let bytes = controller.trace_log().unwrap().read_block(mixed_num).unwrap();
+        let bytes = controller
+            .trace_log()
+            .unwrap()
+            .read_block(mixed_num)
+            .unwrap();
         let mut pos = 0;
         let mixed_traces = Vec::<TransactionTrace>::read(&bytes, &mut pos).unwrap();
         assert_eq!(mixed_traces.len(), 2);
@@ -10327,6 +10446,148 @@ mod tests {
         // persisted log.
         chain.open()?;
         Ok(())
+    }
+
+    // A system contract's onblock may notify another account (or send inline
+    // actions), and then the implicit transaction has several action traces: the
+    // onblock itself, then one per notification. The restart check used to demand
+    // exactly one, so a clean restart of a history node refused its own log while
+    // the chain kept accepting blocks.
+    #[tokio::test]
+    async fn an_onblock_that_notifies_another_account_restarts_cleanly() -> Result<(), ChainError> {
+        let chain = CrashChain::new(json!({}))?;
+        let mut controller = chain.open()?;
+        let mut mempool = Mempool::new();
+        let carol = Name::from_str("carol")?;
+        mempool.add_transaction(create_account(&chain.private_key, carol, chain.chain_id)?);
+        let account_block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&account_block.id()?, &mut mempool)?;
+        controller.set_preferred_id(account_block.id()?);
+
+        let notifier = format!(
+            r#"(module
+                (import "env" "require_recipient" (func $notify (param i64)))
+                (memory (export "memory") 1)
+                (func (export "apply") (param i64 i64 i64)
+                    (call $notify (i64.const {}))))"#,
+            carol.as_u64() as i64
+        );
+        mempool.add_transaction(set_code(
+            &chain.private_key,
+            PULSE_NAME,
+            wat::parse_str(notifier).expect("valid notifier contract"),
+            chain.chain_id,
+        )?);
+        let deployment = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&deployment.id()?, &mut mempool)?;
+        controller.set_preferred_id(deployment.id()?);
+
+        // From here every block's onblock notifies carol, beside one ordinary
+        // transaction.
+        mempool.add_transaction(create_account(
+            &chain.private_key,
+            Name::from_str("dave")?,
+            chain.chain_id,
+        )?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+
+        let bytes = controller
+            .trace_log()
+            .unwrap()
+            .read_block(block.block_num())
+            .unwrap();
+        let mut pos = 0;
+        let traces = Vec::<TransactionTrace>::read(&bytes, &mut pos).unwrap();
+        let onblock = &traces[0];
+        assert_eq!(
+            onblock.action_traces.len(),
+            2,
+            "onblock plus its notification"
+        );
+        assert_eq!(onblock.action_traces[1].receiver, carol);
+        drop(controller);
+
+        chain.open()?;
+        Ok(())
+    }
+
+    fn onblock_action_trace(
+        system: Name,
+        receiver: Name,
+        ordinal: u32,
+        creator: u32,
+        height: u32,
+        trx_id: Id,
+    ) -> crate::chain::transaction::ActionTrace {
+        let act = Action::new(system, ONBLOCK_NAME, vec![], vec![]);
+        crate::chain::transaction::ActionTrace::new(
+            trx_id,
+            height,
+            BlockTimestamp::new(1),
+            act,
+            receiver,
+            false,
+            ordinal,
+            creator,
+            0,
+            CanonicalMap::default(),
+        )
+    }
+
+    #[test]
+    fn onblock_trace_shape_accepts_notifications_and_refuses_the_malformed() {
+        let system = Name::from_str("pulse").unwrap();
+        let carol = Name::from_str("carol").unwrap();
+        let id = Id::new([7; 32]);
+        let at = |receiver, ordinal, creator| {
+            onblock_action_trace(system, receiver, ordinal, creator, 9, id)
+        };
+        let trace_of = |action_traces| {
+            let mut trace = TransactionTrace::default();
+            trace.id = id;
+            trace.block_num = 9;
+            trace.action_traces = action_traces;
+            trace
+        };
+        let ok = |trace: &TransactionTrace| onblock_trace_is_well_formed(trace, 9, system);
+
+        assert!(ok(&trace_of(vec![at(system, 1, 0)])), "the plain shape");
+        assert!(
+            ok(&trace_of(vec![
+                at(system, 1, 0),
+                at(carol, 2, 1),
+                at(carol, 3, 1)
+            ])),
+            "notifications"
+        );
+        assert!(!ok(&trace_of(vec![])), "no action at all");
+        assert!(
+            !ok(&trace_of(vec![at(carol, 1, 0)])),
+            "first action not the system's"
+        );
+        assert!(
+            !ok(&trace_of(vec![at(system, 1, 0), at(carol, 2, 0)])),
+            "a second root action"
+        );
+        assert!(
+            !ok(&trace_of(vec![at(system, 1, 0), at(carol, 3, 1)])),
+            "ordinals must run 1, 2, 3"
+        );
+        assert!(
+            !ok(&trace_of(vec![at(system, 1, 0), at(carol, 2, 2)])),
+            "an action cannot be its own creator"
+        );
+        assert!(
+            !ok(&trace_of(vec![at(system, 1, 0), at(carol, 2, 5)])),
+            "creator must be an earlier action"
+        );
+        let mut foreign = trace_of(vec![at(system, 1, 0)]);
+        foreign.block_num = 8;
+        assert!(!ok(&foreign), "wrong block");
+        let mut other_trx = trace_of(vec![at(system, 1, 0), at(carol, 2, 1)]);
+        other_trx.action_traces[1].trx_id = Id::new([8; 32]);
+        assert!(!ok(&other_trx), "an action from another transaction");
     }
 
     #[tokio::test]
@@ -10409,10 +10670,147 @@ mod tests {
 
         match chain.open() {
             Err(error) => assert!(
-                error.to_string().contains("chain state log entry at block 2"),
+                error
+                    .to_string()
+                    .contains("chain state log entry at block 2"),
                 "unexpected diagnostic: {error}"
             ),
             Ok(_) => panic!("a zeroed in-place chain-state entry must not be served"),
+        }
+        Ok(())
+    }
+
+    /// Run a node for three accepted blocks, then damage 8 bytes of its
+    /// chain-state log and return the data directory. `at` picks the 8 bytes
+    /// within one entry: an offset into the entry (header included), or `None`
+    /// for the last 8 bytes of its payload. `entry` is the index of the entry.
+    async fn chain_state_log_with_damage(
+        entry: usize,
+        at: Option<usize>,
+        flip: bool,
+    ) -> Result<CrashChain, ChainError> {
+        let chain = CrashChain::new(json!({}))?;
+        let mut controller = chain.open()?;
+        for name in ["aa", "bb", "cc"] {
+            chain.accept(&mut controller, name).await?;
+        }
+        drop(controller);
+        let path = Path::new(chain.path()).join("chain_state_log.log");
+        let mut bytes = fs::read(&path).unwrap();
+        let mut starts = vec![];
+        let mut pos = 0usize;
+        while pos + 48 <= bytes.len() {
+            starts.push(pos);
+            let size = u64::from_le_bytes(bytes[pos + 40..pos + 48].try_into().unwrap()) as usize;
+            pos += 48 + size;
+        }
+        let start = starts[entry];
+        let size = u64::from_le_bytes(bytes[start + 40..start + 48].try_into().unwrap()) as usize;
+        let from = start + at.unwrap_or(48 + size - 8);
+        for byte in &mut bytes[from..from + 8] {
+            *byte = if flip { *byte ^ 0xff } else { 0 };
+        }
+        fs::write(&path, bytes).unwrap();
+        Ok(chain)
+    }
+
+    fn history_files(chain: &CrashChain) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<(String, Vec<u8>)> = fs::read_dir(chain.path())
+            .unwrap()
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (name.starts_with("chain_state_log") || name.starts_with("trace_log"))
+                    .then(|| (name, fs::read(entry.path()).unwrap()))
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    // Paul's rehearsal: 8 changed bytes inside a chain-state entry were kept and
+    // served, while a wholesale zeroed payload was refused. A row that is still
+    // a well-formed row decodes, so the structure check cannot see it; the
+    // checksum recorded at append can.
+    #[tokio::test]
+    async fn eight_damaged_bytes_inside_a_chain_state_entry_are_refused_on_restart()
+    -> Result<(), ChainError> {
+        for (entry, at, flip) in [
+            (2usize, None, false), // the newest entry's last 8 payload bytes, zeroed
+            (2, None, true),       // ... or flipped
+            (2, Some(100), false), // inside the newest entry's payload
+            (0, Some(100), true),  // an older entry, still within the checked tail
+        ] {
+            let chain = chain_state_log_with_damage(entry, at, flip).await?;
+            let error = chain
+                .open()
+                .err()
+                .unwrap_or_else(|| panic!("entry {entry} at {at:?} flip={flip}: must refuse"))
+                .to_string();
+            assert!(
+                error.contains("chain state log entry at block") && error.contains("is damaged"),
+                "{error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_undamaged_chain_state_log_still_restarts_with_checksums_present()
+    -> Result<(), ChainError> {
+        let chain = CrashChain::new(json!({}))?;
+        let mut controller = chain.open()?;
+        for name in ["aa", "bb", "cc"] {
+            chain.accept(&mut controller, name).await?;
+        }
+        drop(controller);
+        assert!(
+            Path::new(chain.path())
+                .join("chain_state_log.sums")
+                .exists()
+        );
+        let mut reopened = chain.open()?;
+        chain.accept(&mut reopened, "dd").await?;
+        drop(reopened);
+        chain.open()?;
+        Ok(())
+    }
+
+    // A log written before checksums existed has no sidecar: it must keep
+    // starting (absence of a record is not damage).
+    #[tokio::test]
+    async fn a_chain_state_log_without_a_checksum_file_still_restarts() -> Result<(), ChainError> {
+        let chain = CrashChain::new(json!({}))?;
+        let mut controller = chain.open()?;
+        chain.accept(&mut controller, "aa").await?;
+        drop(controller);
+        fs::remove_file(Path::new(chain.path()).join("chain_state_log.sums")).unwrap();
+        chain.open()?;
+        Ok(())
+    }
+
+    // Both ways a damaged history log is refused at open must leave every file
+    // as it was found: a refusal that first rewrote the index or cut the log
+    // destroys the evidence and, for a cut, the entries after the damage.
+    #[tokio::test]
+    async fn refusing_a_damaged_chain_state_log_does_not_touch_its_files() -> Result<(), ChainError>
+    {
+        for (entry, at, what) in [
+            (
+                0usize,
+                8usize,
+                "a damaged block id (the log cannot be re-indexed)",
+            ),
+            (0, 40, "a damaged size field in the first entry"),
+        ] {
+            let chain = chain_state_log_with_damage(entry, Some(at), true).await?;
+            let before = history_files(&chain);
+            assert!(chain.open().is_err(), "{what}: must refuse");
+            assert_eq!(
+                history_files(&chain),
+                before,
+                "{what}: refusing must not change any file"
+            );
         }
         Ok(())
     }

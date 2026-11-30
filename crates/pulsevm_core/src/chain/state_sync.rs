@@ -148,7 +148,7 @@ mod chunk_merkle {
     const LEAF_TAG: u8 = 0x00;
     const NODE_TAG: u8 = 0x01;
 
-    fn leaf_hash(chunk: &[u8]) -> [u8; 32] {
+    pub fn leaf_hash(chunk: &[u8]) -> [u8; 32] {
         Sha256::new()
             .chain_update([LEAF_TAG])
             .chain_update(chunk)
@@ -352,6 +352,7 @@ mod chunk_merkle {
 
 pub use chunk_merkle::{
     chunk_count,
+    leaf_hash as chunk_leaf_hash,
     leaves as chunk_leaves,
     proof as chunk_proof,
     root as chunk_merkle_root,
@@ -371,10 +372,30 @@ pub use chunk_merkle::{
 /// instead of after the rest of a multi-gigabyte transfer. The final whole-file
 /// hash check still runs too, unconditionally: the Merkle root narrows where a
 /// problem is, it does not replace the check that there is none.
-pub async fn download_snapshot<F, Fut>(
+pub async fn download_snapshot<F, Fut>(target: &SyncTarget, fetch: F) -> Result<Vec<u8>, ChainError>
+where
+    F: FnMut(u64, u32) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, ChainError>>,
+{
+    let mut buf = Vec::new();
+    resume_snapshot_download(target, &mut buf, fetch).await?;
+    Ok(buf)
+}
+
+/// Like [`download_snapshot`], but continues from whatever `buf` already holds.
+///
+/// `buf` must contain only chunks that already passed their Merkle proof, in
+/// order, each a whole chunk. On any error it still holds exactly the chunks
+/// verified so far, so a caller that fails over to another peer resumes at the
+/// failing offset instead of re-downloading from zero. The one exception is a
+/// whole-file hash mismatch after every chunk verified: the Merkle root and the
+/// hash then disagree about the snapshot, nothing in `buf` can be trusted to be
+/// the right half of that disagreement, so it is cleared.
+pub async fn resume_snapshot_download<F, Fut>(
     target: &SyncTarget,
+    buf: &mut Vec<u8>,
     mut fetch: F,
-) -> Result<Vec<u8>, ChainError>
+) -> Result<(), ChainError>
 where
     F: FnMut(u64, u32) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<u8>, ChainError>>,
@@ -385,19 +406,26 @@ where
             target.total_len, MAX_SNAPSHOT_LEN
         )));
     }
+    let chunk_len = u64::from(SNAPSHOT_CHUNK_LEN);
+    let held = buf.len() as u64;
+    if held > target.total_len || (held < target.total_len && held % chunk_len != 0) {
+        return Err(ChainError::InternalError(format!(
+            "snapshot resume: {held} verified bytes do not end on a chunk boundary of a {}-byte snapshot",
+            target.total_len
+        )));
+    }
     let total_chunks = chunk_count(target.total_len);
     let proof_len = chunk_tree_depth(total_chunks) * 32;
     // Grow as bytes arrive rather than reserving the advertised size up front: a
     // peer only costs us the memory it actually delivers, and the length is
     // already bounded above.
-    let mut buf: Vec<u8> = Vec::new();
     while (buf.len() as u64) < target.total_len {
         let offset = buf.len() as u64;
-        let index = offset / u64::from(SNAPSHOT_CHUNK_LEN);
+        let index = offset / chunk_len;
         // Compute the remaining length in u64 and clamp before narrowing: a plain
         // `(total_len - offset) as u32` truncates, and lands on exactly 0 when the
         // remainder is a multiple of 2^32, which would stall the loop forever.
-        let len = (SNAPSHOT_CHUNK_LEN as u64).min(target.total_len - offset) as u32;
+        let len = chunk_len.min(target.total_len - offset) as u32;
         let data = fetch(offset, len).await?;
         if data.len() != len as usize + proof_len {
             return Err(ChainError::InternalError(format!(
@@ -410,19 +438,67 @@ where
             .chunks_exact(32)
             .map(|s| s.try_into().unwrap())
             .collect();
-        if !verify_chunk_proof(chunk, index, total_chunks, &proof, &target.chunk_merkle_root) {
+        if !verify_chunk_proof(
+            chunk,
+            index,
+            total_chunks,
+            &proof,
+            &target.chunk_merkle_root,
+        ) {
             return Err(ChainError::InternalError(format!(
                 "snapshot chunk {index} of {total_chunks} at offset {offset} failed its Merkle proof"
             )));
         }
         buf.extend_from_slice(chunk);
     }
-    if Digest::hash(&buf).as_bytes() != &target.hash {
+    if Digest::hash(&buf[..]).as_bytes() != &target.hash {
+        buf.clear();
         return Err(ChainError::InternalError(
             "downloaded snapshot hash does not match the summary".into(),
         ));
     }
-    Ok(buf)
+    Ok(())
+}
+
+/// Try each peer in turn for the snapshot, keeping every chunk that already
+/// verified so the next peer is asked only for what is still missing.
+///
+/// `fetch(peer, offset, len)` is one chunk request to `peer`. A peer whose copy
+/// is damaged or unreachable costs only the chunks from the failing offset
+/// onward; chunks an earlier peer delivered intact are never fetched again. If
+/// every peer fails, the last error is returned and the caller falls back to
+/// replaying blocks.
+pub async fn download_snapshot_from_peers<P, F, Fut>(
+    target: &SyncTarget,
+    peers: &[P],
+    mut fetch: F,
+) -> Result<Vec<u8>, ChainError>
+where
+    P: Copy + std::fmt::Debug,
+    F: FnMut(P, u64, u32) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, ChainError>>,
+{
+    let mut verified: Vec<u8> = Vec::new();
+    let mut last_error =
+        ChainError::NetworkError("state sync: no connected peers to fetch from".into());
+    for &peer in peers {
+        let resumed_at = verified.len();
+        match resume_snapshot_download(target, &mut verified, |offset, len| {
+            fetch(peer, offset, len)
+        })
+        .await
+        {
+            Ok(()) => return Ok(verified),
+            Err(error) => {
+                spdlog::warn!(
+                    "state sync snapshot from peer {peer:?} failed at offset {} (resumed from {resumed_at}): {error}; trying another peer",
+                    verified.len()
+                );
+                last_error = error;
+            }
+        }
+    }
+    Err(last_error)
 }
 
 /// Split a length-prefixed section off the front of `bytes`, advancing `pos`.
@@ -520,8 +596,32 @@ pub fn summary_id(
     ))
 }
 
+/// The summary format this build speaks, for log messages.
+pub fn summary_format() -> &'static str {
+    // The magic is ASCII by construction.
+    std::str::from_utf8(AUTHENTICATED_SUMMARY_MAGIC).unwrap_or("PVMSUM??")
+}
+
+/// If `bytes` is a summary in a different version of the summary format (a
+/// `PVMSUM` magic other than this build's), that other magic. A peer on another
+/// release offers these, and the node can't sync from it.
+pub fn foreign_summary_format(bytes: &[u8]) -> Option<String> {
+    let magic = bytes.get(..AUTHENTICATED_SUMMARY_MAGIC.len())?;
+    if magic.starts_with(b"PVMSUM") && magic != AUTHENTICATED_SUMMARY_MAGIC {
+        Some(String::from_utf8_lossy(magic).into_owned())
+    } else {
+        None
+    }
+}
+
 /// Parse a state summary into a [`SyncTarget`].
 pub fn decode_summary_bytes(bytes: &[u8]) -> Result<SyncTarget, ChainError> {
+    if let Some(other) = foreign_summary_format(bytes) {
+        return Err(ChainError::InternalError(format!(
+            "summary: format {other} is not supported by this node, which speaks {}",
+            summary_format()
+        )));
+    }
     let bytes = bytes
         .strip_prefix(AUTHENTICATED_SUMMARY_MAGIC)
         .ok_or_else(|| {
@@ -622,6 +722,24 @@ mod tests {
     }
 
     #[test]
+    fn a_summary_in_another_format_version_is_named_not_just_rejected() {
+        let mut old = b"PVMSUM02".to_vec();
+        old.extend_from_slice(&[0u8; 64]);
+        assert_eq!(foreign_summary_format(&old).as_deref(), Some("PVMSUM02"));
+        let error = decode_summary_bytes(&old).unwrap_err().to_string();
+        assert!(
+            error.contains("PVMSUM02") && error.contains(summary_format()),
+            "{error}"
+        );
+
+        // This build's own magic, a pre-magic legacy summary and short input
+        // are not "another version".
+        assert_eq!(foreign_summary_format(AUTHENTICATED_SUMMARY_MAGIC), None);
+        assert_eq!(foreign_summary_format(&[0u8; 64]), None);
+        assert_eq!(foreign_summary_format(b"PVMSU"), None);
+    }
+
+    #[test]
     fn authenticated_summary_round_trips_and_legacy_is_rejected() {
         let schedule = packed_valid_schedule();
         let block = SignedBlock::default().pack().unwrap();
@@ -630,13 +748,7 @@ mod tests {
             activated_schedule_hash: [9; 32],
         };
         let encoded = encode_summary_bytes(
-            &schedule,
-            &block,
-            123,
-            &[4; 32],
-            &[6; 32],
-            &[5; 32],
-            commitment,
+            &schedule, &block, 123, &[4; 32], &[6; 32], &[5; 32], commitment,
         );
         assert!(encoded.starts_with(AUTHENTICATED_SUMMARY_MAGIC));
         let decoded = decode_summary_bytes(&encoded).unwrap();
@@ -660,26 +772,14 @@ mod tests {
             activated_schedule_hash: [0; 32],
         };
         let mut encoded = encode_summary_bytes(
-            &schedule,
-            &block,
-            0,
-            &[0; 32],
-            &[2; 32],
-            &[1; 32],
-            commitment,
+            &schedule, &block, 0, &[0; 32], &[2; 32], &[1; 32], commitment,
         );
         let magic = encoded.len() - PROTOCOL_COMMITMENT_LEN;
         encoded[magic] ^= 0xff;
         assert!(decode_summary_bytes(&encoded).is_err());
 
         let mut trailing = encode_summary_bytes(
-            &schedule,
-            &block,
-            0,
-            &[0; 32],
-            &[2; 32],
-            &[1; 32],
-            commitment,
+            &schedule, &block, 0, &[0; 32], &[2; 32], &[1; 32], commitment,
         );
         trailing.push(0);
         assert!(decode_summary_bytes(&trailing).is_err());
@@ -838,5 +938,130 @@ mod tests {
         };
         let r = download_snapshot(&target, |_off, _len| async { Ok(vec![0u8; 1]) }).await;
         assert!(r.is_err());
+    }
+
+    fn four_chunk_payload() -> Vec<u8> {
+        (0..(SNAPSHOT_CHUNK_LEN as usize * 4 + 9))
+            .map(|i| (i % 251) as u8)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_second_peer_resumes_at_the_failing_offset_not_at_zero() {
+        // Peer 0 serves chunks 0 and 1 intact and a damaged chunk 2; peer 1 is
+        // healthy. Peer 1 must never be asked for chunks peer 0 already got right.
+        let payload = four_chunk_payload();
+        let (target, src) = target_and_source(payload.clone());
+        let mut damaged = src.clone();
+        damaged[2 * SNAPSHOT_CHUNK_LEN as usize + 5] ^= 0xff;
+        let asked: std::sync::Arc<std::sync::Mutex<Vec<(u8, u64)>>> = Default::default();
+        let log = asked.clone();
+        let (good, bad) = (src.clone(), damaged.clone());
+        let got = download_snapshot_from_peers(&target, &[0u8, 1u8], |peer, off, len| {
+            let (good, bad, log) = (good.clone(), bad.clone(), log.clone());
+            async move {
+                log.lock().unwrap().push((peer, off));
+                if peer == 0 {
+                    // The proof is built from the intact payload, as a peer with
+                    // an on-disk-damaged file would serve it.
+                    let leaves = chunk_leaves(&good);
+                    let index = (off / u64::from(SNAPSHOT_CHUNK_LEN)) as usize;
+                    let mut out = bad[off as usize..off as usize + len as usize].to_vec();
+                    for sibling in chunk_proof(&leaves, index) {
+                        out.extend_from_slice(&sibling);
+                    }
+                    Ok(out)
+                } else {
+                    fetch_with_proof(&good, off, len).await
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(got, payload);
+        let asked = asked.lock().unwrap();
+        let chunk = u64::from(SNAPSHOT_CHUNK_LEN);
+        let from_peer_1: Vec<u64> = asked.iter().filter(|a| a.0 == 1).map(|a| a.1).collect();
+        assert_eq!(
+            from_peer_1,
+            vec![2 * chunk, 3 * chunk, 4 * chunk],
+            "peer 1 is asked only from the failing chunk onward"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_peer_damaged_fails_after_one_attempt_each() {
+        let payload = four_chunk_payload();
+        let (target, src) = target_and_source(payload);
+        let mut damaged = src.clone();
+        damaged[3 * SNAPSHOT_CHUNK_LEN as usize] ^= 0xff;
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let result = download_snapshot_from_peers(&target, &[0u8, 1, 2], |_peer, off, len| {
+            let (good, bad, counter) = (src.clone(), damaged.clone(), counter.clone());
+            async move {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let leaves = chunk_leaves(&good);
+                let index = (off / u64::from(SNAPSHOT_CHUNK_LEN)) as usize;
+                let mut out = bad[off as usize..off as usize + len as usize].to_vec();
+                for sibling in chunk_proof(&leaves, index) {
+                    out.extend_from_slice(&sibling);
+                }
+                Ok(out)
+            }
+        })
+        .await;
+        assert!(result.unwrap_err().to_string().contains("Merkle proof"));
+        // Peer 0 fetches chunks 0..=3 (4 requests, the last fails); peers 1 and 2
+        // resume at chunk 3 and fail on their first request each.
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            4 + 1 + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn no_peers_is_an_error_not_an_empty_snapshot() {
+        let (target, _src) = target_and_source(four_chunk_payload());
+        let result = download_snapshot_from_peers::<u8, _, _>(&target, &[], |_p, _o, _l| async {
+            Ok(Vec::new())
+        })
+        .await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("no connected peers")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_whole_file_hash_mismatch_discards_the_verified_chunks() {
+        let (mut target, src) = target_and_source(vec![1u8; 100]);
+        target.hash = [0u8; 32];
+        let mut buf = Vec::new();
+        let result = resume_snapshot_download(&target, &mut buf, |off, len| {
+            let src = src.clone();
+            async move { fetch_with_proof(&src, off, len).await }
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(
+            buf.is_empty(),
+            "nothing can be trusted after a hash mismatch"
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_refuses_a_prefix_that_is_not_chunk_aligned() {
+        let (target, _src) = target_and_source(four_chunk_payload());
+        let mut buf = vec![0u8; 10];
+        let result = resume_snapshot_download(&target, &mut buf, |_o, _l| async {
+            panic!("must not fetch from a misaligned prefix");
+            #[allow(unreachable_code)]
+            Ok(Vec::new())
+        })
+        .await;
+        assert!(result.is_err());
     }
 }

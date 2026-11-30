@@ -37,6 +37,10 @@ use serde::{
 };
 
 use pulsevm_error::ChainError;
+use spdlog::{
+    info,
+    warn,
+};
 
 use crate::chain::{
     controller::BuiltSummary,
@@ -123,6 +127,7 @@ impl SummaryStore {
                 snapshots_with_valid_summaries.insert(summary.height);
                 entries.push(summary);
             } else {
+                Self::log_removed_summary(&name, &path);
                 if let Some(height) = name
                     .strip_suffix(".summary")
                     .and_then(|height| height.parse::<u64>().ok())
@@ -153,6 +158,26 @@ impl SummaryStore {
         Ok(store)
     }
 
+    /// Say why a kept summary is being deleted at startup. After an upgrade
+    /// that changes the summary format every old summary goes here, and
+    /// deleting them without a word looks like the node lost its snapshots.
+    fn log_removed_summary(name: &str, meta_path: &Path) {
+        let old_format = fs::read(meta_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Meta>(&bytes).ok())
+            .and_then(|meta| hex::decode(meta.summary).ok())
+            .and_then(|summary| crate::chain::state_sync::foreign_summary_format(&summary));
+        match old_format {
+            Some(format) => info!(
+                "deleted state summary {name}: it is in the older format {format} and this build uses {}; a new one is built at the next summary height",
+                crate::chain::state_sync::summary_format()
+            ),
+            None => warn!(
+                "deleted state summary {name}: its files were incomplete or unreadable; a new one is built at the next summary height"
+            ),
+        }
+    }
+
     fn load(dir: &Path, meta_path: &Path) -> Option<StoredSummary> {
         let meta: Meta = serde_json::from_slice(&fs::read(meta_path).ok()?).ok()?;
         let (snapshot_name, _) = names(meta.height);
@@ -170,9 +195,7 @@ impl SummaryStore {
         // A meta file from before this field existed, or a truncated one,
         // leaves this empty or short: a pair this node cannot correctly answer
         // chunk requests for, no different from a size mismatch above.
-        if chunk_merkle_leaves.len() as u64
-            != crate::chain::state_sync::chunk_count(meta.len)
-        {
+        if chunk_merkle_leaves.len() as u64 != crate::chain::state_sync::chunk_count(meta.len) {
             return None;
         }
         Some(StoredSummary {
@@ -208,11 +231,7 @@ impl SummaryStore {
             summary: hex::encode(&built.bytes),
             hash: hex::encode(built.hash),
             len: built.envelope.len() as u64,
-            chunk_merkle_leaves: built
-                .chunk_merkle_leaves
-                .iter()
-                .map(hex::encode)
-                .collect(),
+            chunk_merkle_leaves: built.chunk_merkle_leaves.iter().map(hex::encode).collect(),
         };
         let meta_bytes = serde_json::to_vec(&meta)
             .map_err(|e| ChainError::InternalError(format!("summary store: encode: {e}")))?;
@@ -317,17 +336,74 @@ impl SummaryStore {
             ));
         }
         let proof = crate::chain::state_sync::chunk_proof(&entry.chunk_merkle_leaves, index);
-        let mut file =
-            fs::File::open(&entry.snapshot).map_err(|e| io_error("open", &entry.snapshot, e))?;
-        file.seek(SeekFrom::Start(offset))
-            .map_err(|e| io_error("seek", &entry.snapshot, e))?;
-        let mut chunk = vec![0u8; (end - offset) as usize];
-        file.read_exact(&mut chunk)
-            .map_err(|e| io_error("read", &entry.snapshot, e))?;
+        // Read the whole chunk the leaf covers, check it against the leaf this
+        // node recorded when it built the file, then cut it to what was asked.
+        // A damaged file otherwise gets served until a peer's own proof check
+        // rejects it, once per requester, for as long as the file is kept.
+        let chunk_end = (offset + u64::from(SNAPSHOT_CHUNK_LEN)).min(entry.len);
+        let mut chunk = Self::read_range(&entry.snapshot, offset, chunk_end)?;
+        if crate::chain::state_sync::chunk_leaf_hash(&chunk) != entry.chunk_merkle_leaves[index] {
+            self.drop_summary(&entry);
+            return Err(ChainError::InternalError(format!(
+                "serve chunk: the snapshot file for height {height} no longer matches the commitment it was built with; it is no longer offered"
+            )));
+        }
+        chunk.truncate((end - offset) as usize);
         for sibling in &proof {
             chunk.extend_from_slice(sibling);
         }
         Ok(chunk)
+    }
+}
+
+impl SummaryStore {
+    fn read_range(path: &Path, start: u64, end: u64) -> Result<Vec<u8>, ChainError> {
+        let mut file = fs::File::open(path).map_err(|e| io_error("open", path, e))?;
+        file.seek(SeekFrom::Start(start))
+            .map_err(|e| io_error("seek", path, e))?;
+        let mut bytes = vec![0u8; (end - start) as usize];
+        file.read_exact(&mut bytes)
+            .map_err(|e| io_error("read", path, e))?;
+        Ok(bytes)
+    }
+
+    /// Stop offering `entry` and remove its files. The marker goes first, as in
+    /// `prune`, so a kill in between never leaves a summary without a snapshot.
+    fn drop_summary(&self, entry: &StoredSummary) {
+        {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries.retain(|kept| !(kept.height == entry.height && kept.hash == entry.hash));
+        }
+        let (snapshot_name, meta_name) = names(entry.height);
+        let _ = fs::remove_file(self.dir.join(meta_name));
+        let _ = fs::remove_file(self.dir.join(snapshot_name));
+    }
+
+    /// Check every chunk of the kept snapshot at `height` whose hash is `hash`
+    /// against the leaves recorded at build time, and drop it if any chunk
+    /// differs or the file cannot be read. Returns whether it was dropped. A
+    /// node calls this after peers' copies of the same snapshot all failed
+    /// verification, when its own copy may be the damaged one; a summary
+    /// that is intact (or not held) is left alone.
+    pub fn drop_if_damaged(&self, height: u64, hash: &[u8; 32]) -> bool {
+        let Some(entry) = self.at(height).filter(|entry| &entry.hash == hash) else {
+            return false;
+        };
+        let chunk_len = u64::from(SNAPSHOT_CHUNK_LEN);
+        let intact = entry
+            .chunk_merkle_leaves
+            .iter()
+            .enumerate()
+            .all(|(i, leaf)| {
+                let start = i as u64 * chunk_len;
+                let end = (start + chunk_len).min(entry.len);
+                Self::read_range(&entry.snapshot, start, end)
+                    .is_ok_and(|chunk| &crate::chain::state_sync::chunk_leaf_hash(&chunk) == leaf)
+            });
+        if !intact {
+            self.drop_summary(&entry);
+        }
+        !intact
     }
 }
 
@@ -517,5 +593,101 @@ mod tests {
                 .read_chunk(100, &stored.hash, offset, SNAPSHOT_CHUNK_LEN)
                 .is_err()
         );
+    }
+
+    fn damage_byte(path: &Path, at: u64) {
+        let mut bytes = fs::read(path).unwrap();
+        bytes[at as usize] ^= 0xff;
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_snapshot_file_is_dropped_the_first_time_it_is_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("summaries");
+        let store = SummaryStore::open(&path).unwrap();
+        let chunk = u64::from(SNAPSHOT_CHUNK_LEN);
+        let stored = store
+            .register(built(100, 3, 2 * SNAPSHOT_CHUNK_LEN as usize + 50))
+            .unwrap();
+        damage_byte(&path.join("100.snapshot"), chunk + 7);
+
+        assert!(
+            store
+                .read_chunk(100, &stored.hash, 0, SNAPSHOT_CHUNK_LEN)
+                .is_ok(),
+            "an undamaged chunk is still served"
+        );
+        let error = store
+            .read_chunk(100, &stored.hash, chunk, SNAPSHOT_CHUNK_LEN)
+            .unwrap_err();
+        assert!(error.to_string().contains("no longer offered"), "{error}");
+
+        assert!(store.at(100).is_none(), "no longer offered to peers");
+        assert!(!path.join("100.snapshot").exists() && !path.join("100.summary").exists());
+        assert!(SummaryStore::open(&path).unwrap().heights().is_empty());
+    }
+
+    #[test]
+    fn a_partial_chunk_read_of_a_damaged_chunk_is_also_caught() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("summaries");
+        let store = SummaryStore::open(&path).unwrap();
+        let stored = store.register(built(100, 3, 1000)).unwrap();
+        // Damage lies past the bytes requested; the chunk as a whole is bad.
+        damage_byte(&path.join("100.snapshot"), 900);
+        assert!(store.read_chunk(100, &stored.hash, 0, 10).is_err());
+        assert!(store.at(100).is_none());
+    }
+
+    #[test]
+    fn drop_if_damaged_removes_only_a_damaged_matching_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("summaries");
+        let store = SummaryStore::open(&path).unwrap();
+        let a = store.register(built(100, 1, 1000)).unwrap();
+        let b = store.register(built(200, 2, 1000)).unwrap();
+
+        assert!(!store.drop_if_damaged(100, &a.hash), "intact stays");
+        assert!(!store.drop_if_damaged(300, &a.hash), "not held");
+
+        damage_byte(&path.join("100.snapshot"), 5);
+        assert!(
+            !store.drop_if_damaged(100, &[9u8; 32]),
+            "a different snapshot's hash does not condemn this one"
+        );
+        assert!(store.at(100).is_some());
+        assert!(store.drop_if_damaged(100, &a.hash));
+        assert!(store.at(100).is_none());
+        assert!(store.at(200).is_some_and(|kept| kept.hash == b.hash));
+        assert!(!path.join("100.snapshot").exists());
+    }
+
+    #[test]
+    fn an_old_format_summary_is_deleted_at_open_and_left_no_orphan_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("summaries");
+        fs::create_dir_all(&path).unwrap();
+        // What the previous release left: a summary with the older magic and no
+        // chunk leaves, beside its snapshot.
+        let meta = Meta {
+            height: 4096,
+            id: hex::encode([1u8; 32]),
+            summary: hex::encode(b"PVMSUM02 and whatever followed"),
+            hash: hex::encode([2u8; 32]),
+            len: 10,
+            chunk_merkle_leaves: Vec::new(),
+        };
+        fs::write(
+            path.join("4096.summary"),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+        fs::write(path.join("4096.snapshot"), [0u8; 10]).unwrap();
+
+        let store = SummaryStore::open(&path).unwrap();
+
+        assert!(store.heights().is_empty());
+        assert!(!path.join("4096.summary").exists() && !path.join("4096.snapshot").exists());
     }
 }
