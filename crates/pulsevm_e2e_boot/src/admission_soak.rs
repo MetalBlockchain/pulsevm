@@ -155,6 +155,11 @@ async fn admitted_or_included_status(
                 "transaction {tx_id} failed during block execution: {}",
                 response.error.unwrap_or_else(|| "no error detail".into())
             ),
+            // An admitted transaction the pool dropped at expiry: the soak must
+            // not wait out the deadline on something that can no longer land.
+            TransactionStatus::Expired => {
+                bail!("transaction {tx_id} expired in the mempool before it was included")
+            }
             TransactionStatus::Unknown => {
                 if Instant::now() >= deadline {
                     bail!("transaction {tx_id} remained unknown after successful admission");
@@ -304,6 +309,9 @@ async fn main() -> Result<()> {
                     TransactionStatus::ExecutionFailed => bail!(
                         "transaction {tx_id} finished with execution failure: {}",
                         status.error.unwrap_or_else(|| "no error detail".into())
+                    ),
+                    TransactionStatus::Expired => bail!(
+                        "transaction {tx_id} expired in the mempool before it was included"
                     ),
                     TransactionStatus::Admitted
                     | TransactionStatus::Included
