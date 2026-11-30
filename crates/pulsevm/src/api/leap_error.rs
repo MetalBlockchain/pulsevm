@@ -100,6 +100,42 @@ pub const INVALID_HTTP_REQUEST: LeapError = LeapError {
     what: "invalid http request",
 };
 
+pub const CONTRACT_TABLE_QUERY: LeapError = LeapError {
+    http: 500,
+    message: "Internal Service Error",
+    code: 3_060_003,
+    name: "contract_table_query_exception",
+    what: "Contract Table Query Exception",
+};
+pub const TRANSACTION_TYPE: LeapError = LeapError {
+    http: 500,
+    message: "Internal Service Error",
+    code: 3_010_006,
+    name: "transaction_type_exception",
+    what: "Invalid transaction",
+};
+
+/// nodeos's answer for a path it does not route. It is a plain `fc::exception`,
+/// so `error.code` is 0 and the name is the generic `exception`. These two are
+/// produced by the HTTP layer, never by the service, so they stay out of [`ALL`].
+pub const UNKNOWN_ENDPOINT: LeapError = LeapError {
+    http: 404,
+    message: "Not Found",
+    code: 0,
+    name: "exception",
+    what: "unspecified",
+};
+/// A route nodeos serves that this node does not. Same generic exception shape
+/// as [`UNKNOWN_ENDPOINT`] so clients that already parse nodeos errors can read
+/// it; 501 tells them the route exists in the protocol but not on this chain.
+pub const NOT_IMPLEMENTED: LeapError = LeapError {
+    http: 501,
+    message: "Not Implemented",
+    code: 0,
+    name: "exception",
+    what: "unspecified",
+};
+
 const ALL: &[&LeapError] = &[
     &TRANSACTION_EXCEPTION,
     &EXPIRED_TX,
@@ -111,6 +147,8 @@ const ALL: &[&LeapError] = &[
     &ACCOUNT_QUERY,
     &UNKNOWN_BLOCK,
     &INVALID_HTTP_REQUEST,
+    &CONTRACT_TABLE_QUERY,
+    &TRANSACTION_TYPE,
 ];
 
 impl LeapError {

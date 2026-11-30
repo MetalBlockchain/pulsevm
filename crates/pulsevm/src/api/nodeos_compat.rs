@@ -10,6 +10,8 @@ use pulsevm_crypto::{
     AuthorityPublicKey,
     Bytes,
 };
+mod routes;
+
 use pulsevm_grpc::http::{
     self,
     Element,
@@ -32,8 +34,11 @@ use crate::{
     api::leap_error::{
         INVALID_HTTP_REQUEST,
         LeapError,
+        NOT_IMPLEMENTED,
         PACKED_TRANSACTION_TYPE,
         TRANSACTION_EXCEPTION,
+        TRANSACTION_TYPE,
+        UNKNOWN_ENDPOINT,
     },
     chain::RpcService,
 };
@@ -56,6 +61,7 @@ pub fn max_body_bytes(url: &str) -> usize {
     match extract_method(url).as_deref() {
         // get_required_keys is read-only but its body is a whole transaction.
         Some("push_transaction")
+        | Some("push_transactions")
         | Some("send_transaction")
         | Some("send_transaction2")
         | Some("get_required_keys") => MAX_SUBMIT_BODY_BYTES,
@@ -88,47 +94,140 @@ pub fn body_too_large(limit: usize) -> Response<http::HandleSimpleHttpResponse> 
 /// MetalGo's HTTP router requires exact paths for VM handlers. Register every
 /// supported Antelope chain endpoint so standard clients can call
 /// `/v1/chain/{method}` directly.
+///
+/// A route listed here is not necessarily served: see [`NOT_IMPLEMENTED_METHODS`]
+/// and [`UNSERVED_METHODS`]. They are registered anyway so a client gets nodeos's
+/// JSON error instead of the router's plain-text `404 page not found`.
 pub const CHAIN_HANDLER_METHODS: &[&str] = &[
     "get_info",
     "get_account",
     "get_block",
     "get_block_info",
+    "get_block_header",
+    "get_raw_block",
+    "get_block_header_state",
     "get_abi",
     "get_raw_abi",
+    "get_code",
+    "get_raw_code_and_abi",
     "get_table_rows",
     "get_table_by_scope",
     "get_currency_balance",
     "get_currency_stats",
     "get_code_hash",
     "get_transaction_status",
+    "get_transaction_id",
     "get_required_keys",
+    "get_producers",
+    "get_producer_schedule",
+    "get_activated_protocol_features",
+    "get_consensus_parameters",
+    "get_scheduled_transactions",
+    "get_accounts_by_authorizers",
     "push_transaction",
+    "push_transactions",
     "send_transaction",
+    "send_transaction2",
+    "compute_transaction",
+    "send_read_only_transaction",
 ];
+
+/// The `/v1/node` routes, registered the same way.
+pub const NODE_HANDLER_METHODS: &[&str] = &["get_supported_apis"];
+
+/// Routes nodeos 5 serves that this node cannot, with the reason clients are
+/// told. They answer 501 in nodeos's error shape.
+pub const NOT_IMPLEMENTED_METHODS: &[(&str, &str)] = &[
+    (
+        "get_block_header_state",
+        "PulseVM has no DPoS block_header_state to report",
+    ),
+    (
+        "get_scheduled_transactions",
+        "PulseVM does not expose its deferred-transaction table over HTTP",
+    ),
+    (
+        "compute_transaction",
+        "PulseVM executes transactions only when a block is built",
+    ),
+    (
+        "send_read_only_transaction",
+        "PulseVM executes transactions only when a block is built",
+    ),
+];
+
+/// Routes nodeos 5.0.3 itself does not serve (they live in a later release or a
+/// plugin), answered with its 404 `Unknown Endpoint` so a client sees the same
+/// thing on both nodes.
+pub const UNSERVED_METHODS: &[&str] = &["get_accounts_by_authorizers"];
+
+/// Every API this node actually serves, as nodeos's `get_supported_apis` lists
+/// them: sorted, `/v1/<namespace>/<method>`.
+pub fn supported_apis() -> Vec<String> {
+    let mut apis: Vec<String> = CHAIN_HANDLER_METHODS
+        .iter()
+        .filter(|method| {
+            !NOT_IMPLEMENTED_METHODS.iter().any(|(m, _)| m == *method)
+                && !UNSERVED_METHODS.contains(method)
+        })
+        .map(|method| format!("/v1/chain/{method}"))
+        .collect();
+    apis.extend(
+        NODE_HANDLER_METHODS
+            .iter()
+            .map(|method| format!("/v1/node/{method}")),
+    );
+    apis.sort();
+    apis
+}
 
 pub async fn handle_nodeos_request(
     rpc_service: &RpcService,
     url: &str,
     body: &str,
 ) -> Result<Response<http::HandleSimpleHttpResponse>, Status> {
-    let method = extract_method(url).ok_or_else(|| Status::not_found("unknown chain endpoint"))?;
+    let route = extract_route(url).ok_or_else(|| Status::not_found("unknown chain endpoint"))?;
 
-    let (code, body) = match method.as_str() {
-        "get_info" => handle_get_info(rpc_service).await,
-        "get_account" => handle_get_account(rpc_service, body).await,
-        "get_block" => handle_get_block(rpc_service, body).await,
-        "get_block_info" => handle_get_block_info(rpc_service, body).await,
-        "get_abi" => handle_get_abi(rpc_service, body).await,
-        "get_raw_abi" => handle_get_raw_abi(rpc_service, body).await,
-        "get_table_rows" => handle_get_table_rows(rpc_service, body).await,
-        "get_table_by_scope" => handle_get_table_by_scope(rpc_service, body).await,
-        "get_currency_balance" => handle_get_currency_balance(rpc_service, body).await,
-        "get_currency_stats" => handle_get_currency_stats(rpc_service, body).await,
-        "get_code_hash" => handle_get_code_hash(rpc_service, body).await,
-        "get_transaction_status" => handle_get_transaction_status(rpc_service, body).await,
-        "get_required_keys" => handle_get_required_keys(rpc_service, body).await,
-        "push_transaction" | "send_transaction" => handle_push_transaction(rpc_service, body).await,
-        _ => (404, error_body(404, "Not found", "unknown_method")),
+    let (code, body) = match route {
+        (Namespace::Node, "get_supported_apis") => routes::handle_get_supported_apis(),
+        (Namespace::Node, _) => unknown_endpoint(),
+        (Namespace::Chain, method) => match method {
+            "get_info" => handle_get_info(rpc_service).await,
+            "get_account" => handle_get_account(rpc_service, body).await,
+            "get_block" => handle_get_block(rpc_service, body).await,
+            "get_block_info" => handle_get_block_info(rpc_service, body).await,
+            "get_block_header" => routes::handle_get_block_header(rpc_service, body).await,
+            "get_raw_block" => routes::handle_get_raw_block(rpc_service, body).await,
+            "get_abi" => handle_get_abi(rpc_service, body).await,
+            "get_raw_abi" => handle_get_raw_abi(rpc_service, body).await,
+            "get_code" => routes::handle_get_code(rpc_service, body).await,
+            "get_raw_code_and_abi" => routes::handle_get_raw_code_and_abi(rpc_service, body).await,
+            "get_table_rows" => handle_get_table_rows(rpc_service, body).await,
+            "get_table_by_scope" => handle_get_table_by_scope(rpc_service, body).await,
+            "get_currency_balance" => handle_get_currency_balance(rpc_service, body).await,
+            "get_currency_stats" => handle_get_currency_stats(rpc_service, body).await,
+            "get_code_hash" => handle_get_code_hash(rpc_service, body).await,
+            "get_transaction_status" => handle_get_transaction_status(rpc_service, body).await,
+            "get_transaction_id" => routes::handle_get_transaction_id(body),
+            "get_required_keys" => handle_get_required_keys(rpc_service, body).await,
+            "get_producers" => routes::handle_get_producers(rpc_service, body).await,
+            "get_producer_schedule" => routes::handle_get_producer_schedule(rpc_service).await,
+            "get_activated_protocol_features" => {
+                routes::handle_get_activated_protocol_features(rpc_service, body).await
+            }
+            "get_consensus_parameters" => {
+                routes::handle_get_consensus_parameters(rpc_service).await
+            }
+            "push_transaction" | "send_transaction" => {
+                handle_push_transaction(rpc_service, body).await
+            }
+            "push_transactions" => routes::handle_push_transactions(rpc_service, body).await,
+            "send_transaction2" => routes::handle_send_transaction2(rpc_service, body).await,
+            other => match NOT_IMPLEMENTED_METHODS.iter().find(|(m, _)| *m == other) {
+                Some((_, reason)) => not_implemented(other, reason),
+                None => unknown_endpoint(),
+            },
+        },
     };
 
     Ok(Response::new(http::HandleSimpleHttpResponse {
@@ -155,11 +254,45 @@ pub async fn handle_nodeos_request(
     }))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Namespace {
+    Chain,
+    Node,
+}
+
+/// The namespace and method a request URL names, without any query string.
+fn extract_route(url: &str) -> Option<(Namespace, &str)> {
+    [
+        ("/v1/chain/", Namespace::Chain),
+        ("/v1/node/", Namespace::Node),
+    ]
+    .into_iter()
+    .find_map(|(prefix, namespace)| {
+        url.split(prefix)
+            .nth(1)
+            .and_then(|rest| rest.split('?').next())
+            .map(|method| (namespace, method))
+    })
+}
+
 fn extract_method(url: &str) -> Option<String> {
-    url.split("/v1/chain/")
-        .nth(1)
-        .and_then(|rest| rest.split('?').next())
-        .map(|s| s.to_string())
+    extract_route(url).map(|(_, method)| method.to_string())
+}
+
+/// nodeos's 404 for a path it does not route.
+fn unknown_endpoint() -> (i32, String) {
+    (
+        UNKNOWN_ENDPOINT.http,
+        UNKNOWN_ENDPOINT.body("Unknown Endpoint"),
+    )
+}
+
+/// 501 for a nodeos route this node cannot serve, in nodeos's error shape.
+fn not_implemented(method: &str, reason: &str) -> (i32, String) {
+    (
+        NOT_IMPLEMENTED.http,
+        NOT_IMPLEMENTED.body(&format!("{method} is not served by PulseVM: {reason}")),
+    )
 }
 
 fn error_body(status: i32, message: &str, error_name: &str) -> String {
@@ -275,6 +408,24 @@ fn legacy_permission_keys(account: &mut Value) {
     }
 }
 
+/// nodeos prints a K1 key as `EOS...` wherever its ABI type is `public_key`;
+/// PulseVM's ABI decoder prints `PUB_K1_...`. The decoded rows carry no type
+/// information at this point, so any string that is exactly a valid K1 key is
+/// respelled. A string field that merely contains a key, or has the prefix but
+/// is not a valid key, is left alone.
+fn legacy_keys_in_place(value: &mut Value) {
+    match value {
+        Value::String(text) if text.starts_with("PUB_K1_") => {
+            if let Ok(key) = AuthorityPublicKey::from_string(text) {
+                *text = key.to_legacy_string();
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(legacy_keys_in_place),
+        Value::Object(map) => map.values_mut().for_each(legacy_keys_in_place),
+        _ => {}
+    }
+}
+
 async fn handle_get_account(rpc_service: &RpcService, body: &str) -> (i32, String) {
     let req: AccountRequest = match serde_json::from_str(body) {
         Ok(r) => r,
@@ -300,9 +451,30 @@ async fn handle_get_block(rpc_service: &RpcService, body: &str) -> (i32, String)
     };
 
     match rpc_service.get_block_compat(req.block_num_or_id.0).await {
-        Ok(block) => (200, serde_json::to_value(block).unwrap().to_string()),
+        Ok(block) => (200, block_value(&block).to_string()),
         Err(e) => rpc_failure(&e),
     }
+}
+
+/// An extension list as nodeos prints it: `[[id, "hex"], ...]`.
+fn extensions_json(extensions: &[(u16, Vec<u8>)]) -> Value {
+    Value::Array(
+        extensions
+            .iter()
+            .map(|(id, data)| json!([id, hex::encode(data)]))
+            .collect(),
+    )
+}
+
+/// A block in the `get_block` shape, with the extension lists nodeos always
+/// prints. The core serializer leaves them out because the JSON-RPC route's
+/// typed clients do not read them.
+fn block_value(block: &pulsevm_core::block::SignedBlock) -> Value {
+    let mut value = serde_json::to_value(block).unwrap();
+    value["header_extensions"] =
+        extensions_json(&block.signed_block_header.header.header_extensions);
+    value["block_extensions"] = extensions_json(&block.block_extensions);
+    value
 }
 
 async fn handle_get_block_info(rpc_service: &RpcService, body: &str) -> (i32, String) {
@@ -431,6 +603,8 @@ async fn handle_get_table_rows(rpc_service: &RpcService, body: &str) -> (i32, St
         Ok(r) => r,
         Err(e) => return rpc_failure(&e),
     };
+    let mut rows = rows;
+    legacy_keys_in_place(&mut rows);
 
     (200, rows.to_string())
 }
@@ -538,6 +712,14 @@ async fn handle_get_required_keys(rpc_service: &RpcService, body: &str) -> (i32,
         Err(_) => return invalid_request(),
     };
     truncate_expiration_fraction(&mut request);
+    // nodeos reports a body whose `transaction` is absent or null as an invalid
+    // transaction (500), not as an unparsable request (400).
+    if request.is_object() && request.get("transaction").is_none_or(Value::is_null) {
+        return (
+            TRANSACTION_TYPE.http,
+            TRANSACTION_TYPE.body("Invalid transaction"),
+        );
+    }
     let req: RequiredKeysRequest = match serde_json::from_value(request) {
         Ok(r) => r,
         Err(_) => return invalid_request(),
@@ -561,26 +743,32 @@ async fn handle_get_required_keys(rpc_service: &RpcService, body: &str) -> (i32,
     (200, response.to_string())
 }
 
+/// A signature that does not parse is a bad packed transaction (500
+/// packed_transaction_type_exception in nodeos), not an unreadable request.
+fn parse_signatures(texts: &[String]) -> Result<Vec<Signature>, (i32, String)> {
+    texts
+        .iter()
+        .map(|text| {
+            text.parse::<Signature>().map_err(|error| {
+                (
+                    PACKED_TRANSACTION_TYPE.http,
+                    PACKED_TRANSACTION_TYPE.body(&error.to_string()),
+                )
+            })
+        })
+        .collect()
+}
+
 async fn handle_push_transaction(rpc_service: &RpcService, body: &str) -> (i32, String) {
     let req: PushTransactionRequest = match serde_json::from_str(body) {
         Ok(r) => r,
         Err(_) => return invalid_request(),
     };
 
-    // A signature that does not parse is a bad packed transaction (500
-    // packed_transaction_type_exception in nodeos), not an unreadable request.
-    let mut signatures = Vec::with_capacity(req.signatures.len());
-    for text in &req.signatures {
-        match text.parse::<Signature>() {
-            Ok(signature) => signatures.push(signature),
-            Err(error) => {
-                return (
-                    PACKED_TRANSACTION_TYPE.http,
-                    PACKED_TRANSACTION_TYPE.body(&error.to_string()),
-                );
-            }
-        }
-    }
+    let signatures = match parse_signatures(&req.signatures) {
+        Ok(signatures) => signatures,
+        Err(failure) => return failure,
+    };
 
     let result = match rpc_service
         .issue_tx_compat(
@@ -717,7 +905,7 @@ struct RequiredKeysRequest {
     available_keys: std::collections::BTreeSet<AuthorityPublicKey>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, Clone)]
 struct PushTransactionRequest {
     /// Kept as text so a malformed signature can be reported as nodeos does.
     signatures: Vec<String>,
@@ -843,6 +1031,31 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn decoded_rows_print_k1_keys_in_the_legacy_spelling_and_leave_other_strings_alone() {
+        let legacy = "EOS5XPRJt1zUiLH98rtDLj9TnPi52DLQ7gTZbkRvBGJXLv6ak6Cdq";
+        let modern = AuthorityPublicKey::from_string(legacy).unwrap().to_string();
+        let lookalike = "PUB_K1_notakey";
+        let mut rows = json!({"rows": [{
+            "producer_key": modern,
+            "keys": [{"key": modern, "weight": 1}],
+            "url": format!("see {modern}"),
+            "memo": lookalike,
+            "owner": "alice",
+            "votes": "1.00000000000000000",
+        }]});
+
+        legacy_keys_in_place(&mut rows);
+
+        let row = &rows["rows"][0];
+        assert_eq!(row["producer_key"], legacy);
+        assert_eq!(row["keys"][0]["key"], legacy);
+        // A string that only contains a key, or fails the key checksum, is data.
+        assert_eq!(row["url"], format!("see {modern}"));
+        assert_eq!(row["memo"], lookalike);
+        assert_eq!(row["owner"], "alice");
+    }
 
     fn parse<T: serde::de::DeserializeOwned>(body: &str) -> Result<T, serde_json::Error> {
         serde_json::from_str(body)

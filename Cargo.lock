@@ -3726,6 +3726,7 @@ dependencies = [
  "jsonrpsee",
  "pulsevm_abi",
  "pulsevm_api_types",
+ "pulsevm_chaindb",
  "pulsevm_constants",
  "pulsevm_core",
  "pulsevm_crypto",

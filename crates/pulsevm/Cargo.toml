@@ -25,6 +25,7 @@ time = { version = "0.3.41", features = ["formatting", "macros", "parsing"] }
 pulsevm_core = { path = "../pulsevm_core" }
 pulsevm_constants = { path = "../pulsevm_constants" }
 pulsevm_abi = { path = "../pulsevm_abi" }
+pulsevm_chaindb = { path = "../pulsevm_chaindb" }
 pulsevm_crypto = { path = "../pulsevm_crypto" }
 pulsevm_grpc = { path = "../pulsevm_grpc" }
 pulsevm_proc_macros = { path = "../pulsevm_proc_macros" }
