@@ -931,8 +931,11 @@ Each finding below was checked against the code before it was acted on.
 - **A damaged snapshot is retried from another peer.** Each transfer is pinned to
   one peer so the final authenticated envelope hash identifies a bad source; on
   transfer or integrity failure the VM retries the complete bounded snapshot from
-  another connected peer. Per-chunk proofs are still absent, so a bad peer can cost
-  one full transfer before it is identified. Block replay remains the final fallback.
+  another connected peer. Each chunk is checked against the summary's Merkle root as
+  it arrives, so a bad chunk is caught at that chunk. A second peer resumes at the
+  failing offset and keeps the chunks that already verified; a copy that fails its own
+  chunk check is no longer offered to other nodes. Block replay remains the final
+  fallback.
 - **A VM that refuses to start or stops accepting blocks can still be counted by
   MetalGo.** The plugin cannot stop MetalGo or remove the validator from polling.
   The in-plugin watchdog was removed; a nonzero `dead_chain_shutdown_after_secs`
@@ -1241,6 +1244,29 @@ one node's weight. One of five equal validators has 20%, above the cap, so it
 cannot be benched and the other four stall while it fails polls. One of 21 has
 about 4.76%, below the cap, so it can be benched. (Earlier text here said the
 cap itself was about 4.76% at 21; that was wrong.)
+
+**Why a syncing validator stalls the chain, and what to do about it.** Read from
+the MetalGo source (v1.13.5), not measured on the rehearsal subnet: the snow
+parameters and benchlist flags Paul ran with are not in this repo, and the numbers
+below assume MetalGo's defaults (K=20, alpha=15, beta=20). While a chain is in
+state-sync or bootstrap gear, MetalGo installs no-op query handlers
+(`state_syncer.go`, `bootstrapper.go`) that drop polls and send nothing back. The
+validator that asked waits out its 5-10 s query timeout. Each poll samples 20
+stake-weighted slots, and one of five equal validators holds about four of them, so
+roughly one poll in five cannot finish before the timeout, and a poll that fails to
+reach alpha resets the consecutive-success count that beta requires. That fits the
+empty 10 s windows Paul measured. A node with no stake is never polled, which is why
+a non-validator sync did not stall. The plugin never sees these polls, so nothing in
+this repo can answer them.
+
+Until the subnet's parameters or stake split change, treat a long sync or a replay
+catch-up on a validator as a planned operation: remove the validator from the subnet
+validator set (or confirm its weight is under the benching cap) before the sync, and
+add it back once it has reached the tip. Do not start a catch-up on a live validator
+while the committee is small. This is an operator procedure, not a guard; nothing
+enforces it. What still needs a real multi-host run: the actual snow parameters, how
+long a replay takes under them, and the same sync with the node removed from the set
+(expected: no empty windows).
 
 The 21-equal-validator case runs as its own scheduled CI job
 (`.github/workflows/benching-scale.yml`, weekly plus `workflow_dispatch`, since
