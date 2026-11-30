@@ -1852,8 +1852,14 @@ learn_then_bind_retry() {
     [[ -n "$netdir" ]] || fail "learn-then-bind: no five-node network dir found to learn the chain id from"
     actual="$(grep -rhoE 'error creating chain \{"subnetID": "[A-Za-z0-9]+", "chainID": "[A-Za-z0-9]+"' "$netdir"/node*/logs/main.log 2>/dev/null | head -1 | grep -oE 'chainID": "[A-Za-z0-9]+"' | cut -d'"' -f3 || true)"
     [[ -n "$actual" ]] || fail "learn-then-bind: no refused chain id in the node logs"
-    grep -rq "halt confirmation platform chain id does not match" "$netdir"/node*/logs/main.log 2>/dev/null \
-        || fail "learn-then-bind: nodes refuse for another reason, see $netdir/node*/logs/main.log"
+    if ! grep -rq "halt confirmation platform chain id does not match" "$netdir"/node*/logs/main.log 2>/dev/null; then
+        # Say what the node actually refused with: "see main.log" sent CI readers
+        # to a log that is not in the job output, and a failed run is the only
+        # time anyone looks.
+        local reason
+        reason="$(grep -rhoE 'could not initialize controller: [^"]*' "$netdir"/node*/logs/main.log 2>/dev/null | sort | uniq -c | sort -rn | head -3 | tr '\n' ';' || true)"
+        fail "learn-then-bind: nodes refuse for another reason (${reason:-no controller error found}); see $netdir/node*/logs/main.log"
+    fi
     echo "handover: learn-then-bind: first boot runs as $actual; re-running the ceremony against it..."
     confirm_attach_verify "$actual"
     restart_five_nodes "$netdir"
