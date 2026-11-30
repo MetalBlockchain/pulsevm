@@ -93,6 +93,15 @@ jobs:
       # catches up by fetching blocks instead of state-syncing.
       PULSEVM_STATE_SUMMARY_INTERVAL: ${{ matrix.scenario == 'faults' && '10' || '' }}
       PULSEVM_STATE_SUMMARY_MIN_AGE: ${{ matrix.scenario == 'faults' && '2' || '' }}
+      # The validator-stall check cuts the state sync into windows and needs each to
+      # show peer blocks. At this state size the sync lasts seconds, so the default
+      # 10 s window never closes and the check judges nothing; 3 s windows can close
+      # within a short sync. If even those cannot, the stage prints a warning
+      # annotation and says it proved nothing (FAULTS_ALLOW_SHORT_SYNC) instead of
+      # passing silently. Whether 3 s is long enough to avoid false alarms under the
+      # stage's transaction load is not yet calibrated against a real run.
+      SYNC_STALL_WINDOW_SECS: ${{ matrix.scenario == 'faults' && '3' || '' }}
+      FAULTS_ALLOW_SHORT_SYNC: ${{ matrix.scenario == 'faults' && '1' || '' }}
 
     steps:
       # The rehearsal refuses to run below 12% free disk (Leap and MetalGo both

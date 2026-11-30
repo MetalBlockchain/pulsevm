@@ -2688,6 +2688,7 @@ print((n.to_bytes(2, 'big') + bytes([n % 251]) * length).hex())")"
         [[ -n "$f" ]] || fail "faults: found no plugin data directory for node$1"
         dirname "$f"
     }
+    now_ms() { python3 -c 'import time; print(int(time.time() * 1000))'; }
     log_count() { # occurrences of $2 in all of node $1's logs
         local total=0 n
         while IFS= read -r file; do
@@ -2874,12 +2875,13 @@ PY
         # Transactions go to the restarting node's own pool while it syncs, and
         # to the network as well.
         rm -f "$WORK_DIR/flood-accepted-$n"
+        # Both run in the background: the sampling below has to start while the
+        # sync is running. Waiting for 45 s of flooding first meant the sync was
+        # long over before the first sample, so no window could ever close.
         flood_node "$n" 45 &
         flood_pid=$!
-        send_txs fl 25
-        wait "$flood_pid"
-        [[ "$(cat "$WORK_DIR/flood-accepted-$n" 2>/dev/null || echo 0)" -ge 1 ]] \
-            || fail "faults: node$n accepted no transaction while it synced, so this stage cannot show the stall (it proves nothing)"
+        send_txs fl 25 &
+        send_pid=$!
 
         # Do not pass this stage on block catch-up. Require the node to enter and
         # finish an actual snapshot sync, and sample a peer validator while it
@@ -2896,14 +2898,31 @@ PY
         [[ "$sync_started" == 1 ]] || fail "faults: node$n did not start state sync; the validator-poll liveness check proved nothing"
         # Paul's rehearsal report measured this as "0 blocks in each of three
         # ~35s windows", not a one-off dip: a single pass/fail over the whole
-        # 60s budget would miss a validator that is dead for most of it and
-        # only ticks over once near the end. Split the same 60s budget into
-        # 10s windows and require every one of them, individually, to show at
-        # least one block of peer progress while node$n is still syncing.
-        window_len_iters=100 # 10s at the 0.1s poll below
-        window_index=1
-        window_elapsed=0
+        # budget would miss a validator that is dead for most of it and only
+        # ticks over once near the end. So the sync is cut into windows of
+        # SYNC_STALL_WINDOW_SECS (10 by default, in wall-clock time, not loop
+        # iterations) and EVERY window that closes while node$n is still syncing
+        # must show at least SYNC_STALL_MIN_BLOCKS peer blocks.
+        #
+        # A check is only worth having if it can fail. At CI's state size the sync
+        # is over in seconds, before a 10 s window closes, so the first version of
+        # this loop judged nothing and passed. This one counts the windows it
+        # judged, prints the sync's duration and the data it moved, and refuses to
+        # pass on zero windows unless FAULTS_ALLOW_SHORT_SYNC=1, in which case it
+        # says plainly that nothing was proven. To make it able to fail, either
+        # shrink SYNC_STALL_WINDOW_SECS below the sync's duration (CI does) or sync
+        # more state; the line printed below gives the size that one window needs.
+        # SYNC_STALL_MIN_BLOCKS above what the peers make in a window turns this
+        # red whenever a window closes (the way to see it has teeth).
+        window_ms=$(( ${SYNC_STALL_WINDOW_SECS:-10} * 1000 ))
+        window_min_blocks="${SYNC_STALL_MIN_BLOCKS:-1}"
+        sync_t0="$(now_ms)"
+        window_start_t="$sync_t0"
         window_start_head="$(head_of "$rpc_url")"
+        peer_head_during="$window_start_head"
+        window_index=1
+        windows_closed=0
+        fewest_in_window=""
         peer_progress=0
         sync_finished=0
         stalled_window=""
@@ -2913,28 +2932,46 @@ PY
                 break
             fi
             peer_head_now="$(head_of "$rpc_url")"
-            if [[ "$peer_head_now" -gt "$window_start_head" ]]; then
-                peer_progress=1
-            fi
-            window_elapsed=$((window_elapsed + 1))
-            if [[ "$window_elapsed" -ge "$window_len_iters" ]]; then
-                if [[ "$peer_head_now" -le "$window_start_head" ]]; then
-                    stalled_window="$window_index (head stayed at $peer_head_now)"
+            [[ "$peer_head_now" -gt "$peer_head_during" ]] && peer_progress=1
+            peer_head_during="$peer_head_now"
+            now_t="$(now_ms)"
+            if [[ $((now_t - window_start_t)) -ge "$window_ms" ]]; then
+                blocks_in_window=$((peer_head_now - window_start_head))
+                windows_closed=$((windows_closed + 1))
+                if [[ -z "$fewest_in_window" || "$blocks_in_window" -lt "$fewest_in_window" ]]; then
+                    fewest_in_window="$blocks_in_window"
+                fi
+                if [[ "$blocks_in_window" -lt "$window_min_blocks" ]]; then
+                    stalled_window="$window_index ($blocks_in_window block(s), need $window_min_blocks)"
                     break
                 fi
                 window_index=$((window_index + 1))
+                window_start_t="$now_t"
                 window_start_head="$peer_head_now"
-                window_elapsed=0
             fi
             sleep 0.1
         done
-        [[ -n "$stalled_window" ]] && fail "faults: peer validator made zero block progress in ~10s window $stalled_window while node$n state-synced — this is the validator stall Paul's rehearsal measured, not a one-off dip"
+        sync_ms=$(( $(now_ms) - sync_t0 ))
+        [[ -n "$stalled_window" ]] && fail "faults: peer validator made too few blocks in ~$((window_ms / 1000))s window $stalled_window while node$n state-synced - this is the validator stall Paul's rehearsal measured, not a one-off dip"
         [[ "$sync_finished" == 1 ]] || fail "faults: node$n did not finish its state sync within 60 seconds"
         [[ "$peer_progress" == 1 ]] || fail "faults: peer validator made no block progress during node$n's state sync"
+        synced_kb="$(du -sk "$(node_data_dir "$n")" | cut -f1)"
+        echo "handover: faults: node$n's state sync ran ${sync_ms} ms over ~${synced_kb} KB of node data; $windows_closed full $((window_ms / 1000))s window(s) judged, fewest peer blocks in one: ${fewest_in_window:-n/a}"
+        if [[ "$windows_closed" -eq 0 ]]; then
+            needed_kb="$(awk -v kb="$synced_kb" -v ms="$sync_ms" -v w="$window_ms" 'BEGIN { if (ms < 1) ms = 1; printf "%d", kb * (w / ms) }')"
+            echo "handover: faults: WARNING the state sync ended before one $((window_ms / 1000))s window closed, so the per-window stall check judged NOTHING. At this sync rate (~${synced_kb} KB in ${sync_ms} ms) one window needs roughly ${needed_kb} KB of state, or set SYNC_STALL_WINDOW_SECS below $((sync_ms / 1000 + 1))."
+            [[ "${FAULTS_ALLOW_SHORT_SYNC:-0}" == "1" ]] \
+                || fail "faults: the state sync was too short for any stall window to close (set FAULTS_ALLOW_SHORT_SYNC=1 to accept an unproven stage)"
+            echo "::warning::state-sync validator-stall check judged no window (sync too short); the stage is NOT proving that validators keep producing during a sync"
+        fi
+        wait "$flood_pid"
+        wait "$send_pid"
+        [[ "$(cat "$WORK_DIR/flood-accepted-$n" 2>/dev/null || echo 0)" -ge 1 ]] \
+            || fail "faults: node$n accepted no transaction while it synced, so this stage cannot show the stall (it proves nothing)"
         timed_converge "node$n state-syncing with transactions pending"
         expect_log_unchanged "$n" 'unexpected message from the VM' "$before" \
             "the plugin sent a message the state syncer does not accept"
-        echo "handover: faults: node$n state-synced while transactions were pending; peer validator advanced from $peer_head_during during the sync"
+        echo "handover: faults: node$n state-synced while transactions were pending; peer validator went from $window_start_head (last window start) to $peer_head_during during the sync"
 
         # 5. A node only a few blocks behind catches up by fetching them and keeps
         # its block-log history; a snapshot install drops it.

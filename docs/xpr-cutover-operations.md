@@ -1224,6 +1224,23 @@ kill also made 92 blocks in 180 s), so it is no longer the test. The scenarios:
   the catch-up ends before a window past the grace period closes, and the script
   then reports that it judged nothing and fails rather than pass.
 
+The rehearsal's `faults` stage has the same question for a syncing validator on
+five nodes (`run-handover.sh verify-restarts`, `VERIFY_FAULTS=1`): it samples a
+peer during node 5's state sync and requires every `SYNC_STALL_WINDOW_SECS` window
+(default 10) to show peer blocks. It could not fail at CI's state size, for two
+reasons. The sampling began only after 45 s of transaction flooding, so the sync
+was already over; that is fixed (sampling runs alongside the flood). And a sync of
+a few MB takes seconds, so no 10 s window closes. CI now uses 3 s windows, the
+stage prints the sync's duration, the data it moved and the number of windows it
+judged, and it fails on zero windows unless `FAULTS_ALLOW_SHORT_SYNC=1` (CI sets
+it, so a too-short sync gives a warning annotation and a stage that says it proved
+nothing, not a silent pass). To judge a full 10 s window the state must take longer
+than 10 s to sync: the stage prints the size that needs (state size times window
+over sync time). Paul's 2.09 GB state is on that side; a CI fixture is not.
+`SYNC_STALL_MIN_BLOCKS` above what peers make in a window turns the stage red
+whenever a window closes. The 3 s window and this stage have not been run end to
+end here, so whether 3 s avoids false alarms under the flood is uncalibrated.
+
 What this does not establish: the real subnet's consensus-poll parameters (the
 cap math uses the reported settings), the mainnet weight distribution (21 equal
 validators stand in for "no single validator holds enough weight to resist
