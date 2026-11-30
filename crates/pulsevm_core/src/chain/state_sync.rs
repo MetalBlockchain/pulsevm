@@ -748,13 +748,7 @@ mod tests {
             activated_schedule_hash: [9; 32],
         };
         let encoded = encode_summary_bytes(
-            &schedule,
-            &block,
-            123,
-            &[4; 32],
-            &[6; 32],
-            &[5; 32],
-            commitment,
+            &schedule, &block, 123, &[4; 32], &[6; 32], &[5; 32], commitment,
         );
         assert!(encoded.starts_with(AUTHENTICATED_SUMMARY_MAGIC));
         let decoded = decode_summary_bytes(&encoded).unwrap();
@@ -778,26 +772,14 @@ mod tests {
             activated_schedule_hash: [0; 32],
         };
         let mut encoded = encode_summary_bytes(
-            &schedule,
-            &block,
-            0,
-            &[0; 32],
-            &[2; 32],
-            &[1; 32],
-            commitment,
+            &schedule, &block, 0, &[0; 32], &[2; 32], &[1; 32], commitment,
         );
         let magic = encoded.len() - PROTOCOL_COMMITMENT_LEN;
         encoded[magic] ^= 0xff;
         assert!(decode_summary_bytes(&encoded).is_err());
 
         let mut trailing = encode_summary_bytes(
-            &schedule,
-            &block,
-            0,
-            &[0; 32],
-            &[2; 32],
-            &[1; 32],
-            commitment,
+            &schedule, &block, 0, &[0; 32], &[2; 32], &[1; 32], commitment,
         );
         trailing.push(0);
         assert!(decode_summary_bytes(&trailing).is_err());

@@ -4401,9 +4401,7 @@ impl Controller {
         )?;
         let onblock_elapsed = onblock_started.map_or(Duration::ZERO, |started| started.elapsed());
         action_receipt_digests.extend(onblock_digests);
-        if collect_transaction_traces
-            && let Some(trace) = onblock_trace
-        {
+        if collect_transaction_traces && let Some(trace) = onblock_trace {
             transaction_traces.push(trace);
         }
         if schedule_promoted {
@@ -10431,7 +10429,11 @@ mod tests {
         controller.accept_block(&mixed.id()?, &mut mempool)?;
 
         let system = controller.database().system_accounts().system;
-        let bytes = controller.trace_log().unwrap().read_block(mixed_num).unwrap();
+        let bytes = controller
+            .trace_log()
+            .unwrap()
+            .read_block(mixed_num)
+            .unwrap();
         let mut pos = 0;
         let mixed_traces = Vec::<TransactionTrace>::read(&bytes, &mut pos).unwrap();
         assert_eq!(mixed_traces.len(), 2);
@@ -10670,7 +10672,9 @@ mod tests {
 
         match chain.open() {
             Err(error) => assert!(
-                error.to_string().contains("chain state log entry at block 2"),
+                error
+                    .to_string()
+                    .contains("chain state log entry at block 2"),
                 "unexpected diagnostic: {error}"
             ),
             Ok(_) => panic!("a zeroed in-place chain-state entry must not be served"),

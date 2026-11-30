@@ -195,9 +195,7 @@ impl SummaryStore {
         // A meta file from before this field existed, or a truncated one,
         // leaves this empty or short: a pair this node cannot correctly answer
         // chunk requests for, no different from a size mismatch above.
-        if chunk_merkle_leaves.len() as u64
-            != crate::chain::state_sync::chunk_count(meta.len)
-        {
+        if chunk_merkle_leaves.len() as u64 != crate::chain::state_sync::chunk_count(meta.len) {
             return None;
         }
         Some(StoredSummary {
@@ -233,11 +231,7 @@ impl SummaryStore {
             summary: hex::encode(&built.bytes),
             hash: hex::encode(built.hash),
             len: built.envelope.len() as u64,
-            chunk_merkle_leaves: built
-                .chunk_merkle_leaves
-                .iter()
-                .map(hex::encode)
-                .collect(),
+            chunk_merkle_leaves: built.chunk_merkle_leaves.iter().map(hex::encode).collect(),
         };
         let meta_bytes = serde_json::to_vec(&meta)
             .map_err(|e| ChainError::InternalError(format!("summary store: encode: {e}")))?;

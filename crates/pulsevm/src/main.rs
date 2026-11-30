@@ -2208,8 +2208,14 @@ mod state_summary_rpc_tests {
     fn summary_height_mismatch_detects_a_different_configured_interval() {
         assert!(!summary_height_mismatches_interval(4096, 4096));
         assert!(!summary_height_mismatches_interval(8192, 4096));
-        assert!(!summary_height_mismatches_interval(100, 0), "unset never flags");
-        assert!(!summary_height_mismatches_interval(0, 4096), "height 0 never flags");
+        assert!(
+            !summary_height_mismatches_interval(100, 0),
+            "unset never flags"
+        );
+        assert!(
+            !summary_height_mismatches_interval(0, 4096),
+            "height 0 never flags"
+        );
         assert!(summary_height_mismatches_interval(8192, 3000));
         assert!(summary_height_mismatches_interval(2048, 4096));
     }
