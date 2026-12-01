@@ -81,7 +81,7 @@ pub enum ProtocolFeature {
     /// feature is active in chain state. Earlier releases accepted them, so
     /// the refusal needs its own activation height to avoid rejecting blocks
     /// those releases already built. This does not touch `updateauth`.
-    WebAuthnNewAccountKeys,
+    WebAuthnAuthorityKeys,
 }
 
 /// A block height and protocol version that this binary has proved it can run.
@@ -123,7 +123,7 @@ impl ProtocolFeature {
             Self::Baseline => GENESIS_PROTOCOL_VERSION,
             Self::WasmStartSection => 2,
             Self::CpuUnitsInPoints => 3,
-            Self::WebAuthnNewAccountKeys => 4,
+            Self::WebAuthnAuthorityKeys => 4,
         }
     }
 
@@ -372,10 +372,7 @@ mod tests {
         assert_eq!(ProtocolFeature::Baseline.protocol_version(), 1);
         assert_eq!(ProtocolFeature::WasmStartSection.protocol_version(), 2);
         assert_eq!(ProtocolFeature::CpuUnitsInPoints.protocol_version(), 3);
-        assert_eq!(
-            ProtocolFeature::WebAuthnNewAccountKeys.protocol_version(),
-            4
-        );
+        assert_eq!(ProtocolFeature::WebAuthnAuthorityKeys.protocol_version(), 4);
     }
 
     #[test]

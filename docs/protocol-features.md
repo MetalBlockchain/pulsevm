@@ -766,16 +766,16 @@ Tests covering the CPU conversion and parameter bounds are
 `header_cpu_limit_tests` in `transaction_context.rs` and the CPU parameter
 tests in `webassembly/tests/privileged.rs`.
 
-## 14. WebAuthn keys in `newaccount` (version 4)
+## 14. WebAuthn keys in `newaccount` and `updateauth` (version 4)
 
-`WebAuthnNewAccountKeys` makes the `newaccount` action refuse a WebAuthn key in
-the owner or active authority unless the Leap WEBAUTHN_KEY feature digest is
-active in chain state. The digest rule itself is older and unchanged; it already
-applied to signature keys during authorization and to `updateauth`. What version
-4 gates is only the `newaccount` call to that rule. A release before this one
-(`eb5f1ffb`) accepted the key there, so without an activation height a block
+`WebAuthnAuthorityKeys` makes the `newaccount` and `updateauth` actions refuse a
+WebAuthn key in the authority they set unless the Leap WEBAUTHN_KEY feature
+digest is active in chain state. The digest rule itself is older and unchanged;
+it already applied to signature keys during authorization. What version 4 gates
+is the call to that rule from those two actions. A release before this one
+(`eb5f1ffb`) accepted the key in both, so without an activation height a block
 from such a validator would be rejected by a newer node with no height at which
-the two agreed to change. Below the activation height `newaccount` keeps the old
+the two agreed to change. Below the activation height both actions keep the old
 behavior; at and after it, a WebAuthn key without the feature is refused.
 
 The rule is compiled into stable and nightly builds (no Cargo flag): it is a

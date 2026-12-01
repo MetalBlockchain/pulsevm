@@ -1220,12 +1220,12 @@ SHiP requests below retained history receive a policy-close response; inspect
 `get_status` ranges and select the archive endpoint rather than waiting forever.
 The served ABI now matches the 145-byte global_property envelope.
 
-This release also validates WebAuthn keys in native newaccount authorities
-against WEBAUTHN_KEY, matching the permission-update requirement. That was a
-validity change with no activation height, so it is now protocol version 4
-(`WebAuthnNewAccountKeys`, `docs/protocol-features.md` section 14): below the
-activation height `newaccount` accepts the key as `eb5f1ffb` did, from it the key
-is refused unless WEBAUTHN_KEY is active. Operator consequences:
+This release also validates WebAuthn keys in the authorities that `newaccount`
+and `updateauth` set against WEBAUTHN_KEY. Both were a validity change with no
+activation height (`eb5f1ffb` accepted the key in each), so they are now protocol
+version 4 (`WebAuthnAuthorityKeys`, `docs/protocol-features.md` section 14): below
+the activation height both accept the key as `eb5f1ffb` did, from it the key is
+refused unless WEBAUTHN_KEY is active. Operator consequences:
 
 - Every validator needs a v4-capable binary (`getInfo.supported_protocol_version`
   of 4 or more) before any schedule containing version 4 is installed. A binary

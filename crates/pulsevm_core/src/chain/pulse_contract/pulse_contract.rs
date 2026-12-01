@@ -103,7 +103,7 @@ pub fn newaccount(
     // WEBAUTHN_KEY feature, so blocks below the activation height must keep
     // doing so or a replaying node would reject history those nodes built.
     let enforce_webauthn_feature =
-        context.protocol_feature_enabled(ProtocolFeature::WebAuthnNewAccountKeys);
+        context.protocol_feature_enabled(ProtocolFeature::WebAuthnAuthorityKeys);
     validate_authority_precondition(db, &create.owner, enforce_webauthn_feature)?;
     validate_authority_precondition(db, &create.active, enforce_webauthn_feature)?;
 
@@ -348,9 +348,13 @@ pub fn updateauth(
         )?;
     }
 
-    // Not height-gated: the v4 rule covers newaccount only, so this keeps its
-    // current unconditional refusal.
-    validate_authority_precondition(db, &update.auth, true)?;
+    // The previous release never checked authority keys here either (the check
+    // arrived in the same change as the newaccount one), so below the v4
+    // activation height a block that updates an authority with a WebAuthn key
+    // must still be accepted by a node replaying it.
+    let enforce_webauthn_feature =
+        context.protocol_feature_enabled(ProtocolFeature::WebAuthnAuthorityKeys);
+    validate_authority_precondition(db, &update.auth, enforce_webauthn_feature)?;
 
     let requested = PermissionLevel::new(update.account.as_u64(), update.permission.as_u64());
 

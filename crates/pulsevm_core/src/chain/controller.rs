@@ -9827,6 +9827,94 @@ mod tests {
         Ok((block, included))
     }
 
+    fn webauthn_updateauth(
+        private_key: &PrivateKey,
+        chain_id: Id,
+    ) -> Result<PackedTransaction, ChainError> {
+        use p256::elliptic_curve::sec1::ToEncodedPoint;
+        let point: [u8; 33] = p256::SecretKey::from_slice(&[7u8; 32])
+            .unwrap()
+            .public_key()
+            .to_encoded_point(true)
+            .as_bytes()
+            .try_into()
+            .unwrap();
+        let authority = Authority::new(
+            1,
+            vec![KeyWeight::new(
+                pulsevm_crypto::AuthorityPublicKey::WebAuthn {
+                    point,
+                    user_presence: 1,
+                    rpid: "example.com".into(),
+                },
+                1,
+            )],
+            vec![],
+            vec![],
+        );
+        let trx = Transaction::new(
+            TransactionHeader::new(TimePointSec::maximum(), 0, 0, 0u32.into(), 0, 0u32.into()),
+            vec![],
+            vec![Action::new(
+                PULSE_NAME,
+                UPDATEAUTH_NAME,
+                UpdateAuth {
+                    account: PULSE_NAME,
+                    permission: ACTIVE_NAME,
+                    parent: Name::from_str("owner")?,
+                    auth: authority,
+                }
+                .pack()
+                .unwrap(),
+                vec![PermissionLevel::new(
+                    PULSE_NAME.as_u64(),
+                    ACTIVE_NAME.as_u64(),
+                )],
+            )],
+        )
+        .sign(private_key, &chain_id)?;
+        Ok(PackedTransaction::from_signed_transaction(trx)?)
+    }
+
+    // updateauth got the same WEBAUTHN_KEY check in the same change as newaccount,
+    // so the previous release accepted a WebAuthn key there too. Same gate.
+    #[tokio::test]
+    async fn webauthn_updateauth_below_v4_is_accepted_and_at_v4_is_refused()
+    -> Result<(), ChainError> {
+        let dir = get_temp_dir();
+        let (mut controller, key, chain_id) = open_test_controller(&dir, V4_AT_HEIGHT_3)?;
+
+        // Height 2, below v4: the legacy behaviour keeps the key.
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(webauthn_updateauth(&key, chain_id)?);
+        let below = controller.build_block(&mut mempool).await?;
+        assert_eq!(below.block_num(), 2);
+        assert_eq!(below.transactions.len(), 1, "the legacy rule keeps the key");
+        controller.accept_block(&below.id()?, &mut mempool)?;
+
+        // Height 3 is v4: the same update is refused and dropped. Check the
+        // refusal on a fresh chain too, so the first update's side effect on
+        // pulse@active cannot be what rejects it.
+        let fresh_dir = get_temp_dir();
+        let (mut fresh, fresh_key, fresh_chain_id) =
+            open_test_controller(&fresh_dir, V4_AT_HEIGHT_3)?;
+        let (_, included) =
+            accept_webauthn_block(&mut fresh, &fresh_key, fresh_chain_id, "filler").await?;
+        assert_eq!(included, 1);
+        let probe = webauthn_updateauth(&fresh_key, fresh_chain_id)?;
+        let stamp = *fresh.last_accepted_block().timestamp();
+        let Err(error) = fresh.push_transaction(&probe, &stamp, &BlockStatus::Building) else {
+            panic!("admission accepted a WebAuthn updateauth at v4");
+        };
+        assert!(error.to_string().contains("WEBAUTHN_KEY"), "{error}");
+        let mut pool = Mempool::new();
+        pool.add_transaction(probe);
+        let at_v4 = fresh.build_block(&mut pool).await?;
+        assert_eq!(at_v4.block_num(), 3);
+        assert_eq!(at_v4.transactions.len(), 0, "dropped at the first v4 block");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn webauthn_newaccount_below_v4_is_accepted_by_admission_build_and_verify()
     -> Result<(), ChainError> {
