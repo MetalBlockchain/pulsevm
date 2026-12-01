@@ -101,6 +101,11 @@ jobs:
       # passing silently. Whether 3 s is long enough to avoid false alarms under the
       # stage's transaction load is not yet calibrated against a real run.
       SYNC_STALL_WINDOW_SECS: ${{ matrix.scenario == 'faults' && '3' || '' }}
+      # The peers are idle during the sync (the stage floods only the syncing node),
+      # so a 3 s window sees a block only if the chain builds empty ones faster than
+      # that. The production heartbeat is 5 s, which would make a healthy chain look
+      # stalled; 500 ms is the setting's minimum.
+      PULSEVM_EMPTY_BLOCK_INTERVAL_MS: ${{ matrix.scenario == 'faults' && '500' || '' }}
       FAULTS_ALLOW_SHORT_SYNC: ${{ matrix.scenario == 'faults' && '1' || '' }}
 
     steps:

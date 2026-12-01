@@ -61,6 +61,13 @@ add_vm_logging_config() { # $1=chain config json -> stdout
   if [[ -n "${PULSEVM_STATE_SYNC_MIN_BLOCKS_BEHIND:-}" ]]; then
     config="$(jq -c --argjson n "$PULSEVM_STATE_SYNC_MIN_BLOCKS_BEHIND" '. + {state_sync_min_blocks_behind: $n}' <<<"$config")"
   fi
+  # How often an idle chain builds an empty block (ms). The production default is
+  # 5000; a test that judges "did the peers make a block in this 3 s window" needs
+  # a chain that makes one far more often than that, or an idle healthy chain
+  # looks stalled.
+  if [[ -n "${PULSEVM_EMPTY_BLOCK_INTERVAL_MS:-}" ]]; then
+    config="$(jq -c --argjson n "$PULSEVM_EMPTY_BLOCK_INTERVAL_MS" '. + {empty_block_interval_ms: $n}' <<<"$config")"
+  fi
   # How often a state summary is built (every N blocks, at heights every validator
   # shares) and how old one must be to be offered. Production default is 4096; a
   # test network lowers it so a node that falls behind can state-sync in minutes.
