@@ -9751,6 +9751,232 @@ mod tests {
         Ok(())
     }
 
+    // newaccount refuses a WebAuthn authority key without WEBAUTHN_KEY only from
+    // protocol version 4. A release that predates the rule accepted the key, so
+    // blocks it built below the activation height must still verify here.
+
+    const WEBAUTHN_KEY_FEATURE: [u8; 32] = [
+        0x4f, 0xca, 0x8b, 0xd8, 0x2b, 0xbd, 0x18, 0x1e, 0x71, 0x4e, 0x28, 0x3f, 0x83, 0xe1, 0xb4,
+        0x5d, 0x95, 0xca, 0x5a, 0xf4, 0x0f, 0xb8, 0x9a, 0xd3, 0x97, 0x7b, 0x65, 0x3c, 0x44, 0x8f,
+        0x78, 0xc2,
+    ];
+    const V4_AT_HEIGHT_3: &[u8] =
+        br#"{"protocol_upgrades":[{"protocol_version":4,"activation_height":3}]}"#;
+
+    fn webauthn_newaccount(
+        private_key: &PrivateKey,
+        account: &str,
+        chain_id: Id,
+    ) -> Result<PackedTransaction, ChainError> {
+        use p256::elliptic_curve::sec1::ToEncodedPoint;
+        let point: [u8; 33] = p256::SecretKey::from_slice(&[7u8; 32])
+            .unwrap()
+            .public_key()
+            .to_encoded_point(true)
+            .as_bytes()
+            .try_into()
+            .unwrap();
+        let authority = Authority::new(
+            1,
+            vec![KeyWeight::new(
+                pulsevm_crypto::AuthorityPublicKey::WebAuthn {
+                    point,
+                    user_presence: 1,
+                    rpid: "example.com".into(),
+                },
+                1,
+            )],
+            vec![],
+            vec![],
+        );
+        let trx = Transaction::new(
+            TransactionHeader::new(TimePointSec::maximum(), 0, 0, 0u32.into(), 0, 0u32.into()),
+            vec![],
+            vec![Action::new(
+                PULSE_NAME,
+                NEWACCOUNT_NAME,
+                NewAccount {
+                    creator: PULSE_NAME,
+                    name: Name::from_str(account)?,
+                    owner: authority.clone(),
+                    active: authority,
+                }
+                .pack()
+                .unwrap(),
+                vec![PermissionLevel::new(
+                    PULSE_NAME.as_u64(),
+                    ACTIVE_NAME.as_u64(),
+                )],
+            )],
+        )
+        .sign(private_key, &chain_id)?;
+        Ok(PackedTransaction::from_signed_transaction(trx)?)
+    }
+
+    async fn accept_webauthn_block(
+        controller: &mut Controller,
+        key: &PrivateKey,
+        chain_id: Id,
+        account: &str,
+    ) -> Result<(SignedBlock, usize), ChainError> {
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(webauthn_newaccount(key, account, chain_id)?);
+        let block = controller.build_block(&mut mempool).await?;
+        let included = block.transactions.len();
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        Ok((block, included))
+    }
+
+    #[tokio::test]
+    async fn webauthn_newaccount_below_v4_is_accepted_by_admission_build_and_verify()
+    -> Result<(), ChainError> {
+        let producer_dir = get_temp_dir();
+        let validator_dir = get_temp_dir();
+        let (mut producer, key, chain_id) = open_test_controller(&producer_dir, V4_AT_HEIGHT_3)?;
+        let (mut validator, _, _) = open_test_controller(&validator_dir, V4_AT_HEIGHT_3)?;
+
+        // Advisory execution applies the rule for the height being built (2,
+        // below v4) and rolls itself back.
+        let probe = webauthn_newaccount(&key, "webauthnone", chain_id)?;
+        let stamp = *producer.last_accepted_block().timestamp();
+        producer.push_transaction(&probe, &stamp, &BlockStatus::Building)?;
+
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(probe);
+        let block = producer.build_block(&mut mempool).await?;
+        assert_eq!(block.block_num(), 2);
+        assert_eq!(block.transactions.len(), 1, "the legacy rule keeps the key");
+        let mut validator_pool = Mempool::new();
+        validator.verify_block(&block, &mut validator_pool).await?;
+        producer.accept_block(&block.id()?, &mut mempool)?;
+        validator.accept_block(&block.id()?, &mut validator_pool)?;
+        assert_eq!(
+            validator.database().arena_state_root(),
+            producer.database().arena_state_root()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn webauthn_newaccount_at_v4_is_refused_by_admission_and_build() -> Result<(), ChainError>
+    {
+        let dir = get_temp_dir();
+        let (mut controller, key, chain_id) = open_test_controller(&dir, V4_AT_HEIGHT_3)?;
+        let (_, included) = accept_webauthn_block(&mut controller, &key, chain_id, "below").await?;
+        assert_eq!(included, 1);
+
+        let probe = webauthn_newaccount(&key, "atfour", chain_id)?;
+        let stamp = *controller.last_accepted_block().timestamp();
+        let Err(error) = controller.push_transaction(&probe, &stamp, &BlockStatus::Building) else {
+            panic!("admission accepted a WebAuthn newaccount at v4");
+        };
+        assert!(error.to_string().contains("WEBAUTHN_KEY"), "{error}");
+
+        let (block, included) =
+            accept_webauthn_block(&mut controller, &key, chain_id, "atfour").await?;
+        assert_eq!(block.block_num(), 3);
+        assert_eq!(
+            included, 0,
+            "the transaction is dropped at the first v4 block"
+        );
+        assert!(
+            !controller
+                .database()
+                .arena_account_exists(Name::from_str("atfour")?.as_u64())
+        );
+        Ok(())
+    }
+
+    // The case that motivated the gate: a validator on the previous release
+    // (no rule, modelled by a chain with no upgrades) builds a block with the
+    // key at the activation height. A v4 node must refuse it from that height
+    // and not before.
+    #[tokio::test]
+    async fn a_block_from_a_release_without_the_rule_is_refused_only_from_v4()
+    -> Result<(), ChainError> {
+        let old_dir = get_temp_dir();
+        let new_dir = get_temp_dir();
+        let (mut old, key, chain_id) = open_test_controller(&old_dir, &[])?;
+        let (mut new, _, _) = open_test_controller(&new_dir, V4_AT_HEIGHT_3)?;
+        let mut new_pool = Mempool::new();
+
+        let (below, included) = accept_webauthn_block(&mut old, &key, chain_id, "below").await?;
+        assert_eq!(included, 1);
+        new.verify_block(&below, &mut new_pool).await?;
+        new.accept_block(&below.id()?, &mut new_pool)?;
+
+        let (at_v4, included) = accept_webauthn_block(&mut old, &key, chain_id, "atfour").await?;
+        assert_eq!((at_v4.block_num(), included), (3, 1));
+        let error = new.verify_block(&at_v4, &mut new_pool).await.unwrap_err();
+        assert!(error.to_string().contains("WEBAUTHN_KEY"), "{error}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn webauthn_newaccount_is_accepted_at_v4_once_the_feature_is_active()
+    -> Result<(), ChainError> {
+        let dir = get_temp_dir();
+        let (mut controller, key, chain_id) = open_test_controller(&dir, V4_AT_HEIGHT_3)?;
+        controller
+            .db
+            .preactivate_protocol_feature(WEBAUTHN_KEY_FEATURE)?;
+        let (block, _) = accept_webauthn_block(&mut controller, &key, chain_id, "below").await?;
+        assert_eq!(block.block_num(), 2);
+        assert!(
+            controller
+                .db
+                .protocol_feature_activated(WEBAUTHN_KEY_FEATURE)
+        );
+
+        let (block, included) =
+            accept_webauthn_block(&mut controller, &key, chain_id, "atfour").await?;
+        assert_eq!((block.block_num(), included), (3, 1));
+        assert!(
+            controller
+                .database()
+                .arena_account_exists(Name::from_str("atfour")?.as_u64())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_webauthn_rule_survives_a_restart_across_the_activation_height()
+    -> Result<(), ChainError> {
+        let dir = get_temp_dir();
+        let (mut controller, key, chain_id) = open_test_controller(&dir, V4_AT_HEIGHT_3)?;
+        accept_webauthn_block(&mut controller, &key, chain_id, "below").await?;
+        controller.shutdown()?;
+        drop(controller);
+
+        let (mut reopened, _, _) = open_test_controller(&dir, V4_AT_HEIGHT_3)?;
+        assert!(
+            reopened
+                .database()
+                .arena_account_exists(Name::from_str("below")?.as_u64())
+        );
+        let (_, included) = accept_webauthn_block(&mut reopened, &key, chain_id, "atfour").await?;
+        assert_eq!(included, 0, "still refused from v4 after the restart");
+        Ok(())
+    }
+
+    // Nothing changes for a chain whose schedule never reaches v4.
+    #[tokio::test]
+    async fn a_chain_scheduled_only_to_v3_keeps_accepting_webauthn_newaccount()
+    -> Result<(), ChainError> {
+        let dir = get_temp_dir();
+        let upgrades = br#"{"protocol_upgrades":[{"protocol_version":3,"activation_height":2}]}"#;
+        let (mut controller, key, chain_id) = open_test_controller(&dir, upgrades)?;
+        for (i, name) in ["firstone", "secondone", "thirdone"]
+            .into_iter()
+            .enumerate()
+        {
+            let (_, included) =
+                accept_webauthn_block(&mut controller, &key, chain_id, name).await?;
+            assert_eq!(included, 1, "block {} under v3", i + 2);
+        }
+        Ok(())
+    }
+
     // Verifying a second block on top of a still-pending first block reuses the
     // first block's execution. Accepting the first must then unwind the child so
     // SHiP packs the first block's own undo record, and accepting the cached child

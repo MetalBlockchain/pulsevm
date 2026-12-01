@@ -99,8 +99,13 @@ pub fn newaccount(
     )?;
     db.create_account_metadata(create.name.as_u64(), false)?;
 
-    validate_authority_precondition(db, &create.owner)?;
-    validate_authority_precondition(db, &create.active)?;
+    // Releases before the v4 rule accepted WebAuthn keys here without the
+    // WEBAUTHN_KEY feature, so blocks below the activation height must keep
+    // doing so or a replaying node would reject history those nodes built.
+    let enforce_webauthn_feature =
+        context.protocol_feature_enabled(ProtocolFeature::WebAuthnNewAccountKeys);
+    validate_authority_precondition(db, &create.owner, enforce_webauthn_feature)?;
+    validate_authority_precondition(db, &create.active, enforce_webauthn_feature)?;
 
     AuthorizationManager::create_permission(
         db,
@@ -343,7 +348,9 @@ pub fn updateauth(
         )?;
     }
 
-    validate_authority_precondition(db, &update.auth)?;
+    // Not height-gated: the v4 rule covers newaccount only, so this keeps its
+    // current unconditional refusal.
+    validate_authority_precondition(db, &update.auth, true)?;
 
     let requested = PermissionLevel::new(update.account.as_u64(), update.permission.as_u64());
 
@@ -535,11 +542,17 @@ pub fn unlinkauth(
     Ok(())
 }
 
-fn validate_authority_precondition(db: &mut Database, auth: &Authority) -> Result<(), ChainError> {
-    crate::chain::authorization_manager::validate_protocol_key_features(
-        db,
-        &auth.keys().iter().map(|key| key.key.clone()).collect(),
-    )?;
+fn validate_authority_precondition(
+    db: &mut Database,
+    auth: &Authority,
+    enforce_webauthn_feature: bool,
+) -> Result<(), ChainError> {
+    if enforce_webauthn_feature {
+        crate::chain::authorization_manager::validate_protocol_key_features(
+            db,
+            &auth.keys().iter().map(|key| key.key.clone()).collect(),
+        )?;
+    }
     for a in auth.accounts() {
         // C++ does a throwing `get<account_object>` purely to assert existence;
         // is_account is the same predicate and is served off the arena.
@@ -594,7 +607,7 @@ mod authority_feature_tests {
             vec![],
             vec![],
         );
-        let error = validate_authority_precondition(&mut db, &authority).unwrap_err();
+        let error = validate_authority_precondition(&mut db, &authority, true).unwrap_err();
         assert!(error.to_string().contains("WEBAUTHN_KEY"));
     }
 }
