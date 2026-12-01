@@ -2960,7 +2960,20 @@ PY
         sync_ms=$(( $(now_ms) - sync_t0 ))
         [[ -n "$stalled_window" ]] && fail "faults: peer validator made too few blocks in ~$((window_ms / 1000))s window $stalled_window while node$n state-synced - this is the validator stall Paul's rehearsal measured, not a one-off dip"
         [[ "$sync_finished" == 1 ]] || fail "faults: node$n did not finish its state sync within 60 seconds"
-        [[ "$peer_progress" == 1 ]] || fail "faults: peer validator made no block progress during node$n's state sync"
+        # No peer block at all is only evidence of a stall if the sync lasted long
+        # enough for an idle chain to have made one: with the heartbeat at its 5 s
+        # default a sync of well under that sees no block from a healthy chain. A
+        # node that reuses its state finishes in tens of milliseconds, which is what
+        # this leg's restarted node does. Below the floor, say plainly that this
+        # judged nothing; at or above it, no progress is a failure.
+        if [[ "$peer_progress" != 1 ]]; then
+            min_proof_ms="${SYNC_STALL_MIN_PROOF_MS:-12000}"
+            if [[ "$sync_ms" -ge "$min_proof_ms" ]]; then
+                fail "faults: peer validator made no block progress during node$n's ${sync_ms} ms state sync"
+            fi
+            echo "handover: faults: WARNING node$n's state sync ended after ${sync_ms} ms, under the ${min_proof_ms} ms an idle chain needs to show a block; the no-progress check judged NOTHING"
+            echo "::warning::state-sync no-progress check judged nothing (sync of ${sync_ms} ms is shorter than the heartbeat allows a block in)"
+        fi
         synced_kb="$(du -sk "$(node_data_dir "$n")" | cut -f1)"
         echo "handover: faults: node$n's state sync ran ${sync_ms} ms over ~${synced_kb} KB of node data; $windows_closed full $((window_ms / 1000))s window(s) judged, fewest peer blocks in one: ${fewest_in_window:-n/a}"
         if [[ "$windows_closed" -eq 0 ]]; then
