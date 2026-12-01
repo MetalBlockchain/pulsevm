@@ -2873,7 +2873,22 @@ PY
         # the node stayed in state sync until it was restarted by hand.
         n=5
         stop_node "$n"
+        behind_from="$(head_of "$(chain_rpc_url)")"
         send_txs fb 30
+        # The node has to be far enough behind that MetalGo installs a snapshot
+        # instead of skipping it (a node within state_sync_min_blocks_behind of the
+        # offered summary fetches blocks, and "state sync finished" is never logged).
+        # Thirty transactions batch into a block or two, so how far behind it ended up
+        # used to depend on how many heartbeat blocks happened to land meanwhile.
+        # Wait for the peers to get 30 blocks ahead: past the threshold plus the
+        # summary interval and its minimum age, whatever the heartbeat is.
+        behind_to=$((behind_from + 30))
+        for _ in $(seq 1 480); do
+            [[ "$(head_of "$(chain_rpc_url)")" -ge "$behind_to" ]] && break
+            sleep 0.5
+        done
+        [[ "$(head_of "$(chain_rpc_url)")" -ge "$behind_to" ]] \
+            || fail "faults: the peers did not get 30 blocks past node$n ($behind_from) within 240 s, so it would not state-sync"
         before="$(log_count "$n" 'unexpected message from the VM')"
         sync_started_before="$(log_count "$n" 'starting state sync')"
         sync_finished_before="$(log_count "$n" 'state sync finished')"
