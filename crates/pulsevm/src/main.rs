@@ -292,7 +292,8 @@ mod engine_event_tests {
     async fn a_pending_transaction_does_not_end_a_state_sync_wait() {
         let syncing = AtomicBool::new(true);
         let done = Arc::new(Notify::new());
-        let wait = next_engine_event(&syncing, ready_now, &done);
+        let (idle, changed) = (AtomicBool::new(false), Notify::new());
+        let wait = next_engine_event(&syncing, &idle, &changed, ready_now, &done);
         tokio::pin!(wait);
         assert!(
             tokio::time::timeout(Duration::from_millis(200), &mut wait)
@@ -308,8 +309,9 @@ mod engine_event_tests {
     async fn a_ready_pool_builds_when_the_engine_is_not_syncing() {
         let syncing = AtomicBool::new(false);
         let done = Notify::new();
+        let (idle, changed) = (AtomicBool::new(false), Notify::new());
         assert_eq!(
-            next_engine_event(&syncing, ready_now, &done).await,
+            next_engine_event(&syncing, &idle, &changed, ready_now, &done).await,
             vm::Message::BuildBlock
         );
     }
@@ -320,8 +322,9 @@ mod engine_event_tests {
         let syncing = AtomicBool::new(false);
         let done = Notify::new();
         done.notify_one();
+        let (idle, changed) = (AtomicBool::new(false), Notify::new());
         assert_eq!(
-            next_engine_event(&syncing, never, &done).await,
+            next_engine_event(&syncing, &idle, &changed, never, &done).await,
             vm::Message::StateSyncFinished
         );
     }
@@ -333,13 +336,14 @@ mod engine_event_tests {
         let syncing = Arc::new(AtomicBool::new(false));
         let flag = syncing.clone();
         let done = Arc::new(Notify::new());
+        let (idle, changed) = (AtomicBool::new(false), Notify::new());
         let build = move || {
             let flag = flag.clone();
             async move {
                 flag.store(true, Ordering::Release);
             }
         };
-        let wait = next_engine_event(&syncing, build, &done);
+        let wait = next_engine_event(&syncing, &idle, &changed, build, &done);
         tokio::pin!(wait);
         assert!(
             tokio::time::timeout(Duration::from_millis(200), &mut wait)
@@ -348,6 +352,49 @@ mod engine_event_tests {
         );
         done.notify_one();
         assert_eq!(wait.await, vm::Message::StateSyncFinished);
+    }
+    // The heartbeat keeps an idle chain building, so a node restarting into
+    // bootstrap has a build signal ready the whole time. The bootstrapper refuses
+    // it ("unexpected message from the VM"), so nothing may be reported until the
+    // engine moves on.
+    #[tokio::test]
+    async fn a_ready_pool_is_not_reported_while_the_engine_bootstraps() {
+        let syncing = AtomicBool::new(false);
+        let bootstrapping = AtomicBool::new(true);
+        let (changed, done) = (Notify::new(), Notify::new());
+        let wait = next_engine_event(&syncing, &bootstrapping, &changed, ready_now, &done);
+        tokio::pin!(wait);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut wait)
+                .await
+                .is_err(),
+            "reported an event while the engine was bootstrapping"
+        );
+        // Leaving bootstrap wakes the wait, and the pending build goes out.
+        bootstrapping.store(false, Ordering::Release);
+        changed.notify_one();
+        assert_eq!(wait.await, vm::Message::BuildBlock);
+    }
+
+    #[tokio::test]
+    async fn a_build_signal_that_races_the_switch_to_bootstrapping_is_held_back() {
+        let syncing = AtomicBool::new(false);
+        let bootstrapping = Arc::new(AtomicBool::new(false));
+        let flag = bootstrapping.clone();
+        let (changed, done) = (Notify::new(), Notify::new());
+        let build = move || {
+            let flag = flag.clone();
+            async move {
+                flag.store(true, Ordering::Release);
+            }
+        };
+        let wait = next_engine_event(&syncing, &bootstrapping, &changed, build, &done);
+        tokio::pin!(wait);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut wait)
+                .await
+                .is_err()
+        );
     }
 }
 
@@ -573,6 +620,8 @@ pub struct VirtualMachine {
     // True while the engine has put this VM in the state-syncing state. Read by
     // `wait_for_event`, which must report nothing but the end of the sync then.
     engine_state_syncing: Arc<AtomicBool>,
+    engine_state_bootstrapping: Arc<AtomicBool>,
+    engine_state_changed: Arc<tokio::sync::Notify>,
     started: std::time::Instant,
     // Refused blocks above the head, gathered into a summary per window.
     refused_blocks: Arc<std::sync::Mutex<chain::RefusedBlocks>>,
@@ -588,8 +637,17 @@ pub struct VirtualMachine {
 /// the sync is never subscribed to: the node stays in state sync until it is
 /// restarted by hand. While the engine has this VM state-syncing, the only event
 /// that may be reported is the sync finishing, whatever the mempool holds.
+///
+/// The bootstrapper refuses a "pending transactions" the same way (it logs an
+/// unexpected message and takes the one notification the host allows). That never
+/// showed while an idle chain had nothing to say, but the heartbeat builds empty
+/// blocks on an idle chain, so a restarting node was told to build while it was
+/// still bootstrapping. During bootstrap nothing is reported until the engine
+/// leaves it; `state_changed` wakes the wait when it does.
 async fn next_engine_event<Build, BuildFuture>(
     syncing: &AtomicBool,
+    bootstrapping: &AtomicBool,
+    state_changed: &tokio::sync::Notify,
     build_ready: Build,
     sync_finished: &tokio::sync::Notify,
 ) -> vm::Message
@@ -602,12 +660,18 @@ where
             sync_finished.notified().await;
             return vm::Message::StateSyncFinished;
         }
+        if bootstrapping.load(std::sync::atomic::Ordering::Acquire) {
+            state_changed.notified().await;
+            continue;
+        }
         tokio::select! {
             _ = build_ready() => {
                 // The state may have changed while waiting. The build signal is
                 // dropped if so; the block timer raises it again on its next tick
                 // once the sync is over and transactions are still pending.
-                if syncing.load(std::sync::atomic::Ordering::Acquire) {
+                if syncing.load(std::sync::atomic::Ordering::Acquire)
+                    || bootstrapping.load(std::sync::atomic::Ordering::Acquire)
+                {
                     continue;
                 }
                 return vm::Message::BuildBlock;
@@ -637,6 +701,8 @@ impl VirtualMachine {
             controller_shutdown: Arc::new(AtomicBool::new(false)),
             sync_finished: Arc::new(tokio::sync::Notify::new()),
             engine_state_syncing: Arc::new(AtomicBool::new(false)),
+            engine_state_bootstrapping: Arc::new(AtomicBool::new(false)),
+            engine_state_changed: Arc::new(tokio::sync::Notify::new()),
             started: std::time::Instant::now(),
             refused_blocks: Arc::new(std::sync::Mutex::new(chain::RefusedBlocks::default())),
             summaries: Arc::new(chain::SummaryService::new()),
@@ -930,6 +996,12 @@ impl Vm for VirtualMachine {
             new_state == vm::State::StateSyncing,
             std::sync::atomic::Ordering::Release,
         );
+        self.engine_state_bootstrapping.store(
+            new_state == vm::State::Bootstrapping,
+            std::sync::atomic::Ordering::Release,
+        );
+        // A wait outstanding in a state that reports nothing has to look again.
+        self.engine_state_changed.notify_one();
         controller.set_state(new_state);
 
         return Ok(Response::new(vm::SetStateResponse {
@@ -968,6 +1040,8 @@ impl Vm for VirtualMachine {
         // state-syncing only the second may be reported (see next_engine_event).
         let message = next_engine_event(
             &self.engine_state_syncing,
+            &self.engine_state_bootstrapping,
+            &self.engine_state_changed,
             || block_timer.wait_for_block_build(),
             &self.sync_finished,
         )
