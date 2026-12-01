@@ -1221,9 +1221,34 @@ SHiP requests below retained history receive a policy-close response; inspect
 The served ABI now matches the 145-byte global_property envelope.
 
 This release also validates WebAuthn keys in native newaccount authorities
-against WEBAUTHN_KEY, matching the permission-update requirement. This tightens
-native action validity, so deploy the release across all validators together
-before the cutover. Do not mix it with older validators on an active chain.
+against WEBAUTHN_KEY, matching the permission-update requirement. That was a
+validity change with no activation height, so it is now protocol version 4
+(`WebAuthnNewAccountKeys`, `docs/protocol-features.md` section 14): below the
+activation height `newaccount` accepts the key as `eb5f1ffb` did, from it the key
+is refused unless WEBAUTHN_KEY is active. Operator consequences:
+
+- Every validator needs a v4-capable binary (`getInfo.supported_protocol_version`
+  of 4 or more) before any schedule containing version 4 is installed. A binary
+  that supports only 3 loads that schedule and then stops at the activation
+  height.
+- The cutover schedule stays `v3 at H+1`. Schedule version 4 at H+1 instead only
+  as one entry replacing the v3 one (versions are cumulative, and two entries
+  cannot share a height); adding it later is a separate schedule change that
+  needs the same binary-first rollout and a restart of every node.
+- On the migrated chain it makes no difference which you choose. The importer
+  copies the source `protocol_state` activated features into chain state without
+  filtering (`xpr_import_protocol_features`), WEBAUTHN_KEY is in the registered
+  XPR feature list, and the source snapshot used in tests carries 998 WebAuthn
+  keys, which Leap would not have admitted without it. So the digest is active
+  from H and the v4 check never refuses. This is from the code and the test
+  snapshot; confirm against the real checkpoint with `get_activated_protocol_features`
+  (digest `4fca8bd8...78c2`) before relying on it.
+- A native chain or rehearsal chain without that digest is where the choice
+  matters: scheduling version 4 makes WebAuthn `newaccount` refuse from the
+  activation height; not scheduling it leaves it accepted.
+- `updateauth` is not covered by version 4 and still refuses an unactivated
+  WebAuthn key at every height; a block from the earlier release with one would
+  be rejected. Do not mix older validators on an active chain.
 
 The checkpoint and manifest are still startup dependencies, checked on every
 restart, not only the first. This is intended: a node that lost its checkpoint
