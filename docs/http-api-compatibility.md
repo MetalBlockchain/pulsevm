@@ -108,8 +108,24 @@ failure and a body `code` equal to it:
 | `send_transaction2` with no `transaction` | 500 | `packed_transaction_type_exception` (3010010) |
 
 Submitting a transaction that is still waiting in the mempool is not an error:
-the route answers 200 with the same transaction id. `invalid_ref_block_exception`
-(3040007) is not produced because PulseVM does not check TaPoS.
+the route answers 200 with the same transaction id.
+
+**TaPoS is not enforced.** `ref_block_num` and `ref_block_prefix` are accepted
+as sent, so `invalid_ref_block_exception` (3040007) is never produced and a
+transaction is not pinned to the fork whose block it names. Replay protection
+comes from the expiration check and the duplicate-transaction check. A client
+that branches on 3040007 to refresh its reference block will never see it, and
+a stale or wrong reference is not a reason a submission fails.
+
+Why it is not a quick addition: nodeos keeps the last 65,536 block ids in
+chain state (`block_summary`), which makes the check the same on every node.
+PulseVM has no such state. Reading the block log instead would not be
+deterministic: a node restored from a checkpoint or state-synced has no blocks
+before its starting height, so two nodes could disagree about a transaction that
+names an older block, which is a consensus split. The real fix is a new state
+table, which changes the state hash and snapshot format, needs the XPR export to
+carry the source chain's `block_summary` rows, and needs its own protocol
+version. It is a post-cutover design item, not part of this release.
 
 `get_info.earliest_available_block_num` is the lowest block the node can serve.
 `block_cpu_limit` is in PulseVM CPU points, not microseconds (a converted chain
