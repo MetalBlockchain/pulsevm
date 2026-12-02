@@ -1386,6 +1386,36 @@ enforces it. What still needs a real multi-host run: the actual snow parameters,
 long a replay takes under them, and the same sync with the node removed from the set
 (expected: no empty windows).
 
+**What the rehearsal measured (five equal validators, MetalGo 1.14.2, k 20, alpha 15,
+beta 20, benchlist cap 0.0833).** A validator state sync of about 37 s emptied every
+10 s window inside it, and a replay catch-up stalled the chain for its whole length
+(77 s, 119 s and 271 s for 1,115, 1,741 and 4,156 blocks). With the node removed from
+the validator set first there was no stall, for two syncs and a 233 s replay. On a
+classic subnet that is a `RemoveSubnetValidatorTx` signed with the subnet control
+keys, and the re-add the same way, so someone who holds those keys has to be part of
+the plan; on an ACP-77 L1 it is a ValidatorManager change. Two corrections to the
+model above, from MetalGo 1.14.2: a poll ends at 15 votes, so it fails only when the
+silent validator holds 6 or more of the 20 slots (predicted 19.6% failed polls at five
+equal validators, measured 19.4-21.5%); and a benched peer is still sampled, so
+benching removes the wait, not the failed poll. 21 validators work because one node's
+4.76% rarely reaches 6 slots, not because of benching.
+
+**Several validators at once.** The same model at 21 equal validators, arithmetic and
+not measured: one silent validator gives 0.025% failed polls, two 0.89%, four 16.6%.
+One syncing producer is fine at 21, but four at once (for example after a bad
+upgrade, or a rolling restart done in parallel) brings the five-validator stall back.
+Restart and upgrade validators one at a time and wait for each to reach the tip.
+
+**A plugin that is up but not answering is worse than a dead one.** If the plugin
+process is stopped (SIGSTOP, a debugger, a host that freezes the VM) for about 40 s or
+more, MetalGo shuts the chain down on the gRPC keepalive and logs a FATAL line. It
+does not come back after SIGCONT, and with five validators the chain stalls until
+someone restarts that node. A stopped MetalGo is a different case: the chain stalls
+for 20-30 s, then the node is treated as dead and the chain runs at a third to half
+rate. This is MetalGo's behaviour, not the plugin's, and nothing here can change it.
+Alert on the plugin process being stopped, not only on it being gone, and restart the
+node rather than waiting for it to resume.
+
 The 21-equal-validator case runs as its own scheduled CI job
 (`.github/workflows/benching-scale.yml`, weekly plus `workflow_dispatch`, since
 21 real node processes is materially heavier than the 5-node rehearsal), through

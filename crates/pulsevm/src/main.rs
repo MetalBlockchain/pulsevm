@@ -2107,9 +2107,15 @@ impl Http for VirtualMachine {
     }
 }
 
+// These tests read and set the process-wide default logger, so they must not
+// overlap; the test runner starts them on parallel threads.
+#[cfg(test)]
+static DEFAULT_LOGGER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 #[tokio::test]
 async fn initialize_applies_the_chain_config_log_level() -> Result<(), Box<dyn std::error::Error>> {
+    let _logger = DEFAULT_LOGGER_LOCK.lock().await;
     let base_config = serde_json::json!({
         "producer_name": "pulse",
         "producer_key": pulsevm_core::crypto::PrivateKey::random().to_string(),
@@ -2144,6 +2150,7 @@ async fn initialize_applies_the_chain_config_log_level() -> Result<(), Box<dyn s
 #[tokio::test]
 async fn initialize_falls_back_to_defaults_for_invalid_settings()
 -> Result<(), Box<dyn std::error::Error>> {
+    let _logger = DEFAULT_LOGGER_LOCK.lock().await;
     for (key, value) in [
         ("log_level", serde_json::json!("verbose")),
         ("log_level", serde_json::json!(7)),
