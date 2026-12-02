@@ -80,13 +80,27 @@ entry.
 not execution: action handlers run later during block construction. Query
 `pulsevm.getTransactionStatus` with that ID, or POST the same `tx_id` to
 `/v1/chain/get_transaction_status`, to read the latest outcome known by this
-node: `admitted`, `included`, `execution_failed` (with the action error), or
-`unknown`.
+node: `admitted`, `included`, `execution_failed` (with the action error),
+`expired`, or `unknown`.
+
+`expired` is final: it is reported only once no block can include the
+transaction any more, so a client may re-sign on it without paying twice.
+Validation lets a block stamped T carry a transaction whose expiration E is at
+or after T, and every block after the accepted head is stamped later than the
+head. So `expired` is reported once this node has accepted a block stamped at
+or after E without the transaction in it, and not before, whatever the wall
+clock says. Until then the answer stays `admitted`, even after this node's pool
+has dropped the transaction (at its expiry, or at the pool's 300 s TTL if that
+comes first): a block built before E, by this or another producer, may still be
+accepted later. Reading `expired` by wall clock let a slow block turn an
+`expired` into `included`. On an idle chain the window closes with the first
+empty block stamped at or after E, so normally within one or two
+`empty_block_interval_ms` of E (plus the time to accept that block).
 
 These outcomes are node-local and held in a bounded in-memory cache. `included`
 means the node accepted a block containing the transaction; use the block log
-for durable proof. A transaction may be unknown if this node did not see it,
-its status aged out of the cache, or it expired before execution. A failed
+for durable proof. A transaction may be unknown if this node did not see it or
+its status aged out of the cache. A failed
 transaction is reported by the producer that executed and dropped it; other
 nodes cannot infer its action error from the accepted chain because failed
 transactions have no block receipt.

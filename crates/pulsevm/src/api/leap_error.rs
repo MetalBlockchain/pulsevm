@@ -71,6 +71,15 @@ pub const PACKED_TRANSACTION_TYPE: LeapError = LeapError {
     name: "packed_transaction_type_exception",
     what: "Invalid packed transaction",
 };
+/// A `block_num_or_id` that is neither a number nor a block id. nodeos's
+/// http_plugin has no case for it, so it is the generic 500.
+pub const BLOCK_ID_TYPE: LeapError = LeapError {
+    http: 500,
+    message: "Internal Service Error",
+    code: 3_010_008,
+    name: "block_id_type_exception",
+    what: "Invalid block ID",
+};
 pub const UNSATISFIED_AUTHORIZATION: LeapError = LeapError {
     http: 401,
     message: "UnAuthorized",
@@ -143,6 +152,7 @@ const ALL: &[&LeapError] = &[
     &INVALID_REF_BLOCK,
     &TX_DUPLICATE,
     &PACKED_TRANSACTION_TYPE,
+    &BLOCK_ID_TYPE,
     &UNSATISFIED_AUTHORIZATION,
     &ACCOUNT_QUERY,
     &UNKNOWN_BLOCK,

@@ -70,6 +70,7 @@ use crate::{
         TransactionStatus,
         leap_error::{
             ACCOUNT_QUERY,
+            BLOCK_ID_TYPE,
             CONTRACT_TABLE_QUERY,
             EXPIRED_TX,
             PACKED_TRANSACTION_TYPE,
@@ -295,11 +296,16 @@ mod transaction_status_store_tests {
 struct TransactionStatusStore {
     order: VecDeque<Id>,
     entries: HashMap<Id, GetTransactionStatusResponse>,
-    // Effective mempool expiry (seconds) of each admitted transaction, kept
-    // only while its status is `Admitted`. A pool that drops a transaction
-    // past its expiry leaves no trace of it, so this is how a later lookup
-    // can tell "expired" apart from "never seen".
-    admitted_expiry: HashMap<Id, u32>,
+    // Header expiration of each transaction still recorded as `Admitted`. The
+    // pool forgets a transaction it drops, so this is what lets a later lookup
+    // say "expired" rather than "never seen". It is the header's expiration and
+    // not the pool's shorter TTL, because block validation only checks the
+    // former: another producer may still include what this pool let go.
+    admitted_expiry: HashMap<Id, TimePoint>,
+    // Timestamp of the last block this node accepted. Updated under the same
+    // lock as that block's inclusions, so a lookup never sees the head move
+    // past an expiration without also seeing what the block included.
+    accepted_head_time: Option<TimePoint>,
 }
 
 impl TransactionStatusStore {
@@ -328,7 +334,7 @@ impl TransactionStatusStore {
         self.evict_oldest();
     }
 
-    fn admit(&mut self, tx_id: Id, expiry_sec: u32) {
+    fn admit(&mut self, tx_id: Id, expiration: TimePoint) {
         // An included transaction stays included: a late duplicate must not
         // rewrite history. Failed and expired ones may be resubmitted.
         let should_refresh = self.entries.get(&tx_id).is_none_or(|status| {
@@ -338,7 +344,7 @@ impl TransactionStatusStore {
             )
         });
         if should_refresh {
-            self.admitted_expiry.insert(tx_id.clone(), expiry_sec);
+            self.admitted_expiry.insert(tx_id.clone(), expiration);
             self.order.retain(|id| id != &tx_id);
             self.order.push_back(tx_id.clone());
             self.entries.insert(
@@ -364,16 +370,43 @@ impl TransactionStatusStore {
         }
     }
 
-    /// If `tx_id` was admitted, is no longer held by the pool, and its expiry
-    /// has passed, record and return `Expired`. Only an `Admitted` entry is
-    /// ever rewritten, so an included or failed status cannot be overwritten.
-    fn expire_if_due(&mut self, tx_id: &Id, now_sec: u32) -> Option<GetTransactionStatusResponse> {
+    /// Record the inclusions of a block this node accepted, then move the
+    /// accepted head to its timestamp. Both happen under one lock.
+    fn note_accepted_block(
+        &mut self,
+        block_num: u32,
+        included: impl Iterator<Item = Id>,
+        timestamp: TimePoint,
+    ) {
+        for tx_id in included {
+            self.insert(GetTransactionStatusResponse {
+                tx_id,
+                status: TransactionStatus::Included,
+                block_num: Some(block_num),
+                error: None,
+            });
+        }
+        if self.accepted_head_time.is_none_or(|head| head < timestamp) {
+            self.accepted_head_time = Some(timestamp);
+        }
+    }
+
+    /// Record and return `Expired` once `tx_id`, still `Admitted`, can no
+    /// longer be included by any block. Validation accepts a transaction in a
+    /// block stamped T only while its expiration E >= T, and every block after
+    /// the accepted head is stamped later than the head. So once the accepted
+    /// head has reached E without including it, nothing ever can. Reporting
+    /// earlier, by wall clock, is what let a slow block stamped before E turn
+    /// an `expired` into `included`, and a client that re-signs on `expired`
+    /// pays twice. Only an `Admitted` entry is ever rewritten.
+    fn expire_if_window_closed(&mut self, tx_id: &Id) -> Option<GetTransactionStatusResponse> {
+        let head = self.accepted_head_time?;
         let still_admitted = self
             .entries
             .get(tx_id)
             .is_some_and(|status| status.status == TransactionStatus::Admitted);
-        let expiry = *self.admitted_expiry.get(tx_id)?;
-        if !still_admitted || expiry >= now_sec {
+        let expiration = *self.admitted_expiry.get(tx_id)?;
+        if !still_admitted || head < expiration {
             return None;
         }
         let expired = GetTransactionStatusResponse {
@@ -473,20 +506,17 @@ impl RpcService {
     /// deliberately best-effort and local; the accepted block remains the
     /// authoritative source of inclusion.
     pub fn note_accepted_block(&self, block: &SignedBlock) {
-        let block_num = block.block_num();
-        let mut statuses = self
-            .transaction_statuses
+        self.transaction_statuses
             .write()
-            .expect("transaction status lock poisoned");
-        for receipt in &block.transactions {
-            let tx_id = receipt.transaction_id().clone();
-            statuses.insert(GetTransactionStatusResponse {
-                tx_id,
-                status: TransactionStatus::Included,
-                block_num: Some(block_num),
-                error: None,
-            });
-        }
+            .expect("transaction status lock poisoned")
+            .note_accepted_block(
+                block.block_num(),
+                block
+                    .transactions
+                    .iter()
+                    .map(|receipt| receipt.transaction_id().clone()),
+                block.timestamp().to_time_point(),
+            );
     }
 
     pub async fn handle_api_request(
@@ -504,41 +534,39 @@ impl RpcService {
         Ok(resp.get().to_owned())
     }
 
-    /// Status lookup with the clock passed in so expiry is testable.
-    async fn transaction_status_at(
+    /// Status lookup. `expired` is decided by the accepted chain, never by
+    /// this node's clock (see `TransactionStatusStore::expire_if_window_closed`).
+    async fn transaction_status(
         &self,
         tx_id: Id,
-        now_sec: u32,
     ) -> Result<GetTransactionStatusResponse, ErrorObjectOwned> {
-        let status = self
-            .transaction_statuses
-            .read()
-            .expect("transaction status lock poisoned")
-            .entries
-            .get(&tx_id)
-            .cloned();
-        if let Some(status) = status {
-            if status.status != TransactionStatus::Admitted {
-                return Ok(status);
+        let admitted = GetTransactionStatusResponse {
+            tx_id: tx_id.clone(),
+            status: TransactionStatus::Admitted,
+            block_num: None,
+            error: None,
+        };
+        {
+            let mut statuses = self
+                .transaction_statuses
+                .write()
+                .expect("transaction status lock poisoned");
+            if let Some(expired) = statuses.expire_if_window_closed(&tx_id) {
+                return Ok(expired);
+            }
+            if let Some(status) = statuses.entries.get(&tx_id) {
+                // An admitted transaction this pool has already let go of is
+                // still undecided until the window closes: a block stamped
+                // before its expiration, from any producer, may yet carry it.
+                if status.status == TransactionStatus::Admitted {
+                    return Ok(admitted);
+                }
+                return Ok(status.clone());
             }
         }
+        // Not tracked (aged out of the bounded cache) but still pooled.
         if self.mempool.read().await.contains(&tx_id) {
-            return Ok(GetTransactionStatusResponse {
-                tx_id,
-                status: TransactionStatus::Admitted,
-                block_num: None,
-                error: None,
-            });
-        }
-        // Admitted once, gone from the pool, and past its expiry: the pool
-        // dropped it unincluded.
-        if let Some(expired) = self
-            .transaction_statuses
-            .write()
-            .expect("transaction status lock poisoned")
-            .expire_if_due(&tx_id, now_sec)
-        {
-            return Ok(expired);
+            return Ok(admitted);
         }
         Ok(GetTransactionStatusResponse {
             tx_id,
@@ -659,17 +687,7 @@ impl RpcService {
         // A full pool is an error to the sender, not a silent "accepted":
         // `issueTx` used to answer it with a tx id it would never build.
         let tx_id = packed_trx.id().clone();
-        // Same bound the pool applies, so "expired" lines up with the moment
-        // the pool actually lets the transaction go.
-        let expiry_sec = packed_trx
-            .get_transaction()
-            .header
-            .expiration()
-            .sec_since_epoch()
-            .min(
-                now.sec_since_epoch()
-                    .saturating_add(pulsevm_core::mempool::DEFAULT_MEMPOOL_TRANSACTION_TTL_SECS),
-            );
+        let expiration: TimePoint = packed_trx.get_transaction().header.expiration().into();
         let newly_added = mempool.try_add_transaction(packed_trx).map_err(|e| {
             ChainError::TransactionError(format!("mempool refused transaction: {e}"))
         })?;
@@ -677,7 +695,7 @@ impl RpcService {
             self.transaction_statuses
                 .write()
                 .expect("transaction status lock poisoned")
-                .admit(tx_id, expiry_sec);
+                .admit(tx_id, expiration);
         }
         Ok(newly_added)
     }
@@ -777,8 +795,7 @@ impl RpcServer for RpcService {
         &self,
         tx_id: Id,
     ) -> Result<GetTransactionStatusResponse, ErrorObjectOwned> {
-        self.transaction_status_at(tx_id, TimePoint::now().sec_since_epoch())
-            .await
+        self.transaction_status(tx_id).await
     }
 
     async fn get_abi(&self, account_name: Name) -> Result<AbiDefinition, ErrorObjectOwned> {
@@ -990,34 +1007,36 @@ impl RpcServer for RpcService {
         &self,
         block_num_or_id: String,
     ) -> Result<SignedBlock, ErrorObjectOwned> {
+        // The same three outcomes, in the same order, as nodeos's get_raw_block:
+        // a length outside 1..=64 or a non-hex string is block_id_type_exception;
+        // anything that parses but names no block here is unknown_block_exception.
+        if block_num_or_id.is_empty() || block_num_or_id.len() > 64 {
+            return Err(BLOCK_ID_TYPE.rpc_error(
+                "Invalid Block number or ID, must be greater than 0 and less than 65 characters",
+            ));
+        }
+        let not_found =
+            || UNKNOWN_BLOCK.rpc_error(format!("Could not find block: {block_num_or_id}"));
         let controller = self.controller.clone();
         let controller = controller.read().await;
 
-        if let Ok(n) = block_num_or_id.parse::<u32>() {
-            let block = controller.get_block_by_height(n)?;
-
-            match block {
-                Some(b) => return Ok(b),
-                None => {
-                    return Err(UNKNOWN_BLOCK.rpc_error(format!("Could not find block: {n}")));
-                }
-            }
-        } else if let Ok(id) = Id::from_str(block_num_or_id.as_str()) {
-            let block = controller.get_block(id)?;
-
-            match block {
-                Some(b) => return Ok(b),
-                None => {
-                    return Err(UNKNOWN_BLOCK.rpc_error(format!("Could not find block: {id}")));
-                }
-            }
+        if let Ok(n) = block_num_or_id.parse::<u64>() {
+            // nodeos narrows a number past u32 into a block number; no block of
+            // this chain has one, so it is simply not found.
+            let Ok(n) = u32::try_from(n) else {
+                return Err(not_found());
+            };
+            return controller.get_block_by_height(n)?.ok_or_else(not_found);
         }
-
-        return Err(ErrorObjectOwned::owned(
-            400,
-            "invalid_block_identifier",
-            Some("block number or ID is invalid".to_string()),
-        ));
+        if !block_num_or_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(BLOCK_ID_TYPE.rpc_error(format!("Invalid block ID: {block_num_or_id}")));
+        }
+        // fc zero-pads hex shorter than an id and looks that up; a padded value
+        // is not the id of a real block, so a short one is not found.
+        match Id::from_str(block_num_or_id.as_str()) {
+            Ok(id) => controller.get_block(id)?.ok_or_else(not_found),
+            Err(_) => Err(not_found()),
+        }
     }
 
     async fn issue_tx(
@@ -1483,7 +1502,10 @@ mod tests {
         },
         crypto::PrivateKey,
         pulse_contract::NewAccount,
-        time::TimePointSec,
+        time::{
+            TimePointSec,
+            milliseconds,
+        },
         transaction::{
             Action,
             TransactionHeader,
@@ -2627,51 +2649,186 @@ mod tests {
         assert_eq!(status.code(), tonic::Code::NotFound);
     }
 
-    // A transaction answered "admitted" that the pool later drops unincluded
-    // (expiry passed) used to read `unknown`, indistinguishable from one the
-    // node never saw. Drive the real pool pruning, then look it up.
+    fn expiring_newaccount_tx(
+        signer: &PrivateKey,
+        account: &str,
+        expiration: TimePointSec,
+        chain_id: &Id,
+    ) -> PackedTransaction {
+        let pulse = Name::from_str("pulse").unwrap();
+        let authority = Authority::new(
+            1,
+            vec![KeyWeight::new(signer.get_public_key().into_k1(), 1)],
+            vec![],
+            vec![],
+        );
+        let action = Action::new(
+            pulse,
+            Name::from_str("newaccount").unwrap(),
+            NewAccount {
+                creator: pulse,
+                name: Name::from_str(account).unwrap(),
+                owner: authority.clone(),
+                active: authority,
+            }
+            .pack()
+            .unwrap(),
+            vec![PermissionLevel::new(
+                pulse.as_u64(),
+                Name::from_str("active").unwrap().as_u64(),
+            )],
+        );
+        let trx = Transaction::new(
+            TransactionHeader::new(expiration, 0, 0, 0u32.into(), 0, 0u32.into()),
+            vec![],
+            vec![action],
+        )
+        .sign(signer, chain_id)
+        .unwrap();
+        PackedTransaction::from_signed_transaction(trx).unwrap()
+    }
+
+    fn at_sec(sec: u32) -> TimePoint {
+        TimePointSec::new(sec).into()
+    }
+
+    // Paul saw a transaction read `expired` and then `included`: a block
+    // stamped before the expiry was accepted after the pool had dropped the
+    // transaction by wall clock. A client that re-signs on `expired` pays
+    // twice. Reproduce it with a real block: built before the expiry,
+    // accepted after the wall clock has passed it.
     #[tokio::test]
-    async fn admitted_transaction_dropped_at_expiry_reads_expired() {
+    async fn a_slow_block_inside_the_expiry_never_reads_expired_then_included() {
         let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
-        let tx = newaccount_tx(&genesis_key, &genesis_key, "alice", &chain_id);
+        let expiration = TimePointSec::new(TimePoint::now().sec_since_epoch() + 2);
+        let tx = expiring_newaccount_tx(&genesis_key, "alice", expiration, &chain_id);
         assert!(service.admit_transaction(tx.clone()).await.unwrap());
 
-        let admitted_at = TimePoint::now().sec_since_epoch();
-        let ttl = pulsevm_core::mempool::DEFAULT_MEMPOOL_TRANSACTION_TTL_SECS;
-        let past_expiry: TimePoint =
-            pulsevm_core::time::TimePointSec::new(admitted_at + ttl + 5).into();
-        assert_eq!(mempool.write().await.prune_expired(&past_expiry), 1);
+        let block = {
+            let mut controller = service.controller.write().await;
+            let mut mempool = mempool.write().await;
+            controller.build_block(&mut mempool).await.unwrap()
+        };
+        assert_eq!(block.transactions.len(), 1);
+        assert!(block.timestamp().to_time_point() <= expiration.into());
 
-        // Before its expiry the lookup must not claim expiry.
-        let early = service
-            .transaction_status_at(tx.id().clone(), admitted_at)
-            .await
-            .unwrap();
-        assert_eq!(early.status, TransactionStatus::Unknown);
+        // Let the wall clock pass the expiry, and drop the transaction the way
+        // the pool does once it has.
+        while TimePoint::now() <= expiration.into() {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        mempool.write().await.prune_expired(&TimePoint::now());
+        assert!(!mempool.read().await.contains(tx.id()));
 
-        let status = service
-            .transaction_status_at(tx.id().clone(), admitted_at + ttl + 5)
-            .await
-            .unwrap();
+        let pending = service.transaction_status(tx.id().clone()).await.unwrap();
+        assert_eq!(
+            pending.status,
+            TransactionStatus::Admitted,
+            "a block stamped no later than the expiry can still include it"
+        );
+
+        {
+            let mut controller = service.controller.write().await;
+            let mut mempool = mempool.write().await;
+            controller
+                .accept_block(&block.id().unwrap(), &mut mempool)
+                .unwrap();
+        }
+        service.note_accepted_block(&block);
+        let included = service.transaction_status(tx.id().clone()).await.unwrap();
+        assert_eq!(included.status, TransactionStatus::Included);
+        assert_eq!(included.block_num, Some(block.block_num()));
+    }
+
+    // The rule itself: a block stamped T may include a transaction expiring
+    // at E only while E >= T, and an accepted block's children are stamped
+    // later than it. So `expired` is decided exactly when the accepted head
+    // reaches E without the transaction.
+    #[test]
+    fn expired_once_the_accepted_head_reaches_the_expiration_and_not_before() {
+        let mut store = TransactionStatusStore::default();
+        let id = Id::default();
+        store.admit(id.clone(), at_sec(1_000));
+
+        // Wall clock plays no part: with no accepted block past the
+        // expiration, any later block could still hold it.
+        assert!(store.expire_if_window_closed(&id).is_none());
+        store.note_accepted_block(1, std::iter::empty(), at_sec(999) + milliseconds(500));
+        assert!(store.expire_if_window_closed(&id).is_none());
+        assert_eq!(store.entries[&id].status, TransactionStatus::Admitted);
+
+        store.note_accepted_block(2, std::iter::empty(), at_sec(1_000));
+        let expired = store.expire_if_window_closed(&id).unwrap();
+        assert_eq!(expired.status, TransactionStatus::Expired);
+        assert_eq!(store.entries[&id].status, TransactionStatus::Expired);
+        assert_eq!(serde_json::to_value(&expired).unwrap()["status"], "expired");
+    }
+
+    // A block stamped exactly at the expiration is still allowed to carry the
+    // transaction; recording that block must read included, not expired.
+    #[test]
+    fn a_block_stamped_at_the_expiration_records_inclusion_not_expiry() {
+        let mut store = TransactionStatusStore::default();
+        let id = Id::default();
+        store.admit(id.clone(), at_sec(1_000));
+        store.note_accepted_block(9, [id.clone()].into_iter(), at_sec(1_000));
+        assert!(store.expire_if_window_closed(&id).is_none());
+        assert_eq!(store.entries[&id].status, TransactionStatus::Included);
+        assert_eq!(store.entries[&id].block_num, Some(9));
+    }
+
+    // Once the window closes the pool may or may not have pruned it yet; the
+    // answer is `expired` either way, and it stays that way.
+    #[tokio::test]
+    async fn admitted_transaction_reads_expired_once_an_accepted_block_passes_it() {
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let expiration = TimePointSec::new(TimePoint::now().sec_since_epoch() + 30);
+        let tx = expiring_newaccount_tx(&genesis_key, "alice", expiration, &chain_id);
+        assert!(service.admit_transaction(tx.clone()).await.unwrap());
+        assert!(mempool.read().await.contains(tx.id()));
+
+        let past = SignedBlock::new(
+            Id::default(),
+            TimePoint::from(expiration).into(),
+            Name::from_str("pulse").unwrap(),
+            VecDeque::new(),
+            Digest::default(),
+            Digest::default(),
+        );
+        service.note_accepted_block(&past);
+        let status = service.transaction_status(tx.id().clone()).await.unwrap();
         assert_eq!(status.status, TransactionStatus::Expired);
-        // And it stays expired once recorded.
-        let again = service
-            .transaction_status_at(tx.id().clone(), admitted_at + ttl + 500)
-            .await
-            .unwrap();
+
+        mempool.write().await.prune_expired(&at_sec(u32::MAX));
+        let again = service.transaction_status(tx.id().clone()).await.unwrap();
         assert_eq!(again.status, TransactionStatus::Expired);
-        let json = serde_json::to_value(&again).unwrap();
-        assert_eq!(json["status"], "expired");
+    }
+
+    // The pool lets a transaction go at its own TTL, which can be well before
+    // the transaction's expiration. Another producer's pool may still hold
+    // it, so this is not an answer the client can act on: it stays admitted.
+    #[tokio::test]
+    async fn dropped_from_this_pool_but_still_includable_reads_admitted() {
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let expiration = TimePointSec::new(TimePoint::now().sec_since_epoch() + 30);
+        let tx = expiring_newaccount_tx(&genesis_key, "alice", expiration, &chain_id);
+        assert!(service.admit_transaction(tx.clone()).await.unwrap());
+        assert_eq!(mempool.write().await.prune_expired(&at_sec(u32::MAX)), 1);
+
+        let status = service.transaction_status(tx.id().clone()).await.unwrap();
+        assert_eq!(status.status, TransactionStatus::Admitted);
     }
 
     #[tokio::test]
     async fn never_seen_transaction_stays_unknown_even_far_in_the_future() {
         let (service, _mempool, genesis_key, chain_id, _temp) = service_with_genesis();
         let tx = newaccount_tx(&genesis_key, &genesis_key, "alice", &chain_id);
-        let status = service
-            .transaction_status_at(tx.id().clone(), u32::MAX)
-            .await
-            .unwrap();
+        service
+            .transaction_statuses
+            .write()
+            .unwrap()
+            .note_accepted_block(1, std::iter::empty(), at_sec(u32::MAX));
+        let status = service.transaction_status(tx.id().clone()).await.unwrap();
         assert_eq!(status.status, TransactionStatus::Unknown);
     }
 
@@ -2682,20 +2839,19 @@ mod tests {
         assert!(service.admit_transaction(tx.clone()).await.unwrap());
         let block = service.build_block().await.unwrap();
         service.note_accepted_block(&block);
-        let included = service
-            .transaction_status_at(tx.id().clone(), 0)
-            .await
-            .unwrap();
+        let included = service.transaction_status(tx.id().clone()).await.unwrap();
         assert_eq!(included.status, TransactionStatus::Included);
 
         // Late duplicate: whether admission refuses it or accepts it, the
         // recorded status must stay included, now and past any expiry.
         let _ = service.admit_transaction(tx.clone()).await;
-        for now in [0, u32::MAX] {
-            let status = service
-                .transaction_status_at(tx.id().clone(), now)
-                .await
-                .unwrap();
+        for head in [at_sec(0), at_sec(u32::MAX)] {
+            service
+                .transaction_statuses
+                .write()
+                .unwrap()
+                .note_accepted_block(block.block_num() + 1, std::iter::empty(), head);
+            let status = service.transaction_status(tx.id().clone()).await.unwrap();
             assert_eq!(status.status, TransactionStatus::Included);
             assert_eq!(status.block_num, included.block_num);
         }
@@ -2705,19 +2861,16 @@ mod tests {
     fn status_store_expiry_only_rewrites_admitted_entries() {
         let mut store = TransactionStatusStore::default();
         let id = Id::default();
-        store.admit(id.clone(), 10);
-        assert!(
-            store.expire_if_due(&id, 10).is_none(),
-            "expiry second is still live"
-        );
+        store.admit(id.clone(), at_sec(10));
         store.insert(GetTransactionStatusResponse {
             tx_id: id.clone(),
             status: TransactionStatus::Included,
             block_num: Some(7),
             error: None,
         });
-        assert!(store.expire_if_due(&id, 99).is_none());
-        store.admit(id.clone(), 10);
+        store.note_accepted_block(8, std::iter::empty(), at_sec(99));
+        assert!(store.expire_if_window_closed(&id).is_none());
+        store.admit(id.clone(), at_sec(10));
         assert_eq!(store.entries[&id].status, TransactionStatus::Included);
     }
 
@@ -2962,7 +3115,7 @@ mod tests {
             .transaction_statuses
             .write()
             .unwrap()
-            .admit(packed.id().clone(), u32::MAX);
+            .admit(packed.id().clone(), at_sec(u32::MAX));
 
         let status = service
             .get_transaction_status_compat(packed.id().clone())
@@ -3180,7 +3333,7 @@ mod tests {
         store.insert(status(TransactionStatus::Included, Some(7)));
 
         store.insert(status(TransactionStatus::ExecutionFailed, None));
-        store.admit(id.clone(), u32::MAX);
+        store.admit(id.clone(), at_sec(u32::MAX));
         store.insert(status(TransactionStatus::Unknown, None));
 
         let kept = &store.entries[&id];
@@ -3196,7 +3349,7 @@ mod tests {
             block_num: None,
             error: Some("failed".into()),
         });
-        store.admit(other.clone(), u32::MAX);
+        store.admit(other.clone(), at_sec(u32::MAX));
         assert_eq!(store.entries[&other].status, TransactionStatus::Admitted);
         store.insert(status(TransactionStatus::Included, Some(9)));
         assert_eq!(store.entries[&id].block_num, Some(9));
@@ -3559,6 +3712,104 @@ mod tests {
                 3_060_003,
                 "contract_table_query_exception",
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn get_table_rows_decodes_a_float128_field_as_nodeos_hex() {
+        // Arrange: a contract whose one table row is `{owner: name, value: float128}`.
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+        fn string(out: &mut Vec<u8>, s: &str) {
+            out.push(s.len() as u8);
+            out.extend_from_slice(s.as_bytes());
+        }
+        let mut abi = Vec::new();
+        string(&mut abi, "eosio::abi/1.2");
+        abi.push(0); // types
+        abi.push(1); // structs
+        string(&mut abi, "row");
+        string(&mut abi, "");
+        abi.push(2);
+        string(&mut abi, "owner");
+        string(&mut abi, "name");
+        string(&mut abi, "value");
+        string(&mut abi, "float128");
+        abi.push(0); // actions
+        abi.push(1); // tables
+        abi.extend_from_slice(&Name::from_str("rows").unwrap().as_u64().to_le_bytes());
+        string(&mut abi, "i64");
+        abi.push(0); // key_names
+        abi.push(0); // key_types
+        string(&mut abi, "row");
+        abi.extend_from_slice(&[0, 0, 0]);
+        let code = Name::from_str("flt.test").unwrap().as_u64();
+        let table = Name::from_str("rows").unwrap().as_u64();
+        let owner = Name::from_str("alice").unwrap().as_u64();
+        // 1.0 as an IEEE binary128: only the top 16 bits of the high word are set.
+        let one: u128 = 0x3fff_u128 << 112;
+        let mut row = owner.to_le_bytes().to_vec();
+        row.extend_from_slice(&one.to_le_bytes());
+        {
+            let controller = service.controller.read().await;
+            let mut db = controller.database();
+            db.create_account(code, 0).unwrap();
+            db.create_account_metadata(code, false).unwrap();
+            db.update_account_abi(code, &abi).unwrap();
+            db.create_key_value_object_standalone(code, code, table, code, owner, &row)
+                .unwrap();
+        }
+
+        // Act
+        let (code, body) = nodeos_response(
+            &service,
+            "/v1/chain/get_table_rows",
+            r#"{"code":"flt.test","scope":"flt.test","table":"rows","json":true}"#,
+        )
+        .await;
+
+        // Assert: fc's to_variant(float128_t) is "0x" and the 16 bytes as they
+        // sit in memory (little-endian), lowercase.
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(
+            body["rows"][0]["value"],
+            "0x0000000000000000000000000000ff3f"
+        );
+        assert_eq!(body["rows"][0]["owner"], "alice");
+    }
+
+    #[tokio::test]
+    async fn a_malformed_block_id_is_a_typed_error_on_every_block_route() {
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+        // nodeos parses the id with fc's from_hex, which throws on a non-hex
+        // character; get_raw_block rethrows that (and its own empty / over 64
+        // characters assert) as block_id_type_exception, which http_plugin
+        // answers with the generic 500.
+        let not_an_id = [
+            r#""zz""#.to_string(),
+            format!(r#""{}""#, "g".repeat(64)),
+            format!(r#""{}""#, "a".repeat(65)),
+            r#""""#.to_string(),
+        ];
+        // Hex shorter than an id is zero-padded by fc and then simply not found.
+        let unknown = [r#""abcd""#.to_string(), r#""4294967296""#.to_string()];
+        for route in ["get_block", "get_block_header", "get_raw_block"] {
+            let path = format!("/v1/chain/{route}");
+            for id in &not_an_id {
+                let request = format!(r#"{{"block_num_or_id":{id}}}"#);
+                let (code, body) = nodeos_response(&service, &path, &request).await;
+                assert_typed(code, &body, 500, 3_010_008, "block_id_type_exception");
+            }
+            for id in &unknown {
+                let request = format!(r#"{{"block_num_or_id":{id}}}"#);
+                let (code, body) = nodeos_response(&service, &path, &request).await;
+                assert_typed(code, &body, 400, 3_100_002, "unknown_block_exception");
+            }
+        }
+        // get_block_info takes a uint32, so an id never reaches a block lookup:
+        // nodeos fails to parse the body.
+        for request in [r#"{"block_num":"zz"}"#, r#"{"block_num":"abcd"}"#] {
+            let (code, body) = nodeos_response(&service, "/v1/chain/get_block_info", request).await;
+            assert_typed(code, &body, 400, 3_200_006, "invalid_http_request");
         }
     }
 

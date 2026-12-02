@@ -22,6 +22,9 @@ use tokio::{
     time::interval,
 };
 
+/// The `empty_block_interval_ms` default, for a timer nobody configured.
+const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+
 #[derive(Clone)]
 pub struct BlockTimer {
     pub production_enabled: bool,
@@ -32,6 +35,11 @@ pub struct BlockTimer {
     unconditional_build: Arc<AtomicBool>,
     pub server_address: Arc<RwLock<Option<String>>>,
     pub block_timer: Arc<RwLock<Option<JoinHandle<()>>>>,
+    /// Period of the quiet-chain heartbeat. Set from `empty_block_interval_ms`
+    /// before `start`: the builder refuses empty blocks sooner than that, so a
+    /// fixed heartbeat either wastes builds or, for a short setting, leaves the
+    /// chain idling far longer than the operator asked for.
+    pub heartbeat_interval: Duration,
 }
 
 impl BlockTimer {
@@ -43,6 +51,7 @@ impl BlockTimer {
             unconditional_build: Arc::new(AtomicBool::new(false)),
             server_address: Arc::new(RwLock::new(None)),
             block_timer: Arc::new(RwLock::new(None)),
+            heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
         }
     }
 
@@ -114,7 +123,7 @@ impl BlockTimer {
 async fn build_block_timer(timer: BlockTimer) -> JoinHandle<()> {
     return tokio::spawn(async move {
         let mut ticker = interval(Duration::from_millis(500));
-        let mut heartbeat = interval(Duration::from_secs(5));
+        let mut heartbeat = interval(timer.heartbeat_interval);
         loop {
             tokio::select! {
                 _ = ticker.tick() => timer.check_block_build().await,
@@ -182,6 +191,25 @@ mod tests {
         let timer = BlockTimer::new(mempool);
         timer.request_transaction_build().await;
         assert!(timer.wait_for_block_build().now_or_never().is_some());
+    }
+
+    // Paul set 500 ms on a node and still saw one empty block every five
+    // seconds: the heartbeat ignored the setting.
+    #[tokio::test(start_paused = true)]
+    async fn the_heartbeat_runs_at_the_configured_interval() {
+        for period in [Duration::from_millis(500), Duration::from_secs(5)] {
+            let mut timer = BlockTimer::new(Arc::new(RwLock::new(Mempool::new())));
+            timer.heartbeat_interval = period;
+            timer.start("127.0.0.1:0".into()).await;
+            // The first tick of a tokio interval is immediate.
+            timer.wait_for_block_build().await;
+            for _ in 0..3 {
+                let since = tokio::time::Instant::now();
+                timer.wait_for_block_build().await;
+                assert_eq!(since.elapsed(), period);
+            }
+            timer.block_timer.write().await.take().unwrap().abort();
+        }
     }
 
     #[tokio::test]

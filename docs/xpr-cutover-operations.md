@@ -36,6 +36,9 @@ Phases, in order. The voter enforces timing; the operator enforces judgment.
    T-14 fails the freeze before BPs spend signatures on it. A freeze that
    expires (7-day vote window) or carries the wrong H is re-taken with a
    fresh `init` — re-init while voteless, or any time after expiry.
+   A GO here does not clear the successor signing id: before H the genesis
+   does not exist, so preflight cannot compare it (see "A successor signing id
+   equal to the source" below).
 2. **Vote window (H-J..H).** The voter signs and submits unattended, or the
    operator signs manually (byte-identical). Watch `--status`: `vote`
    should read `on-chain` for every rostered producer. Tally vs 2/3 is
@@ -279,6 +282,49 @@ loads, logs `ALARM event=cutover.signing_inputs_invalid`, keeps enforcing the
 pause, and refuses to sign until the value is fixed and the voter restarted
 (`--preflight` prints FAIL). Without `operator_fed`, a bad value refuses to
 load, as before.
+
+### A successor signing id equal to the source: preflight cannot see it before H
+
+The restore gate and the offline verifier refuse a successor whose signing id
+(the genesis `chain_id` pin, else the platform id) equals the source XPR chain
+id, because wallets would sign transactions that replay on XPR. **`--preflight`
+cannot detect this before H** in the documented operator-fed start: the genesis
+and usually the platform id do not exist yet, so there is nothing to compare.
+Preflight then prints `successor signing domain: not checked yet`, which is not
+a clearance. A GO before H says nothing about the signing id.
+
+What does catch it, in order:
+
+1. Chain ops checks the pinned `chain_id` against the validated source id when
+   it publishes it at T-14 (the U-1 row in the table above). This is the only
+   check that runs before the fleet is paused.
+2. The voter, each time it loads a config that names the genesis or the platform
+   id, logs `ALARM event=cutover.signing_domain_invalid` and refuses to vote.
+   `--preflight` run after the genesis lands prints FAIL.
+3. At the moment the voter would sign (finalized round, P reached, pause held)
+   it reads the genesis again and refuses. It writes no confirmation, delivers
+   nothing to a coordinator, and `--print-digest` refuses too. It records the
+   refusal durably in `<config>.finalized.signing-refused-<declaration digest>`
+   and logs `ALARM event=cutover.signing_refused`. If the out file already holds a
+   confirmation for this declaration (written by an earlier build), it is moved
+   to `<out_file>.refused` and kept as evidence, so nothing reading the out file
+   counts it as a vote. `--status` reports `"confirmation": "refused"`.
+
+The voter keeps running after it refuses and keeps holding the pause: exiting
+would end pause enforcement, and a nodeos restart would then resume block
+production past P. The refusal is visible from the marker file, the alarm and
+`--status` instead of the exit code. It outlives restarts, including a restart
+with a corrected genesis: the same declaration may already have confirmations
+from other voters for the bad successor, so going on is a fleet decision.
+Once the coordinator has agreed a corrected genesis for everyone, move the
+marker aside (keep it as the record) and restart. Before P, fixing the value
+and restarting is enough, because no marker has been written yet.
+
+This was found in the handover rehearsal: preflight passed before H, the voter
+alarmed when the genesis arrived saying nothing was signed, then wrote a signed
+confirmation anyway, an agent counted it as a vote, and the offline verifier
+stopped the round. Test:
+`a_genesis_pinned_to_the_source_id_is_never_signed_once_the_round_is_due`.
 
 The voter remembers that its own ceremony finalized in `<config>.finalized`
 (bound to the declaration digest). After a restart the fallback pause, which
@@ -779,11 +825,34 @@ that entry.
 **Chain-state log damage.** A few bytes changed inside a chain-state entry (a row
 that still decodes) used to be kept and served; only a wholesale-zeroed payload was
 refused. Each append now also records the entry's block, position, size and SHA-256
-in `chain_state_log.sums` (52 bytes per block), and start-up checks the newest 16
-entries against it and refuses a mismatch ("its payload does not match the checksum
-recorded when it was written"). A log with no `.sums` file, or entries with no
-record, is not refused: absence of a checksum is not damage, so existing data
-directories keep starting. Entries older than the newest 16 are not re-checked.
+in `chain_state_log.sums` (an 8-byte format header, then 60 bytes per block: the
+52-byte record plus 8 bytes that check the record itself), and start-up checks the
+newest 16 entries against it and refuses a mismatch ("its payload does not match the
+checksum recorded when it was written"). A log with no `.sums` file, an empty one, or
+entries with no record, is not refused: absence of a checksum is not damage, so
+existing data directories keep starting, and a crash between the log append and the
+sidecar write (the sidecar is then one whole record short) keeps starting too.
+Entries older than the newest 16 are not re-checked.
+
+Damage to the sidecar itself is refused as sidecar damage, not log damage. Stray
+bytes on its end, a truncation, a flipped byte in any of its newest 256 records,
+or a missing or wrong format header all stop start-up with "checksum sidecar
+.../chain_state_log.sums is damaged (...); the log itself was not shown to be
+damaged", and every file is left as found. Before this, three stray bytes threw
+later records off the record grid and silently turned the check off, and one
+flipped byte refused a good log with a message blaming the log. A sidecar written
+by an earlier rehearsal build (no format header) is refused the same way.
+
+Recovery: stop the node, delete `chain_state_log.sums` and start again. Entries
+appended from then on are checksummed; entries already in the log are not, so the
+newest 16 are only structure-checked until 16 new blocks have been accepted. Start-up
+does not rebuild the sidecar on its own: nothing independent of the sidecar can
+vouch for the log payloads (the block only fixes the entry's block id, and the
+structure check cannot see a changed byte inside a row), so a rebuild would record
+checksums of whatever damage the log already has. Deleting is the operator's call
+for that reason. The sidecar is not fsynced; a power loss that tears or zero-fills
+its last record is refused the same way and recovered the same way. Records older
+than the newest 256 are not re-read at start-up.
 A damaged size field in the first entry used to read as a torn tail and silently
 cut every entry after it; when the index shows later entries existed it is now
 refused. Both refusals, and the refusal for a log whose block ids no longer run in
@@ -1135,6 +1204,22 @@ canonical bytes together) remain costs of this design.
   (a bare digest) is ignored and rewritten. A dry run never writes it: it
   enforces nothing, and a record it left would make a later degraded start pause
   the real producer.
+- **A running voter never forgets a finalized round on its node's word.** It
+  reads one node, so repeated reads that no longer show its round finalized are
+  one witness, not several: a node restored from an older snapshot, still
+  catching up, or on another fork says exactly that. Until the handover
+  rehearsal three such reads in a row ended the pause and moved the state file
+  aside. Now the running voter keeps enforcing the pause and keeps the record,
+  signs nothing while the node disagrees, and on the third disagreeing read in a
+  row logs `ALARM event=cutover.voter_finalization_disputed` (repeated while it
+  lasts). If the round really was replaced, the operator stops the voter and uses
+  `--release-old-pause` with the new round's config. A producer held paused too
+  long can be resumed; production past P cannot be undone. Test:
+  `a_lagging_endpoint_cannot_make_the_running_voter_forget_a_finalized_round`.
+  The start-up check and the degraded voter still act on three matching reads
+  from the one configured node (below): those run after an operator restarted
+  the voter, and without them a record left from an earlier round would keep
+  pausing a live producer.
 - **A different declaration retires the old record.** If the config describes a
   different declaration than the record (an aborted round re-declared), the
   voter moves the old file to `<config>.finalized.superseded` at start and keeps
@@ -1191,14 +1276,22 @@ Both ceremony and launcher use `scripts/lib/migration-genesis.sh` so their
 checkpoint, schedule, key and signing-ID fields cannot drift independently.
 
 The builder can emit an empty block after five seconds without a block; the
-normal-operation timer requests one every five seconds. The actual accepted
+normal-operation heartbeat requests one every five seconds. The actual accepted
 block timestamp stays the source of `head_block_time`. This refreshes client
 expiry anchors after idle periods. Empty blocks run onblock and consume history
 storage; their cadence is a local production policy, not a new validation rule.
 
 The interval is the node setting `empty_block_interval_ms` (default 5000, allowed
-500 to 60000, rounded up to whole 500 ms slots; a value outside the range stops the
-node at start with a config error). It also sets how fast an idle chain grows, and
+500 to 60000, rounded up to whole 500 ms slots). It sets both the builder's limit
+and the producer's heartbeat, so 500 gives an empty block about every 500 ms on an
+idle chain. (Until December 2026 the heartbeat was a fixed five seconds and the
+setting only limited the builder, so a shorter value had no visible effect; Paul
+found this on the rehearsal nodes.) A value outside the range, like an
+unrecognised `log_level`, does **not** stop the node: it logs `INVALID CHAIN
+CONFIG: ...` at error level naming the value and runs at the default. That is a
+deliberate choice. A VM that refuses to initialize while MetalGo is up stalls the
+chain, and a wrong cadence or log level is not worth that; grep the log for
+`INVALID CHAIN CONFIG` after changing either setting. It also sets how fast an idle chain grows, and
 so how long a validator can be down before it is far enough behind to state-sync:
 `state_sync_min_blocks_behind` (1024) times the interval, which is about 85 minutes
 at the default. Raise the interval to lengthen that window; clients then see head

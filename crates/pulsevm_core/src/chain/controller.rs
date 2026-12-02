@@ -1643,6 +1643,17 @@ impl Controller {
             .is_none_or(|config| config.state_sync_enabled)
     }
 
+    /// How often the producer's heartbeat asks for an empty block: the
+    /// configured `empty_block_interval_ms` rounded up to whole slots, so a
+    /// heartbeat never lands a slot short of what the builder requires.
+    pub fn empty_block_interval(&self) -> std::time::Duration {
+        let slots = self
+            .node_config
+            .as_ref()
+            .map_or(10, |config| config.empty_block_interval_slots());
+        std::time::Duration::from_millis(u64::from(slots) * 500)
+    }
+
     pub fn block_production_enabled(&self) -> bool {
         self.node_config
             .as_ref()
@@ -1701,9 +1712,14 @@ impl Controller {
             ChainError::ParseError(format!("failed to parse node config JSON: {e}"))
         })?);
         let node_config = self.node_config.as_ref().unwrap();
-        node_config
-            .validate_empty_block_interval()
-            .map_err(ChainError::ParseError)?;
+        if let Err(reason) = node_config.empty_block_interval_ms() {
+            // Deliberately not a startup failure: under MetalGo a VM that
+            // refuses to initialize stalls the chain, and this is only a cadence.
+            error!(
+                "INVALID CHAIN CONFIG: {reason}; ignoring it and using the default of {} ms. Fix the setting.",
+                u64::from(node_config.empty_block_interval_slots()) * 500
+            );
+        }
         if node_config.history_provider
             && (node_config.state_sync_enabled
                 || node_config.block_production_enabled
@@ -5588,10 +5604,18 @@ impl Controller {
             })?;
             // The structure check above cannot see a few bytes changed inside a
             // row: it still decodes. The checksum recorded at append can.
-            log.verify_checksum(height, &bytes).map_err(|_| {
-                ChainError::DatabaseError(format!(
+            // A damaged sidecar is refused too rather than skipped: skipping
+            // would quietly run without the protection. It is not rebuilt here
+            // because nothing independent of the sidecar can vouch for these
+            // payloads, so a rebuild would bless whatever damage the log has.
+            log.verify_checksum(height, &bytes).map_err(|error| match error {
+                ShLogError::SidecarDamaged { .. } => ChainError::DatabaseError(format!(
+                    "{error} (found while checking block {height}). To start without the old records, stop the node, delete {} and start again: new entries are checksummed from then on, entries already in the log are not",
+                    log.sums_path().display()
+                )),
+                _ => ChainError::DatabaseError(format!(
                     "chain state log entry at block {height} is damaged: its payload does not match the checksum recorded when it was written"
-                ))
+                )),
             })?;
         }
         Ok(())
@@ -9663,17 +9687,38 @@ mod tests {
         Ok(())
     }
 
+    // Refusing to start here used to stall the whole chain under MetalGo.
     #[test]
-    fn an_out_of_range_empty_block_interval_refuses_to_start() {
+    fn an_out_of_range_empty_block_interval_starts_at_the_default() -> Result<(), ChainError> {
         for ms in [0u64, 100, 3_600_000] {
-            let error = init_test_controller_with_config(json!({"empty_block_interval_ms": ms}))
-                .err()
-                .expect("must refuse");
-            assert!(
-                error.to_string().contains("empty_block_interval_ms"),
-                "{error}"
+            let (controller, _key, _chain_id, _temp) =
+                init_test_controller_with_config(json!({"empty_block_interval_ms": ms}))?;
+            assert_eq!(
+                controller.empty_block_interval(),
+                std::time::Duration::from_secs(5)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn the_heartbeat_interval_follows_the_configured_empty_block_interval() -> Result<(), ChainError>
+    {
+        for (ms, expected) in [
+            (500u64, 500u64),
+            (750, 1_000),
+            (5_000, 5_000),
+            (60_000, 60_000),
+        ] {
+            let (controller, _key, _chain_id, _temp) =
+                init_test_controller_with_config(json!({"empty_block_interval_ms": ms}))?;
+            assert_eq!(
+                controller.empty_block_interval(),
+                std::time::Duration::from_millis(expected),
+                "{ms}"
+            );
+        }
+        Ok(())
     }
 
     // Rejecting a retained pending block undoes its state and restores the base.
@@ -11208,6 +11253,63 @@ mod tests {
         drop(controller);
         fs::remove_file(Path::new(chain.path()).join("chain_state_log.sums")).unwrap();
         chain.open()?;
+        Ok(())
+    }
+
+    // Rehearsal findings on the sidecar itself: three stray bytes turned the
+    // check off without a word, and one flipped byte refused a good log while
+    // blaming the log. Each must refuse naming the sidecar, leave the files as
+    // found, and start again once the sidecar is deleted as the message says.
+    #[tokio::test]
+    async fn a_damaged_checksum_sidecar_is_refused_as_sidecar_damage() -> Result<(), ChainError> {
+        type Damage = fn(&mut Vec<u8>);
+        let damages: [(&str, Damage); 3] = [
+            ("three stray bytes", |bytes| {
+                bytes.extend_from_slice(&[0xab; 3])
+            }),
+            ("one flipped byte", |bytes| {
+                let at = bytes.len() - 30;
+                bytes[at] ^= 0x01;
+            }),
+            ("truncated", |bytes| bytes.truncate(bytes.len() - 7)),
+        ];
+        for (what, damage) in damages {
+            let chain = CrashChain::new(json!({}))?;
+            let mut controller = chain.open()?;
+            for name in ["aa", "bb", "cc"] {
+                chain.accept(&mut controller, name).await?;
+            }
+            drop(controller);
+            let sums = Path::new(chain.path()).join("chain_state_log.sums");
+            let mut bytes = fs::read(&sums).unwrap();
+            damage(&mut bytes);
+            fs::write(&sums, bytes).unwrap();
+            let before = history_files(&chain);
+
+            let error = chain
+                .open()
+                .err()
+                .unwrap_or_else(|| panic!("{what}: a damaged sidecar must not be skipped"))
+                .to_string();
+
+            assert!(error.contains("chain_state_log.sums"), "{what}: {error}");
+            assert!(
+                error.contains("the log itself was not shown to be damaged"),
+                "{what}: {error}"
+            );
+            assert!(
+                !error.contains("chain state log entry at block"),
+                "{what}: the log must not be blamed: {error}"
+            );
+            assert!(error.contains("delete"), "{what}: {error}");
+            assert_eq!(history_files(&chain), before, "{what}: files untouched");
+
+            fs::remove_file(&sums).unwrap();
+            let mut controller = chain.open()?;
+            chain.accept(&mut controller, "dd").await?;
+            drop(controller);
+            chain.open()?;
+        }
         Ok(())
     }
 

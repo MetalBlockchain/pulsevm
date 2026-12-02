@@ -398,6 +398,16 @@ mod engine_event_tests {
     }
 }
 
+/// The chain config's `log_level`, or none (so the default applies) when it is
+/// not a level. Refusing to initialize instead would stall the chain under
+/// MetalGo over a logging typo, so the bad value is logged loudly and ignored.
+fn configured_log_level(node_config: &NodeConfig) -> Option<spdlog::LevelFilter> {
+    node_config.log_level().unwrap_or_else(|error| {
+        spdlog::error!("INVALID CHAIN CONFIG: {error}; ignoring it and using the default level. Fix the setting.");
+        None
+    })
+}
+
 /// The level to run at once the chain config is read: the config's `log_level`
 /// when it sets one, else `PULSEVM_LOG_LEVEL`, else info.
 fn resolve_log_level(
@@ -891,7 +901,7 @@ impl Vm for VirtualMachine {
         let node_config = NodeConfig::from_bytes(&config_bytes)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         spdlog::default_logger().set_level_filter(resolve_log_level(
-            node_config.log_level,
+            configured_log_level(&node_config),
             std::env::var("PULSEVM_LOG_LEVEL").ok().as_deref(),
         ));
         let summaries_dir = std::path::Path::new(&db_path).join("summaries");
@@ -957,6 +967,7 @@ impl Vm for VirtualMachine {
         let block_timer = self.block_timer.clone();
         let mut block_timer = block_timer.write().await;
         block_timer.production_enabled = controller.block_production_enabled();
+        block_timer.heartbeat_interval = controller.empty_block_interval();
         block_timer.start(server_addr.clone()).await;
 
         let last_accepted_block_id = controller.last_accepted_block().id().map_err(|e| {
@@ -2122,6 +2133,49 @@ async fn initialize_applies_the_chain_config_log_level() -> Result<(), Box<dyn s
         let logger = spdlog::default_logger();
         assert_eq!(logger.should_log(spdlog::Level::Debug), level.is_some());
         assert!(logger.should_log(spdlog::Level::Info));
+    }
+    Ok(())
+}
+
+// A bad `log_level` or `empty_block_interval_ms` used to fail initialize, and a
+// VM that will not initialize under a running MetalGo stalls the chain. Both
+// now start the node at the default.
+#[cfg(test)]
+#[tokio::test]
+async fn initialize_falls_back_to_defaults_for_invalid_settings()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (key, value) in [
+        ("log_level", serde_json::json!("verbose")),
+        ("log_level", serde_json::json!(7)),
+        ("empty_block_interval_ms", serde_json::json!(0)),
+        ("empty_block_interval_ms", serde_json::json!(3_600_000)),
+        ("empty_block_interval_ms", serde_json::json!("fast")),
+    ] {
+        let mut config = serde_json::json!({
+            "producer_name": "pulse",
+            "producer_key": pulsevm_core::crypto::PrivateKey::random().to_string(),
+            "db_size": 64 * 1024 * 1024,
+        });
+        config[key] = value.clone();
+        let dir = tempfile::tempdir()?;
+        let vm = VirtualMachine::new("127.0.0.1:1234".parse()?)?;
+        vm.initialize(Request::new(vm::InitializeRequest {
+            chain_id: vec![0; 32],
+            chain_data_dir: dir.path().display().to_string(),
+            config_bytes: serde_json::to_vec(&config)?,
+            genesis_bytes: include_bytes!("../../../genesis.json").to_vec(),
+            ..Default::default()
+        }))
+        .await
+        .map_err(|status| format!("{key}={value} refused start: {status}"))?;
+        let logger = spdlog::default_logger();
+        assert!(logger.should_log(spdlog::Level::Info), "{key}={value}");
+        assert!(!logger.should_log(spdlog::Level::Debug), "{key}={value}");
+        assert_eq!(
+            vm.block_timer.read().await.heartbeat_interval,
+            std::time::Duration::from_secs(5),
+            "{key}={value}"
+        );
     }
     Ok(())
 }

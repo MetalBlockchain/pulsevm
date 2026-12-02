@@ -63,6 +63,36 @@ Notes on individual routes:
   PulseVM runs a transaction only when its block is built, `processed` has no
   receipt and no action traces: poll `get_transaction_status`. `retry_trx` is
   accepted and ignored.
+- **cleos (Leap 5.0.3) prints `failed transaction` for a push that was
+  admitted.** cleos's `print_result` starts from `status = "failed"` and only
+  replaces it with `processed.receipt.status` when `receipt` is an object
+  ([main.cpp L665-L711](https://github.com/AntelopeIO/leap/blob/v5.0.3/programs/cleos/main.cpp#L665-L711)).
+  PulseVM sends `receipt: null` because at admission nothing has run, so cleos
+  prints `failed transaction: <id>  <unknown> bytes  <unknown> us` and no
+  exception. The exit code is still 0: `get_return_code` only fails when
+  `processed.except` is an object
+  ([L639-L663](https://github.com/AntelopeIO/leap/blob/v5.0.3/programs/cleos/main.cpp#L639-L663)).
+  There is no honest receipt to send instead. Any receipt object makes cleos
+  print its `status`, the action traces and "transaction executed locally,
+  but may not be confirmed by the network yet", and it also reads
+  `net_usage_words` and `cpu_usage_us`; none of that exists before the block
+  is built, and an invented `executed` receipt would tell an operator a
+  transaction ran that may still fail or expire. So the answer is unchanged.
+  To check a push from cleos, use `cleos -j` (prints the JSON response, exit
+  code from `processed.except`) or `--use-old-send-rpc` / `--use-old-rpc`
+  (PulseVM's `send_transaction` / `push_transaction` answer
+  `{transaction_id, status}` with no `processed`, which cleos prints as JSON),
+  and confirm with `get_transaction_status`.
+- `get_transaction_status` answers `{tx_id, status, block_num, error}` with
+  `status` one of `admitted`, `included`, `execution_failed`, `expired` or
+  `unknown`, as known to this node. `expired` is final: it is reported only
+  after this node has accepted a block stamped at or after the transaction's
+  expiration that did not include it, since no later block may (validation
+  allows a block stamped T only for expirations at or after T). It is not
+  decided by wall clock, so a transaction past its expiration reads `admitted`
+  while a block stamped before it could still be accepted, and a client that
+  re-signs on `expired` cannot pay twice. Details in
+  [mempool admission](mempool-admission.md#submission-and-execution-status).
 - `push_transactions` takes an array and answers 202 with one entry per
   transaction; a failed one has an all-zero id and the failure as text in
   `processed.error`. An empty array answers `[]` (nodeos 5.0.3 fails with a
@@ -97,6 +127,9 @@ failure and a body `code` equal to it:
 | Body that does not parse into the route's parameters | 400 | `invalid_http_request` (3200006) |
 | Unknown account (`get_account`, `get_abi`, `get_raw_abi`, `get_code_hash`, a token or table contract) | 400 | `account_query_exception` (3060002) |
 | Block not held by this node (below the first block it has, or in the future) | 400 | `unknown_block_exception` (3100002) |
+| `get_block`, `get_block_header`, `get_raw_block`: `block_num_or_id` that is a number past 2^32, or hex shorter than a block id | 400 | `unknown_block_exception` (3100002) |
+| `get_block`, `get_block_header`, `get_raw_block`: `block_num_or_id` that is empty, longer than 64 characters, or neither a number nor hex | 500 | `block_id_type_exception` (3010008) |
+| `get_block_info` with a `block_num` that is not a number (a block id, say) | 400 | `invalid_http_request` (3200006) |
 | Keys do not satisfy the declared authorization | 401 | `unsatisfied_authorization` (3090003) |
 | Transaction expired | 500 | `expired_tx_exception` (3040005) |
 | Expiration too far ahead | 500 | `tx_exp_too_far_exception` (3040006) |
@@ -141,6 +174,11 @@ information at that point, so a string field whose whole value is a valid
 `float128`, `sha256` and `ripemd160` are stored by the database but have no
 range reader yet, so they answer `contract_table_query_exception` with
 "Unsupported secondary index type".
+
+A `float128` field in a row decoded with `json: true` is printed as nodeos
+prints it: `"0x"` and the 16 bytes in memory (little-endian) order, lowercase,
+so `1.0` is `"0x0000000000000000000000000000ff3f"` (fc's `to_variant` for
+`float128_t` in Leap 5.0.3's `database_utils.hpp`). It used to answer a 500.
 
 ## Browser clients
 

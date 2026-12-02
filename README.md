@@ -64,7 +64,11 @@ waiting for the next block, add `"log_level": "debug"` to the existing JSON
 object in `<chain-config-dir>/<blockchainID>/config.json` and restart the
 node. MetalGo's default chain config directory is `~/.metalgo/configs/chains`.
 Accepted values are `trace`, `debug`, `info`, `warn`, `error`, `critical`, and
-`off`. Each severity includes higher-severity messages.
+`off`. Each severity includes higher-severity messages. Any other value does not
+stop the node: it logs `INVALID CHAIN CONFIG: invalid log_level ...` at error
+level and runs at the default (`PULSEVM_LOG_LEVEL` when set, otherwise `info`).
+That is deliberate: a VM that refuses to initialize under a running MetalGo
+stalls the chain, which is too high a price for a logging typo.
 
 ## Run a local network
 

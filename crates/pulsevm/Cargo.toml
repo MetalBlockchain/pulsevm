@@ -40,6 +40,8 @@ nightly = ["pulsevm_core/nightly"]
 [dev-dependencies]
 criterion = { version = "0.8.2", features = ["async_tokio"] }
 tempfile = "3"
+# Paused time, so heartbeat cadence is asserted exactly instead of by sleeping.
+tokio = { version = "1", features = ["test-util"] }
 
 [[bench]]
 name = "admission_contention"

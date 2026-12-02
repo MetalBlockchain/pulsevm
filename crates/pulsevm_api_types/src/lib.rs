@@ -144,6 +144,8 @@ pub enum TransactionStatus {
     Admitted,
     Included,
     ExecutionFailed,
+    /// Final: the node has accepted a block stamped at or after the expiration
+    /// without it, so no later block may include it and re-signing is safe.
     Expired,
 }
 

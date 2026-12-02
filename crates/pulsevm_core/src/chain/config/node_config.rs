@@ -1,10 +1,7 @@
 use std::str::FromStr;
 
 use pulsevm_name::Name;
-use serde::{
-    Deserialize,
-    Deserializer,
-};
+use serde::Deserialize;
 use spdlog::{
     Level,
     LevelFilter,
@@ -18,14 +15,16 @@ use crate::{
 #[derive(Debug, Clone, Deserialize)]
 pub struct NodeConfig {
     /// Minimum severity emitted by the PulseVM plugin: `trace`, `debug`, `info`,
-    /// `warn`, `error`, `critical` or `off`. A value that is not one of these is
-    /// rejected when the config is read. Absent, the level is `PULSEVM_LOG_LEVEL`
-    /// if the binary was launched with it, otherwise info. It is a setting here
-    /// because a host such as MetalGo starts the plugin with a minimal
-    /// environment of its own. At debug the controller also hashes all state
-    /// after every block to print it.
-    #[serde(default, deserialize_with = "deserialize_log_level")]
-    pub log_level: Option<LevelFilter>,
+    /// `warn`, `error`, `critical` or `off`. Absent, the level is
+    /// `PULSEVM_LOG_LEVEL` if the binary was launched with it, otherwise info.
+    /// It is a setting here because a host such as MetalGo starts the plugin
+    /// with a minimal environment of its own. At debug the controller also
+    /// hashes all state after every block to print it. Read it through
+    /// `log_level()`: a value that is not a level is kept here so it can be
+    /// named in the error, not refused at parse time, because refusing to start
+    /// under a running MetalGo stalls the chain over a logging typo.
+    #[serde(default, rename = "log_level")]
+    log_level_setting: Option<serde_json::Value>,
     // Root account used by the native system contract.  PulseVM defaults to
     // `pulse`; XPR/Antelope state imports set this to `eosio`.
     #[serde(default = "default_system_account")]
@@ -124,9 +123,12 @@ pub struct NodeConfig {
     /// an idle chain, but it also sets how fast an idle chain grows: a validator
     /// that is down for 1024 times this interval is far enough behind to
     /// state-sync (a snapshot install that drops its block history). Rounded up
-    /// to whole 500 ms slots; must be between 500 and 60000.
-    #[serde(default = "default_empty_block_interval_ms")]
-    pub empty_block_interval_ms: u64,
+    /// to whole 500 ms slots; must be an integer between 500 and 60000. The
+    /// producer's heartbeat timer runs at this interval. Read it through
+    /// `empty_block_interval_ms()`: like `log_level`, a bad value is kept so it
+    /// can be named in an error and replaced by the default, not refused.
+    #[serde(default, rename = "empty_block_interval_ms")]
+    empty_block_interval_setting: Option<serde_json::Value>,
 
     /// Whether this node may install remote state summaries. History providers
     /// must disable this: snapshot installation rebases the block and SHiP logs,
@@ -185,23 +187,69 @@ fn default_empty_block_interval_ms() -> u64 {
     5_000
 }
 
+/// Longest setting text echoed back in the error for an invalid one. The config
+/// also carries the producer key, so a value pasted into the wrong field must
+/// not end up whole in the log.
+const MAX_ECHOED_SETTING_CHARS: usize = 16;
+
+fn echo_setting(value: &serde_json::Value) -> String {
+    let mut shown = value.to_string();
+    if shown.chars().count() > MAX_ECHOED_SETTING_CHARS {
+        shown = shown.chars().take(MAX_ECHOED_SETTING_CHARS).collect();
+        shown.push('…');
+    }
+    shown
+}
+
 impl NodeConfig {
-    /// Refuse an empty-block interval outside the range the block timer can
-    /// honour: below one slot it is meaningless, and far above a minute clients
-    /// see head time stall.
-    pub fn validate_empty_block_interval(&self) -> Result<(), String> {
-        let ms = self.empty_block_interval_ms;
-        if (MIN_EMPTY_BLOCK_INTERVAL_MS..=MAX_EMPTY_BLOCK_INTERVAL_MS).contains(&ms) {
-            return Ok(());
+    /// The configured empty-block interval, the default when unset, or an
+    /// error naming the value when it is not an integer in range: below one
+    /// slot it is meaningless, and far above a minute clients see head time
+    /// stall. Callers log the error and carry on at the default, because a
+    /// node refusing to start under a running MetalGo stalls the whole chain,
+    /// a far worse outcome for a mistyped tuning knob than the default cadence.
+    pub fn empty_block_interval_ms(&self) -> Result<u64, String> {
+        let value = match &self.empty_block_interval_setting {
+            None | Some(serde_json::Value::Null) => return Ok(default_empty_block_interval_ms()),
+            Some(value) => value,
+        };
+        match value.as_u64() {
+            Some(ms)
+                if (MIN_EMPTY_BLOCK_INTERVAL_MS..=MAX_EMPTY_BLOCK_INTERVAL_MS).contains(&ms) =>
+            {
+                Ok(ms)
+            }
+            _ => Err(format!(
+                "empty_block_interval_ms must be an integer between {MIN_EMPTY_BLOCK_INTERVAL_MS} and {MAX_EMPTY_BLOCK_INTERVAL_MS}, got {}",
+                echo_setting(value)
+            )),
         }
-        Err(format!(
-            "empty_block_interval_ms must be between {MIN_EMPTY_BLOCK_INTERVAL_MS} and {MAX_EMPTY_BLOCK_INTERVAL_MS}, got {ms}"
-        ))
     }
 
-    /// The empty-block interval in 500 ms slots, rounded up.
+    /// The empty-block interval in 500 ms slots, rounded up; the default when
+    /// the setting is invalid.
     pub fn empty_block_interval_slots(&self) -> u32 {
-        self.empty_block_interval_ms.div_ceil(500) as u32
+        self.empty_block_interval_ms()
+            .unwrap_or_else(|_| default_empty_block_interval_ms())
+            .div_ceil(500) as u32
+    }
+
+    /// The configured log level, `Ok(None)` when unset, or an error naming the
+    /// value when it is not a level.
+    pub fn log_level(&self) -> Result<Option<LevelFilter>, String> {
+        let value = match &self.log_level_setting {
+            None | Some(serde_json::Value::Null) => return Ok(None),
+            Some(value) => value,
+        };
+        if let Some(text) = value.as_str()
+            && let Some(level) = parse_log_level(text)
+        {
+            return Ok(Some(level));
+        }
+        Err(format!(
+            "invalid log_level {}: expected trace, debug, info, warn, error, critical, or off",
+            echo_setting(value)
+        ))
     }
 }
 
@@ -224,24 +272,15 @@ impl NodeConfig {
     }
 }
 
-fn deserialize_log_level<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<LevelFilter>, D::Error> {
-    let Some(value) = Option::<String>::deserialize(deserializer)? else {
-        return Ok(None);
-    };
+fn parse_log_level(value: &str) -> Option<LevelFilter> {
     let value = value.trim();
     if value.eq_ignore_ascii_case("off") {
-        return Ok(Some(LevelFilter::Off));
+        return Some(LevelFilter::Off);
     }
     value
         .parse::<Level>()
-        .map(|level| Some(LevelFilter::MoreSevereEqual(level)))
-        .map_err(|_| {
-            serde::de::Error::custom(
-                "invalid log_level: expected trace, debug, info, warn, error, critical, or off",
-            )
-        })
+        .ok()
+        .map(LevelFilter::MoreSevereEqual)
 }
 
 fn default_db_size() -> u64 {
@@ -285,9 +324,9 @@ mod tests {
         );
         assert_eq!(cfg.state_root_log_every, 0);
         assert_eq!(cfg.dead_chain_shutdown_after_secs, 0);
-        assert_eq!(cfg.log_level, None);
+        assert_eq!(cfg.log_level(), Ok(None));
         assert_eq!(cfg.state_sync_min_blocks_behind, 1024);
-        assert_eq!(cfg.empty_block_interval_ms, 5000);
+        assert_eq!(cfg.empty_block_interval_ms(), Ok(5000));
         assert_eq!(cfg.empty_block_interval_slots(), 10);
         assert!(cfg.state_sync_enabled);
         assert_eq!(cfg.state_summary_interval, 4096);
@@ -342,8 +381,8 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.state_root_log_every, 1);
         assert_eq!(
-            cfg.log_level,
-            Some(LevelFilter::MoreSevereEqual(Level::Debug))
+            cfg.log_level(),
+            Ok(Some(LevelFilter::MoreSevereEqual(Level::Debug)))
         );
     }
 
@@ -357,7 +396,7 @@ mod tests {
     }
 
     #[test]
-    fn log_level_accepts_severities_and_off_and_rejects_typos() {
+    fn log_level_accepts_severities_and_off_and_names_a_typo_without_refusing_the_config() {
         let mut config = serde_json::json!({
             "producer_name": "pulse",
             "producer_key": PrivateKey::random().to_string(),
@@ -369,12 +408,24 @@ mod tests {
         ] {
             config["log_level"] = value.into();
             let parsed = NodeConfig::from_bytes(&serde_json::to_vec(&config).unwrap()).unwrap();
-            assert_eq!(parsed.log_level, Some(expected));
+            assert_eq!(parsed.log_level(), Ok(Some(expected)));
         }
+        // A typo must not stop the config from parsing: the node falls back to
+        // the default level and says why.
         config["log_level"] = "verbose".into();
-        let error = NodeConfig::from_bytes(&serde_json::to_vec(&config).unwrap()).unwrap_err();
-        assert!(error.to_string().contains("invalid log_level"));
-        assert!(!error.to_string().contains("producer_key"));
+        let parsed = NodeConfig::from_bytes(&serde_json::to_vec(&config).unwrap()).unwrap();
+        let error = parsed.log_level().unwrap_err();
+        assert!(error.contains("invalid log_level \"verbose\""), "{error}");
+        config["log_level"] = 3.into();
+        let parsed = NodeConfig::from_bytes(&serde_json::to_vec(&config).unwrap()).unwrap();
+        assert!(parsed.log_level().unwrap_err().contains("log_level 3"));
+        // A key pasted into the wrong field is cut short, not logged whole.
+        let key = PrivateKey::random().to_string();
+        config["log_level"] = key.clone().into();
+        let parsed = NodeConfig::from_bytes(&serde_json::to_vec(&config).unwrap()).unwrap();
+        let error = parsed.log_level().unwrap_err();
+        assert!(!error.contains(&key), "{error}");
+        assert!(!error.contains(&key[..MAX_ECHOED_SETTING_CHARS]), "{error}");
     }
 
     #[test]
@@ -397,20 +448,48 @@ mod tests {
 
     #[test]
     fn empty_block_interval_is_configurable_and_range_checked() {
-        let parse = |ms: u64| -> NodeConfig {
-            serde_json::from_str(&format!(
-                r#"{{"producer_name":"pulse","block_production_enabled":false,"empty_block_interval_ms":{ms}}}"#
-            ))
+        let parse = |ms: serde_json::Value| -> NodeConfig {
+            serde_json::from_value(serde_json::json!({
+                "producer_name": "pulse",
+                "block_production_enabled": false,
+                "empty_block_interval_ms": ms,
+            }))
             .unwrap()
         };
-        assert_eq!(parse(15_000).empty_block_interval_slots(), 30);
-        assert_eq!(parse(750).empty_block_interval_slots(), 2, "rounds up");
-        for ok in [500, 5_000, 60_000] {
-            assert!(parse(ok).validate_empty_block_interval().is_ok(), "{ok}");
+        assert_eq!(parse(15_000.into()).empty_block_interval_slots(), 30);
+        assert_eq!(
+            parse(750.into()).empty_block_interval_slots(),
+            2,
+            "rounds up"
+        );
+        for ok in [500u64, 5_000, 60_000] {
+            assert_eq!(parse(ok.into()).empty_block_interval_ms(), Ok(ok));
         }
-        for bad in [0, 499, 60_001] {
-            let error = parse(bad).validate_empty_block_interval().unwrap_err();
+    }
+
+    // Out of range, or not an integer at all: the config still parses (a VM
+    // that refuses to start under MetalGo stalls the chain), the error names
+    // the value, and the interval in use is the default.
+    #[test]
+    fn an_invalid_empty_block_interval_is_named_and_replaced_by_the_default() {
+        for (bad, shown) in [
+            (serde_json::json!(0), "got 0"),
+            (serde_json::json!(499), "got 499"),
+            (serde_json::json!(60_001), "got 60001"),
+            (serde_json::json!(-1), "got -1"),
+            (serde_json::json!(1.5), "got 1.5"),
+            (serde_json::json!("fast"), "got \"fast\""),
+        ] {
+            let config: NodeConfig = serde_json::from_value(serde_json::json!({
+                "producer_name": "pulse",
+                "block_production_enabled": false,
+                "empty_block_interval_ms": bad,
+            }))
+            .unwrap();
+            let error = config.empty_block_interval_ms().unwrap_err();
             assert!(error.contains("empty_block_interval_ms"), "{error}");
+            assert!(error.contains(shown), "{error}");
+            assert_eq!(config.empty_block_interval_slots(), 10);
         }
     }
 }

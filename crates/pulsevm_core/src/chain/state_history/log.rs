@@ -41,7 +41,17 @@ pub enum ShLogError {
     Corrupt(u64),
     MissedBlock(String),
     NotFound(u32),
-    BadMagic { at: u64, found: u64, expect: u64 },
+    BadMagic {
+        at: u64,
+        found: u64,
+        expect: u64,
+    },
+    /// The checksum sidecar, not the log, failed a check. Kept apart from
+    /// `Corrupt` so an operator is not sent after a log that may be fine.
+    SidecarDamaged {
+        path: PathBuf,
+        reason: String,
+    },
 }
 
 impl fmt::Display for ShLogError {
@@ -54,6 +64,11 @@ impl fmt::Display for ShLogError {
             ShLogError::BadMagic { at, found, expect } => write!(
                 f,
                 "bad magic at offset {at}: found {found:#x}, expected {expect:#x}"
+            ),
+            ShLogError::SidecarDamaged { path, reason } => write!(
+                f,
+                "checksum sidecar {} is damaged ({reason}); the log itself was not shown to be damaged",
+                path.display()
             ),
         }
     }
@@ -180,8 +195,15 @@ fn tmp_path(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// One checksum record: block (4) + position (8) + payload size (8) + SHA-256 (32).
-const CHECKSUM_RECORD_SIZE: u64 = 4 + 8 + 8 + 32;
+/// First bytes of a checksum sidecar. Without it a sidecar from the earlier
+/// header-less format, or one whose start was overwritten, would be read as
+/// records and silently match nothing.
+const CHECKSUM_HEADER: &[u8; 8] = b"PVSHSUM2";
+/// One checksum record: block (4) + position (8) + payload size (8) + SHA-256 of
+/// the payload (32) + the first 8 bytes of SHA-256 over those 52 bytes. The last
+/// field is what lets a damaged record be told apart from a damaged log entry.
+const CHECKSUM_BODY_SIZE: usize = 4 + 8 + 8 + 32;
+const CHECKSUM_RECORD_SIZE: u64 = CHECKSUM_BODY_SIZE as u64 + 8;
 /// How many of the newest checksum records `verify_checksum` reads. Startup
 /// verifies the last few entries; the margin covers the stale records left by
 /// rolled-back appends.
@@ -840,16 +862,32 @@ impl StateHistoryLog {
             Digest as _,
             Sha256,
         };
-        let mut record = Vec::with_capacity(CHECKSUM_RECORD_SIZE as usize);
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.sums_path)?;
+        let mut record = Vec::with_capacity(CHECKSUM_HEADER.len() + CHECKSUM_RECORD_SIZE as usize);
+        // Header and first record go out in one write, so a kill between the
+        // two cannot leave a headerless file. An empty file left by a kill
+        // between create and write is treated as having no records.
+        if file.metadata()?.len() == 0 {
+            record.extend_from_slice(CHECKSUM_HEADER);
+        }
+        let body_start = record.len();
         record.extend_from_slice(&block_num.to_le_bytes());
         record.extend_from_slice(&pos.to_le_bytes());
         record.extend_from_slice(&(payload.len() as u64).to_le_bytes());
         record.extend_from_slice(&Sha256::digest(payload));
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.sums_path)?
-            .write_all(&record)
+        let check = Sha256::digest(&record[body_start..]);
+        record.extend_from_slice(&check[..8]);
+        file.write_all(&record)
+    }
+
+    fn sidecar_damaged(&self, reason: String) -> ShLogError {
+        ShLogError::SidecarDamaged {
+            path: self.sums_path.clone(),
+            reason,
+        }
     }
 
     /// Check `payload` (as read back for `block_num`) against the checksum
@@ -857,6 +895,10 @@ impl StateHistoryLog {
     /// checksum was recorded for this entry (a log written before checksums, or
     /// a block whose record did not survive a crash): absence is not damage.
     /// Only the newest records are consulted, so this is for the tail of the log.
+    ///
+    /// A sidecar that is not a header plus whole, self-consistent records is
+    /// `SidecarDamaged`, never a pass: once the record grid is off, every later
+    /// lookup would miss and the check would turn itself off without a word.
     pub(crate) fn verify_checksum(&self, block_num: u32, payload: &[u8]) -> Result<(), ShLogError> {
         use sha2::{
             Digest as _,
@@ -875,13 +917,47 @@ impl StateHistoryLog {
             Err(error) => return Err(error.into()),
         };
         let len = file.metadata()?.len();
-        let whole_records = len / CHECKSUM_RECORD_SIZE;
+        if len == 0 {
+            return Ok(());
+        }
+        let header_len = CHECKSUM_HEADER.len() as u64;
+        let mut header = [0u8; 8];
+        let header_ok = len >= header_len && {
+            file.read_exact(&mut header)?;
+            &header == CHECKSUM_HEADER
+        };
+        if !header_ok {
+            return Err(self.sidecar_damaged(
+                "it does not start with the expected format header: it was damaged, or written by an earlier build".into(),
+            ));
+        }
+        let records_len = len - header_len;
+        if records_len % CHECKSUM_RECORD_SIZE != 0 {
+            return Err(self.sidecar_damaged(format!(
+                "its length {len} is not the header plus a whole number of {CHECKSUM_RECORD_SIZE}-byte records"
+            )));
+        }
+        let whole_records = records_len / CHECKSUM_RECORD_SIZE;
         let window = whole_records.min(CHECKSUM_WINDOW_RECORDS);
-        file.seek(SeekFrom::Start(
-            (whole_records - window) * CHECKSUM_RECORD_SIZE,
-        ))?;
+        let window_start = header_len + (whole_records - window) * CHECKSUM_RECORD_SIZE;
+        file.seek(SeekFrom::Start(window_start))?;
         let mut bytes = vec![0u8; (window * CHECKSUM_RECORD_SIZE) as usize];
         file.read_exact(&mut bytes)?;
+        // Every record in the window is checked before any is trusted: a
+        // damaged block or size field would otherwise just fail to match and
+        // read as "no record", which is a pass.
+        for (i, record) in bytes
+            .chunks_exact(CHECKSUM_RECORD_SIZE as usize)
+            .enumerate()
+        {
+            let (body, check) = record.split_at(CHECKSUM_BODY_SIZE);
+            if Sha256::digest(body)[..8] != *check {
+                return Err(self.sidecar_damaged(format!(
+                    "the record at byte {} fails its own check",
+                    window_start + i as u64 * CHECKSUM_RECORD_SIZE
+                )));
+            }
+        }
         let size = payload.len() as u64;
         for record in bytes.chunks_exact(CHECKSUM_RECORD_SIZE as usize).rev() {
             let same_entry = u32::from_le_bytes(record[0..4].try_into().unwrap()) == block_num
@@ -896,6 +972,10 @@ impl StateHistoryLog {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn sums_path(&self) -> &Path {
+        &self.sums_path
     }
 
     /// Flush and make the complete log/index prefix durable. The log is synced
@@ -2366,5 +2446,118 @@ mod tests {
         log.append(make_id(2, 1), &[9u8; 40]).unwrap();
         assert!(log.verify_checksum(2, &[9u8; 40]).is_ok());
         assert!(log.verify_checksum(2, &[2u8; 40]).is_err());
+    }
+
+    fn two_entries_with_sidecar(tag: &str) -> (TestDir, StateHistoryLog, PathBuf) {
+        let dir = TestDir::new(tag);
+        let log = StateHistoryLog::open_with_magic(dir.path(), "x", 7).unwrap();
+        log.append(make_id(1, 1), &[1u8; 40]).unwrap();
+        log.append(make_id(2, 1), &[2u8; 40]).unwrap();
+        let sums = dir.path().join("x.sums");
+        (dir, log, sums)
+    }
+
+    fn assert_sidecar_blamed(result: Result<(), ShLogError>, what: &str) {
+        match result {
+            Err(error @ ShLogError::SidecarDamaged { .. }) => {
+                let text = error.to_string();
+                assert!(text.contains("x.sums"), "{what}: {text}");
+                assert!(text.contains("not shown to be damaged"), "{what}: {text}");
+            }
+            other => panic!("{what}: expected sidecar damage, got {other:?}"),
+        }
+    }
+
+    // Rehearsal finding: three stray bytes on the end of the sidecar threw every
+    // record written after them off the record grid, so no later entry ever
+    // found its record and the check quietly stopped checking anything.
+    #[test]
+    fn three_stray_bytes_on_the_sidecar_are_sidecar_damage_not_silence() {
+        let (_dir, log, sums) = two_entries_with_sidecar("sums_stray");
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&sums)
+            .unwrap()
+            .write_all(&[0xab; 3])
+            .unwrap();
+        log.append(make_id(3, 1), &[3u8; 40]).unwrap();
+        let mut damaged = [3u8; 40];
+        damaged[0] ^= 1;
+
+        assert_sidecar_blamed(log.verify_checksum(3, &damaged), "damaged payload");
+        assert_sidecar_blamed(log.verify_checksum(3, &[3u8; 40]), "good payload");
+        assert_sidecar_blamed(log.verify_checksum(1, &[1u8; 40]), "older entry");
+    }
+
+    // Rehearsal finding: one flipped byte in the sidecar refused a good log with
+    // a message blaming the log. Wherever the byte lands, the record must fail
+    // its own check and the sidecar must take the blame.
+    #[test]
+    fn one_flipped_byte_in_the_sidecar_blames_the_sidecar_and_not_the_log() {
+        let len = {
+            let (_dir, _log, sums) = two_entries_with_sidecar("sums_len");
+            std::fs::metadata(sums).unwrap().len()
+        };
+        let last_record = len - CHECKSUM_RECORD_SIZE;
+        for at in [
+            0,                                      // format header
+            last_record,                            // block number
+            last_record + 6,                        // position
+            last_record + 14,                       // size
+            last_record + 30,                       // payload digest
+            last_record + CHECKSUM_RECORD_SIZE - 1, // the record's own check
+        ] {
+            let (dir, log, sums) = two_entries_with_sidecar("sums_flip");
+            let mut bytes = std::fs::read(&sums).unwrap();
+            bytes[at as usize] ^= 0x01;
+            std::fs::write(&sums, bytes).unwrap();
+
+            assert_sidecar_blamed(log.verify_checksum(2, &[2u8; 40]), &format!("byte {at}"));
+            drop(dir);
+        }
+    }
+
+    #[test]
+    fn a_truncated_sidecar_is_sidecar_damage() {
+        let (_dir, log, sums) = two_entries_with_sidecar("sums_truncated");
+        let len = std::fs::metadata(&sums).unwrap().len();
+        for cut in [1, 10, CHECKSUM_RECORD_SIZE - 1] {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&sums)
+                .unwrap()
+                .set_len(len - cut)
+                .unwrap();
+            assert_sidecar_blamed(log.verify_checksum(2, &[2u8; 40]), &format!("cut {cut}"));
+        }
+        // Shorter than the format header.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&sums)
+            .unwrap()
+            .set_len(3)
+            .unwrap();
+        assert_sidecar_blamed(log.verify_checksum(2, &[2u8; 40]), "cut into header");
+    }
+
+    // A crash after the log append but before the sidecar write leaves the
+    // sidecar one whole record short (or, on the very first entry, empty).
+    // That is absence, not damage, and must keep starting.
+    #[test]
+    fn a_sidecar_missing_its_newest_records_is_not_damage() {
+        let (_dir, log, sums) = two_entries_with_sidecar("sums_short");
+        let len = std::fs::metadata(&sums).unwrap().len();
+        let file = std::fs::OpenOptions::new().write(true).open(&sums).unwrap();
+        file.set_len(len - CHECKSUM_RECORD_SIZE).unwrap();
+        assert!(log.verify_checksum(2, &[2u8; 40]).is_ok());
+        assert!(log.verify_checksum(1, &[1u8; 40]).is_ok());
+        file.set_len(CHECKSUM_HEADER.len() as u64).unwrap();
+        assert!(log.verify_checksum(1, &[1u8; 40]).is_ok());
+        file.set_len(0).unwrap();
+        assert!(log.verify_checksum(1, &[1u8; 40]).is_ok());
+        // An empty sidecar gets its header back on the next append.
+        log.append(make_id(3, 1), &[3u8; 40]).unwrap();
+        assert!(log.verify_checksum(3, &[3u8; 40]).is_ok());
+        assert!(log.verify_checksum(3, &[4u8; 40]).is_err());
     }
 }
