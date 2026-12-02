@@ -315,6 +315,15 @@ it would let a bundle keep the pinned id and swap the initial key that seeds
 the new chain's producer schedule. A coordinator that publishes the override
 as the successor id is refused by the voter.
 
+**A pinned `chain_id` equal to the source is refused at signing, not at
+preflight.** The restore gate rejects a successor that signs under the source
+chain id. The voter's `--preflight` cannot detect this before H, because the
+genesis does not exist yet; it reports the check as not done. The voter refuses
+when it loads a genesis or platform id with that value, and again at the moment
+it would sign: it writes and delivers no confirmation and records the refusal
+durably. See `docs/xpr-cutover-operations.md`, "A successor signing id equal to
+the source: preflight cannot see it before H".
+
 **The conversion must be complete.** `xpr_import_check` refuses to write a
 migration checkpoint without the v2 deferred-transaction sidecar (with
 `source_chain_id`), because a sidecar-less conversion drops the

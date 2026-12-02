@@ -30,6 +30,21 @@ PROBE_BIN="$REPO_ROOT/target/debug/examples/make_probe_tx"
 
 fail() { echo "cutover-voter-test: FAIL: $*" >&2; exit 1; }
 pass() { echo "cutover-voter-test: ok: $*"; }
+# macOS has no GNU timeout. Runs "$@" and returns its exit status, killing it
+# after $1 seconds so a voter that never exits cannot hang the suite.
+run_with_timeout() {
+    local seconds="$1"
+    shift
+    "$@" &
+    local pid=$!
+    (sleep "$seconds" && kill "$pid" 2>/dev/null) &
+    local watchdog=$!
+    local status=0
+    wait "$pid" || status=$?
+    kill "$watchdog" 2>/dev/null || true
+    wait "$watchdog" 2>/dev/null || true
+    return "$status"
+}
 cleanup() {
     docker rm -f "$NODE" >/dev/null 2>&1 || true
     rm -rf "$WORK"
@@ -1076,7 +1091,7 @@ mk_config_at "$ROUND_CFG" cutover2 "$H2" "$ROUND2_COORD_PORT" "$STATEFUL_URL"
 # max-polls is reached. The real stuck state is that round 2's own vote is
 # never cast -- check the chain, not just the exit code.
 ROUND2_NAIVE_STATUS=0
-timeout 30 "$VOTER_BIN" --config "$ROUND_CFG" --max-polls 3 >"$WORK/round2-naive.log" 2>&1 || ROUND2_NAIVE_STATUS=$?
+run_with_timeout 30 "$VOTER_BIN" --config "$ROUND_CFG" --max-polls 3 >"$WORK/round2-naive.log" 2>&1 || ROUND2_NAIVE_STATUS=$?
 [[ "$ROUND2_NAIVE_STATUS" == 0 ]] || fail "a degraded hold must still exit 0 (bounded by --max-polls), got $ROUND2_NAIVE_STATUS: $(cat "$WORK/round2-naive.log")"
 grep -q "event=cutover.voter_changed_round" "$WORK/round2-naive.log" \
     || fail "round 2 did not log the changed-round alarm: $(cat "$WORK/round2-naive.log")"
@@ -1095,7 +1110,7 @@ wait "$ROUND2_COORD_PID" 2>/dev/null || true
 pass "round 2 deadlocks exactly as documented: holds round 1's pause, casts no vote, round 1's record untouched"
 
 echo "cutover-voter-test: --release-old-pause resumes the producer and archives round 1's record..."
-timeout 30 "$VOTER_BIN" --config "$ROUND_CFG" --release-old-pause --expected-old-digest "$ROUND1_DIGEST" \
+run_with_timeout 30 "$VOTER_BIN" --config "$ROUND_CFG" --release-old-pause --expected-old-digest "$ROUND1_DIGEST" \
     >"$WORK/release.log" 2>&1 || fail "release-old-pause failed: $(cat "$WORK/release.log")"
 [[ "$(cat "$WORK/stateful.state")" == "false" ]] || fail "release-old-pause did not resume the (stub) producer"
 grep -q "^resume$" "$WORK/stateful-hits" || fail "the stub's resume endpoint was never called"

@@ -377,23 +377,31 @@ fn read_pause_state(path: &std::path::Path) -> Option<PauseState> {
 }
 
 fn write_pause_state(path: &std::path::Path, state: &PauseState) -> Result<(), String> {
-    let tmp = path.with_extension("finalized.tmp");
-    let mut bytes = serde_json::to_vec_pretty(state)
+    let bytes = serde_json::to_vec_pretty(state)
         .map_err(|error| format!("serialize pause state: {error}"))?;
+    // The record is what holds a producer paused after a crash or a power cut.
+    write_durably(path, &path.with_extension("finalized.tmp"), bytes)
+}
+
+/// Write `bytes` so they are on disk when this returns: written and synced
+/// under a temporary name, renamed, and the directory synced. A rename alone
+/// can leave a zero-length file after a power loss, which reads as "no
+/// record", and every record written this way is one a restart must find.
+fn write_durably(
+    path: &std::path::Path,
+    tmp: &std::path::Path,
+    mut bytes: Vec<u8>,
+) -> Result<(), String> {
     bytes.push(b'\n');
-    // The record is what holds a producer paused after a crash or a power cut, so
-    // it has to be on disk when this returns: written and synced under a temporary
-    // name, renamed, and the directory synced. A rename alone can leave a
-    // zero-length file after a power loss, which reads as "no record".
     {
         use std::io::Write;
-        let mut file = std::fs::File::create(&tmp)
+        let mut file = std::fs::File::create(tmp)
             .map_err(|error| format!("create {}: {error}", tmp.display()))?;
         file.write_all(&bytes)
             .and_then(|()| file.sync_all())
             .map_err(|error| format!("write {}: {error}", tmp.display()))?;
     }
-    std::fs::rename(&tmp, path)
+    std::fs::rename(tmp, path)
         .map_err(|error| format!("rename {} to {}: {error}", tmp.display(), path.display()))?;
     if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         std::fs::File::open(dir)
@@ -419,6 +427,83 @@ fn pin_abort_marker_path(config: &LoadedConfig) -> std::path::PathBuf {
     config.finalized_marker.with_file_name(name)
 }
 
+/// Where this voter records that it refused to sign this declaration's
+/// confirmation because the successor would sign under the source chain id.
+fn signing_refused_marker_path(config: &LoadedConfig) -> std::path::PathBuf {
+    let mut name = config
+        .finalized_marker
+        .file_name()
+        .unwrap_or_default()
+        .to_os_string();
+    name.push(format!(
+        ".signing-refused-{}",
+        hex::encode(config.expected_digest)
+    ));
+    config.finalized_marker.with_file_name(name)
+}
+
+/// Why this voter must not sign a confirmation for its declaration, if it
+/// must not. The load-time check is not enough on its own: the genesis is
+/// read again here, so a file that changed under a running voter is caught at
+/// the moment of signing, and a refusal recorded earlier keeps holding after
+/// the inputs were swapped and the voter restarted.
+fn signing_refusal(config: &LoadedConfig) -> Option<String> {
+    let marker = signing_refused_marker_path(config);
+    if marker.exists() {
+        return Some(format!(
+            "this voter already refused to sign this declaration because its successor would sign under the source chain id; {} keeps that refusal across restarts. Move it aside only once the coordinator has agreed a corrected genesis for the whole fleet",
+            marker.display()
+        ));
+    }
+    config.signing_domain_error.clone().or_else(|| {
+        check_signing_domain(&config.inner.source_chain_id, &config.inner.confirmation).err()
+    })
+}
+
+/// Make the refusal durable and take any confirmation this voter wrote for the
+/// declaration out of the place agents read it from. In the rehearsal an agent
+/// counted the out file as a vote while the log said nothing was signed; after
+/// this the log, the marker and the out file all say the same thing.
+fn record_signing_refusal(
+    config: &LoadedConfig,
+    reason: &str,
+) -> Result<(std::path::PathBuf, Option<std::path::PathBuf>), String> {
+    let path = signing_refused_marker_path(config);
+    if !path.exists() {
+        let record = serde_json::json!({
+            "format": 1,
+            "producer": config.inner.producer,
+            "height": config.inner.height,
+            "source_chain_id": config.inner.source_chain_id,
+            "digest": hex::encode(config.expected_digest),
+            "reason": reason,
+        });
+        let bytes = serde_json::to_vec_pretty(&record)
+            .map_err(|error| format!("serialize signing refusal: {error}"))?;
+        write_durably(&path, &path.with_extension("signing-refused.tmp"), bytes)?;
+    }
+    let out = std::path::PathBuf::from(&config.inner.confirmation.out_file);
+    let ours = std::fs::read(&out)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|value| value["declaration_digest"].as_str().map(str::to_owned))
+        .is_some_and(|digest| digest.eq_ignore_ascii_case(&hex::encode(config.expected_digest)));
+    if !ours {
+        return Ok((path, None));
+    }
+    // Kept, not deleted: it is evidence of what an earlier build signed.
+    let base = std::path::PathBuf::from(format!("{}.refused", out.display()));
+    let mut aside = base.clone();
+    let mut suffix = 1u32;
+    while aside.exists() {
+        aside = std::path::PathBuf::from(format!("{}.{suffix}", base.display()));
+        suffix += 1;
+    }
+    std::fs::rename(&out, &aside)
+        .map_err(|error| format!("move {} aside: {error}", out.display()))?;
+    Ok((path, Some(aside)))
+}
+
 fn reject_pin_aborted_round(config: &LoadedConfig) -> Result<(), String> {
     let marker = pin_abort_marker_path(config);
     if marker.exists() {
@@ -440,24 +525,9 @@ fn write_pin_abort_marker(config: &LoadedConfig) -> Result<std::path::PathBuf, S
         "digest": hex::encode(config.expected_digest),
         "schedule_pin": hex::encode(config.schedule_pin),
     });
-    let mut bytes = serde_json::to_vec_pretty(&record)
+    let bytes = serde_json::to_vec_pretty(&record)
         .map_err(|error| format!("serialize pin abort marker: {error}"))?;
-    bytes.push(b'\n');
-    {
-        use std::io::Write;
-        let mut file = std::fs::File::create(&tmp)
-            .map_err(|error| format!("create {}: {error}", tmp.display()))?;
-        file.write_all(&bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|error| format!("write {}: {error}", tmp.display()))?;
-    }
-    std::fs::rename(&tmp, &path)
-        .map_err(|error| format!("rename {} to {}: {error}", tmp.display(), path.display()))?;
-    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-        std::fs::File::open(dir)
-            .and_then(|handle| handle.sync_all())
-            .map_err(|error| format!("sync {}: {error}", dir.display()))?;
-    }
+    write_durably(&path, &tmp, bytes)?;
     Ok(path)
 }
 
@@ -595,12 +665,26 @@ fn check_signing_domain(
 }
 
 fn preflight_signing_domain(config: &LoadedConfig) -> Result<String, String> {
+    let marker = signing_refused_marker_path(config);
+    if marker.exists() {
+        return Err(format!(
+            "{} records that this voter refused to sign this declaration (its successor signed under the source chain id); it will sign nothing for it until the coordinator agrees a corrected genesis and the record is moved aside",
+            marker.display()
+        ));
+    }
     match &config.signing_domain_error {
         Some(error) => Err(format!(
             "{error}: wallets would sign transactions that replay on the source chain; fix confirmation.platform_chain_id or the genesis chain_id now, not after XPR is paused"
         )),
+        // Before H an operator-fed config usually has neither value, so there
+        // is nothing to compare and "ok" here is not a clearance.
+        None if config.inner.confirmation.migration_genesis.is_none()
+            && config.inner.confirmation.platform_chain_id.is_none() =>
+        {
+            Ok("not checked yet: no migration genesis or platform id configured. This cannot pass or fail before they exist; the voter checks again when it loads them and at the moment it would sign, and refuses to sign then".to_string())
+        }
         None => Ok(
-            "the successor signing id differs from the source chain id (checked again when the platform id or genesis arrive)"
+            "the successor signing id differs from the source chain id (checked again at the moment of signing)"
                 .to_string(),
         ),
     }
@@ -1846,6 +1930,13 @@ async fn unsigned_confirmation(
             "signing blocked (the pause is unaffected): a fed input is invalid: {error}"
         ));
     }
+    // The vote path refused on this all along; the confirmation path did not,
+    // so a voter that alarmed "nothing is signed" still wrote a signature.
+    if let Some(reason) = signing_refusal(config) {
+        return Err(format!(
+            "{SIGNING_REFUSED_PREFIX}{reason} (the pause is unaffected)"
+        ));
+    }
     let missing = missing_confirmation_inputs(&config.inner.confirmation);
     if !missing.is_empty() {
         return Err(format!(
@@ -2100,7 +2191,11 @@ async fn status(config: &LoadedConfig) -> ExitCode {
     // actionable once the agreed stop is locally observed, without waiting
     // for LIB (which on a large committee arrives after the stop). The
     // pause is independent of delivery — see should_pause_producer.
-    let confirmation_state = if vote_state == "on-chain" || confirmation_ready {
+    // An agent reads this to decide whether a vote exists; a voter that will
+    // not sign must never look like one that is about to.
+    let confirmation_state = if signing_refusal(config).is_some() {
+        "refused"
+    } else if vote_state == "on-chain" || confirmation_ready {
         if view.head_num >= pause_height {
             "actionable"
         } else if view.head_num >= config.inner.height {
@@ -2331,7 +2426,9 @@ fn usage() -> ! {
          verifies the resume, and archives its pause record.\n\
          \n\
          --preflight runs the operator go/no-go checklist (config, keys,\
-         node, freeze, schedule, producer API) and exits 0 on GO.\n\
+         node, freeze, schedule, producer API) and exits 0 on GO. Before\
+         H it cannot check the successor signing id: the genesis does not\
+         exist yet, and the voter refuses to sign it later if it is wrong.\n\
          \n\
          --status prints one JSON line for monitoring: head vs H, vote\
          state, confirmation readiness, schedule and pause state."
@@ -2603,20 +2700,22 @@ fn view_round_status(config: &LoadedConfig, view: &CeremonyView) -> RoundStatus 
     }
 }
 
-/// Whether the running voter still believes its ceremony finalized, after one
-/// more readable view. It used to be set once and never cleared, so a round the
-/// chain replaced while the process ran (re-declared, or a finalization undone
-/// by a microfork) kept pausing the producer until a restart. The same bar as
-/// the degraded voter applies, for the same reason: one odd read must not
-/// disarm a live pause, so it takes `REPLACED_READS_BEFORE_STOP` in a row. An
-/// armed read restores the belief, an unreadable one changes nothing.
+/// Whether the running voter believes its ceremony finalized after one more
+/// view, and how many views in a row have disagreed.
+///
+/// Once seen finalized, the belief is never given up while the process runs.
+/// It used to end after three disagreeing reads, but all three come from the
+/// one configured node: a node restored from an older snapshot, still
+/// catching up, or on the wrong fork says exactly that, and believing it
+/// stopped the pause and moved the record aside. Those three reads are one
+/// witness, not three. A round that really was replaced costs a producer held
+/// paused until an operator acts (`--release-old-pause` with the next round's
+/// config, or moving the record aside), which is recoverable; production past
+/// P is not. The count still feeds the alarm, and signing waits while the
+/// current view disagrees.
 fn finalized_belief_step(believed: bool, status: &RoundStatus, replaced_reads: u32) -> (bool, u32) {
-    let (reads, verdict) = pause_only_step(status, replaced_reads);
-    match status {
-        RoundStatus::Armed => (true, 0),
-        _ if verdict == PauseOnlyVerdict::Stop => (false, reads),
-        _ => (believed, reads),
-    }
+    let (reads, _) = pause_only_step(status, replaced_reads);
+    (believed || matches!(status, RoundStatus::Armed), reads)
 }
 
 /// Marks a refusal to sign because P or the schedule version changed for a
@@ -2657,6 +2756,10 @@ async fn run_holding_the_recorded_pause(
 /// Marks an exit made because the published schedule pin went stale before
 /// H; `main` turns it into a distinct exit code so supervisors can alarm.
 const PIN_ABORT_PREFIX: &str = "schedule pin abort: ";
+
+/// Marks a refusal to sign a confirmation whose successor would sign under the
+/// source chain id.
+const SIGNING_REFUSED_PREFIX: &str = "signing refused: ";
 const EXIT_PIN_ABORT: u8 = 3;
 
 /// Consecutive identical reads of P's block id required before signing: the
@@ -2991,8 +3094,17 @@ async fn run(config: &LoadedConfig, dry_run: bool, max_polls: u64) -> Result<(),
     }
     if let Some(error) = &config.signing_domain_error {
         log_line!(
-            "ALARM event=cutover.signing_domain_invalid producer={} outcome=failure: {error}; no declaration is voted and nothing is signed until confirmation.platform_chain_id (or the genesis chain_id) is fixed and the voter restarted; the pause is unaffected",
-            config.inner.producer
+            "ALARM event=cutover.signing_domain_invalid producer={} outcome=failure: {error}; no declaration is voted and no confirmation is signed while it stands. Fixed and restarted before P, the voter carries on; once P is reached the refusal is recorded in {} and outlives a restart. The pause is unaffected",
+            config.inner.producer,
+            signing_refused_marker_path(config).display()
+        );
+    }
+    let mut refusal_recorded = signing_refused_marker_path(config).exists();
+    if refusal_recorded {
+        log_line!(
+            "ALARM event=cutover.signing_refused producer={} outcome=failure: {} records that this voter refused to sign this declaration; it signs nothing for it. The pause is unaffected",
+            config.inner.producer,
+            signing_refused_marker_path(config).display()
         );
     }
     let mut settle: (Option<String>, u32) = (None, 0);
@@ -3167,32 +3279,21 @@ async fn run(config: &LoadedConfig, dry_run: bool, max_polls: u64) -> Result<(),
         // chain for a round that cannot restore, so it waits for the
         // contract to show the ceremony finalized (remembered, so a later
         // read failure does not lose it).
-        let believed_before = finalized_seen;
-        (finalized_seen, replaced_views) = finalized_belief_step(
-            finalized_seen,
-            &view_round_status(config, &view),
-            replaced_views,
-        );
-        if believed_before && !finalized_seen {
-            log_line!(
-                "ALARM event=cutover.voter_finalization_replaced producer={} outcome=failure: the chain showed this voter's ceremony replaced or unfinalized on {replaced_views} reads in a row; no longer enforcing its pause or signing for it. The producer is NOT resumed (that stays an operator decision, see --release-old-pause); restart the voter for the current round",
+        let round_status = view_round_status(config, &view);
+        (finalized_seen, replaced_views) =
+            finalized_belief_step(finalized_seen, &round_status, replaced_views);
+        if finalized_seen && let RoundStatus::Replaced(why) = &round_status {
+            let line = format!(
+                "ALARM event=cutover.voter_finalization_disputed producer={} outcome=failure: the node does not show this voter's finalized ceremony ({why}), {replaced_views} read(s) in a row. One node is not enough to forget a finalized round, so the pause and its record stay and nothing is signed while it disagrees. If the round really was replaced, stop this voter and use --release-old-pause with the new round's config",
                 config.inner.producer
             );
-            // The record has to go with the belief, or a restart would restore
-            // the round the chain no longer shows (the restart path would catch
-            // it too, but a config failure would not).
-            if !dry_run && config.finalized_marker.exists() {
-                match supersede_pause_state(&config.finalized_marker) {
-                    Ok(aside) => log_line!(
-                        "the record of the replaced round was moved to {}",
-                        aside.display()
-                    ),
-                    Err(error) => log_line!(
-                        "ALARM event=cutover.pause_state_stale outcome=failure: the record of the replaced round could not be moved aside ({error}); a config failure would enforce its pause"
-                    ),
-                }
+            // The first time it reaches the bar is the page; after that it is
+            // repeated at the throttled cadence so it is not lost in the log.
+            if replaced_views == REPLACED_READS_BEFORE_STOP {
+                log_line!("{line}");
+            } else if replaced_views > REPLACED_READS_BEFORE_STOP {
+                note_throttled(&mut last_note, &mut polls, &line);
             }
-            state_persisted = false;
         }
         // Keep trying until the write lands: a read-only config directory is
         // fixed by an operator some time after the first failure.
@@ -3247,8 +3348,59 @@ async fn run(config: &LoadedConfig, dry_run: bool, max_polls: u64) -> Result<(),
                 || dry_run;
         // Signing also needs the ceremony finalized: a voter whose own vote
         // landed in a round that never reached quorum has nothing to attest.
-        let confirmed_ready = confirmed_ready && (finalized_seen || dry_run);
-        if should_sign_confirmation(confirmed_ready, view.head_num, pause_height, pause_ok) {
+        // Nor does it sign while the node it reads says the round is not the
+        // finalized one: the belief survives that, a signature should not.
+        let confirmed_ready = confirmed_ready
+            && (finalized_seen || dry_run)
+            && !matches!(round_status, RoundStatus::Replaced(_));
+        let sign_due =
+            should_sign_confirmation(confirmed_ready, view.head_num, pause_height, pause_ok);
+        // This is the moment the old code signed regardless. It keeps running
+        // rather than exiting: the pause is armed and only a live voter
+        // re-asserts it after a nodeos restart, so the refusal is made
+        // unmistakable on disk instead of through the exit code.
+        let refusal = sign_due.then(|| signing_refusal(config)).flatten();
+        if let Some(reason) = &refusal {
+            if dry_run {
+                note_throttled(
+                    &mut last_note,
+                    &mut polls,
+                    &format!("DRY RUN: would refuse to sign the confirmation: {reason}"),
+                );
+            } else if !refusal_recorded {
+                match record_signing_refusal(config, reason) {
+                    Ok((marker, aside)) => {
+                        refusal_recorded = true;
+                        log_line!(
+                            "ALARM event=cutover.signing_refused producer={} outcome=failure: {reason}; no confirmation is signed or delivered for this declaration, recorded in {}{}. The pause is unaffected",
+                            config.inner.producer,
+                            marker.display(),
+                            aside
+                                .map(|aside| format!(
+                                    "; an earlier confirmation for it was moved to {}",
+                                    aside.display()
+                                ))
+                                .unwrap_or_default()
+                        );
+                    }
+                    Err(error) => note_throttled(
+                        &mut last_note,
+                        &mut polls,
+                        &format!(
+                            "ALARM event=cutover.signing_refused producer={} outcome=failure: {reason}; nothing is signed, but the refusal could not be recorded ({error}) and is retried every poll",
+                            config.inner.producer
+                        ),
+                    ),
+                }
+            } else {
+                note_throttled(
+                    &mut last_note,
+                    &mut polls,
+                    &format!("signing refused: {reason}"),
+                );
+            }
+        }
+        if sign_due && refusal.is_none() {
             if dry_run {
                 log_line!(
                     "DRY RUN: would sign and deliver the confirmation for H={} P={}",
@@ -4919,6 +5071,214 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A node at P with this voter's ceremony finalized, the window empty and
+    /// the producer API reporting paused: everything a run needs to reach the
+    /// point of signing. Block ids are the height in hex, so every block links.
+    fn serve_signable_round(
+        source: String,
+        digest: String,
+        key: String,
+        height: u32,
+        pause_height: u32,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let block_id = |n: u32| format!("{n:064x}");
+        spawn_http_server(move |path: &str, body: &serde_json::Value| match path {
+            "/v1/chain/get_info" => serde_json::json!({
+                "head_block_num": pause_height,
+                "last_irreversible_block_num": height,
+                "chain_id": source,
+            }),
+            "/v1/chain/get_table_rows" if body["table"] == "ceremony" => {
+                serde_json::json!({"rows": [{
+                    "h": height,
+                    "source_chain_id": source,
+                    "schedule_version": TEST_SCHEDULE_VERSION,
+                    "finalized": true,
+                    "declaration_digest": digest,
+                    "init_time": "1700000000000000",
+                }]})
+            }
+            "/v1/chain/get_table_rows" => {
+                serde_json::json!({"rows": [{"producer": "prod.a", "key": key, "voted": true}]})
+            }
+            "/v1/chain/get_producer_schedule" => serde_json::json!({
+                "active": {"version": TEST_SCHEDULE_VERSION, "producers": [{
+                    "producer_name": "prod.a",
+                    "authority": [0, {"threshold": 1, "keys": [{"key": key, "weight": 1}]}],
+                }]},
+                "pending": null,
+                "proposed": null,
+            }),
+            "/v1/chain/get_block" => {
+                let number: u32 = body["block_num_or_id"]
+                    .as_str()
+                    .and_then(|text| text.parse().ok())
+                    .unwrap_or(0);
+                serde_json::json!({
+                    "id": block_id(number),
+                    "previous": block_id(number.saturating_sub(1)),
+                    "block_num": number,
+                    "timestamp": "2023-11-14T22:13:20.000",
+                    "transaction_mroot": "0".repeat(64),
+                    "transactions": [],
+                })
+            }
+            "/v1/producer/paused" => serde_json::json!(true),
+            _ => serde_json::json!({}),
+        })
+    }
+
+    /// The documented operator-fed start: the voter loaded from a config file
+    /// that names a migration genesis whose pinned `chain_id` is `genesis_id`,
+    /// pointed at a node where its round is finalized and P has been reached.
+    fn signable_voter(dir: &std::path::Path, genesis_id: &str) -> LoadedConfig {
+        let write = |name: &str, content: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, content).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let wif = "PVT_K1_5G7JEG7CWZkGfnaQePCcJSNgocGFoeCxG1pU7r1B6rY2gueez";
+        let key_file = write("vote.wif", wif);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let key = K1PrivateKey::from_string(wif).unwrap().public_key();
+        let roster = write(
+            "roster.json",
+            &format!(r#"[{{"producer":"prod.a","key":"{key}","weight":"1"}}]"#),
+        );
+        let pin = hex::encode(pulsevm_database::pack_schedule_hash(
+            TEST_SCHEDULE_VERSION,
+            &[(Name::from_str("prod.a").unwrap().as_u64(), key.compressed())],
+        ));
+        let source = "41".repeat(32);
+        let own = "ab".repeat(32);
+        let genesis = write(
+            "genesis.json",
+            &format!(
+                r#"{{"initial_timestamp":"2023-01-01T00:00:00","initial_key":"PUB_K1_8fsJkG5ka4o1G1wBhySUavHuGqstcjtXMrquxiRWVcYw8ZvZLX","initial_configuration":{{"max_block_net_usage":1048576,"target_block_net_usage_pct":1000,"max_transaction_net_usage":524288,"base_per_transaction_net_usage":12,"net_usage_leeway":500,"context_free_discount_net_usage_num":20,"context_free_discount_net_usage_den":100,"max_block_cpu_usage":3000000000,"target_block_cpu_usage_pct":2500,"max_transaction_cpu_usage":1000000000,"min_transaction_cpu_usage":100000,"max_transaction_lifetime":3600,"deferred_trx_expiration_window":600,"max_transaction_delay":3888000,"max_inline_action_size":4096,"max_inline_action_depth":6,"max_authority_depth":6,"max_action_return_value_size":256}},"migration_checkpoint_sha256":"{own}","migration_schedule_sha256":"{pin}","chain_id":"{genesis_id}"}}"#
+            ),
+        );
+        let (height, pause_height) = (100u32, 120u32);
+        let members = read_roster(&roster).unwrap();
+        let digest =
+            hex::encode(expected_declaration_digest(&source, height, &members, "cutover").unwrap());
+        let (url, _) = serve_signable_round(
+            source.clone(),
+            digest,
+            key.to_string(),
+            height,
+            pause_height,
+        );
+        let out = dir.join("confirmation.json");
+        let config_path = write(
+            "voter.json",
+            &format!(
+                r#"{{"nodeos_url":"{url}","contract":"cutover","producer":"prod.a","source_chain_id":"{source}","height":{height},"pause_height":{pause_height},"schedule_version":{TEST_SCHEDULE_VERSION},"roster_file":"{roster}","vote_key_file":"{key_file}","payer_account":"prod.a","payer_key_file":"{key_file}","stop_producer":{{"at_pause":true,"producer_api_url":"{url}"}},"confirmation":{{"operator_fed":true,"schedule_sha256":"{pin}","migration_genesis":"{genesis}","checkpoint_sha256":"{own}","platform_chain_id":"{}","out_file":"{}"}}}}"#,
+                "51".repeat(32),
+                out.display()
+            ),
+        );
+        let mut config = load_loaded_config(&config_path).expect("an operator-fed config loads");
+        config.inner.poll_secs = 0;
+        config
+    }
+
+    // Paul's rehearsal: preflight passed before H (there was no genesis to
+    // compare), the genesis then arrived pinned to the source chain id, the
+    // voter raised the alarm saying nothing would be signed, and wrote a
+    // signed confirmation anyway, which his agent counted as a vote.
+    #[tokio::test]
+    async fn a_genesis_pinned_to_the_source_id_is_never_signed_once_the_round_is_due() {
+        // Control: the same round with a distinct successor id does sign, so
+        // the refusal below is the signing domain and nothing else.
+        let dir = scratch_dir("domain-control");
+        let config = signable_voter(&dir, &"bb".repeat(32));
+        assert!(config.signing_domain_error.is_none());
+        run(&config, false, 12).await.unwrap();
+        assert!(
+            std::path::Path::new(&config.inner.confirmation.out_file).exists(),
+            "a good round must produce a confirmation, or this test proves nothing"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let dir = scratch_dir("domain-pinned-source");
+        let config = signable_voter(&dir, &"41".repeat(32));
+        assert!(config.signing_domain_error.is_some());
+        let out = std::path::PathBuf::from(&config.inner.confirmation.out_file);
+        run(&config, false, 12).await.unwrap();
+        assert!(
+            !out.exists(),
+            "a confirmation for a successor that signs under the source id was written"
+        );
+        let refused = signing_refused_marker_path(&config);
+        assert!(
+            refused.exists(),
+            "the refusal must be on disk, not only in the log"
+        );
+        assert!(
+            config.finalized_marker.exists(),
+            "the pause record stays: refusing to sign does not disarm the pause"
+        );
+
+        // A restart refuses again, even with the genesis since replaced by a
+        // good one: the refusal stands until an operator moves it aside.
+        let restarted = signable_voter(&dir, &"bb".repeat(32));
+        assert!(restarted.signing_domain_error.is_none());
+        run(&restarted, false, 12).await.unwrap();
+        assert!(!out.exists(), "a restart signed a round this voter refused");
+        assert!(
+            unsigned_confirmation(&build_client(&restarted).unwrap(), &restarted, None)
+                .await
+                .is_err(),
+            "--print-digest goes through the same refusal"
+        );
+        let error = preflight_signing_domain(&restarted).expect_err("preflight must say NO-GO");
+        assert!(error.contains("refused to sign"), "{error}");
+        std::fs::rename(&refused, dir.join("refusal.acknowledged")).unwrap();
+        run(&restarted, false, 12).await.unwrap();
+        assert!(out.exists(), "acknowledged, the corrected round signs");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Before H there is no genesis and usually no platform id, so preflight has
+    // nothing to compare. It must not read as a clearance.
+    #[test]
+    fn preflight_before_the_genesis_exists_does_not_claim_the_signing_id_is_fine() {
+        let config = test_loaded_config(100);
+        let detail = preflight_signing_domain(&config).unwrap();
+        assert!(detail.starts_with("not checked yet"), "{detail}");
+        assert!(!detail.contains("differs"), "{detail}");
+    }
+
+    // A confirmation an earlier build wrote before refusing is moved aside, so
+    // nothing reading the out file counts it as this voter's signature.
+    #[tokio::test]
+    async fn a_refusal_moves_an_earlier_confirmation_for_the_round_aside() {
+        let dir = scratch_dir("domain-earlier-file");
+        let config = signable_voter(&dir, &"41".repeat(32));
+        let out = std::path::PathBuf::from(&config.inner.confirmation.out_file);
+        let earlier = serde_json::json!({
+            "declaration_digest": hex::encode(config.expected_digest),
+            "new_chain_id": "41".repeat(32),
+        });
+        std::fs::write(&out, earlier.to_string()).unwrap();
+        run(&config, false, 12).await.unwrap();
+        assert!(
+            !out.exists(),
+            "the earlier confirmation is still where agents read it"
+        );
+        let aside = std::path::PathBuf::from(format!("{}.refused", out.display()));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(&aside).unwrap()).unwrap(),
+            earlier,
+            "kept whole for the audit trail"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_window_block_must_link_to_the_one_scanned_before_it() {
         let block = serde_json::json!({ "previous": "AB12" });
@@ -5985,13 +6345,13 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    // F2, sequence B: the process that saw its ceremony finalized believed it
-    // for good. The model check: every sequence of up to nine views, from a
-    // voter that believes and from one that does not. The belief ends exactly
-    // when three replaced views arrive in a row, an armed view restores it,
-    // and an unreadable one neither ends it nor counts towards the three.
+    // The running voter reads one node, so any number of disagreeing reads is
+    // still one witness. Every sequence of up to nine views, from a voter that
+    // believes and from one that does not: a belief is never given up, it is
+    // gained only from an armed view, and the count of disagreeing views in a
+    // row (which drives the alarm) is exact.
     #[test]
-    fn the_running_voter_drops_its_finalization_exactly_on_three_replaced_views() {
+    fn the_running_voter_never_forgets_a_finalization_it_has_seen() {
         let answers = [
             RoundStatus::Armed,
             RoundStatus::Replaced("gone".into()),
@@ -6005,38 +6365,20 @@ mod tests {
                         .map(|position| &answers[(code / 3u32.pow(position) % 3) as usize])
                         .collect();
                     let (mut believed, mut count) = (starts_believing, 0u32);
-                    let (mut run, mut model) = (0u32, starts_believing);
-                    for status in &sequence {
-                        (believed, count) = finalized_belief_step(believed, status, count);
-                        run = if matches!(status, RoundStatus::Replaced(_)) {
-                            run + 1
-                        } else {
-                            0
-                        };
-                        model = match status {
-                            RoundStatus::Armed => true,
-                            _ if run >= REPLACED_READS_BEFORE_STOP => false,
-                            _ => model,
-                        };
-                        assert_eq!(believed, model, "sequence {sequence:?}");
-                    }
-                    // The safety half, stated without the model: a voter that
-                    // believes never lets go before three replaced views in a row.
+                    let mut ever_armed = false;
                     let mut streak = 0u32;
-                    let mut longest = 0u32;
                     for status in &sequence {
+                        let before = believed;
+                        (believed, count) = finalized_belief_step(believed, status, count);
+                        ever_armed |= matches!(status, RoundStatus::Armed);
                         streak = if matches!(status, RoundStatus::Replaced(_)) {
                             streak + 1
                         } else {
                             0
                         };
-                        longest = longest.max(streak);
-                    }
-                    if starts_believing && longest < REPLACED_READS_BEFORE_STOP {
-                        assert!(
-                            believed,
-                            "let go after at most {longest} replaced: {sequence:?}"
-                        );
+                        assert!(!before || believed, "let go: {sequence:?}");
+                        assert_eq!(believed, starts_believing || ever_armed, "{sequence:?}");
+                        assert_eq!(count, streak, "{sequence:?}");
                     }
                     checked += 1;
                 }
@@ -6045,100 +6387,95 @@ mod tests {
         assert_eq!(checked, 2 * (1..=9u32).map(|n| 3u32.pow(n)).sum::<u32>());
     }
 
-    /// A node that serves the whole of what `read_view` reads, with the ceremony
-    /// row's finalized flag taken from `finalized_on_read` (indexed by read,
-    /// the last entry repeating).
-    fn serve_ceremony(
-        config: &LoadedConfig,
-        finalized_on_read: Vec<bool>,
-    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-        let key = config.vote_key.public_key().to_string();
-        let chain = config.inner.source_chain_id.clone();
-        let digest = hex::encode(config.expected_digest);
-        let (height, version) = (config.inner.height, config.inner.schedule_version);
-        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        spawn_http_server(move |path: &str, body: &serde_json::Value| match path {
-            "/v1/chain/get_info" => serde_json::json!({
-                "head_block_num": 50,
-                "last_irreversible_block_num": 45,
-                "chain_id": chain,
-            }),
-            "/v1/chain/get_table_rows" if body["table"] == "ceremony" => {
-                let read = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let finalized = finalized_on_read[read.min(finalized_on_read.len() - 1)];
-                // A replaced ceremony is another declaration, unfinalized.
-                let shown = if finalized {
-                    digest.clone()
-                } else {
-                    "ff".repeat(32)
-                };
-                serde_json::json!({"rows": [{
-                    "h": height,
-                    "source_chain_id": chain,
-                    "schedule_version": version,
-                    "finalized": finalized,
-                    "declaration_digest": shown,
-                    "init_time": "1700000000000000",
-                }]})
-            }
-            "/v1/chain/get_table_rows" => {
-                serde_json::json!({"rows": [{"producer": "prod.a", "key": key, "voted": true}]})
-            }
-            "/v1/chain/get_producer_schedule" => serde_json::json!({
-                "active": {"version": version, "producers": [{
-                    "producer_name": "prod.a",
-                    "authority": [0, {"threshold": 1, "keys": [{"key": key, "weight": 1}]}],
-                }]},
-                "pending": null,
-                "proposed": null,
-            }),
-            "/v1/chain/get_block" => serde_json::json!({"timestamp": "2023-11-14T22:13:20.000"}),
-            _ => serde_json::json!({}),
-        })
-    }
-
-    /// `offline_config` pointed at `serve_ceremony`'s node, with the schedule
-    /// pin the live schedule hashes to and a P far enough past H for the
-    /// finality window check.
-    fn live_voter_config(dir: &std::path::Path, finalized_on_read: Vec<bool>) -> LoadedConfig {
-        let mut config = offline_config(dir);
-        config.inner.pause_height = Some(config.inner.height + 40);
+    // The rehearsal finding, end to end through `run`: the node shows the round
+    // finalized once, then falls behind and keeps showing it unfinalized (a
+    // restore from an older snapshot does exactly this). Three such reads used
+    // to end the pause and move its record aside. The pause must be asserted on
+    // every poll, the record must stay, and nothing may be signed meanwhile.
+    #[tokio::test]
+    async fn a_lagging_endpoint_cannot_make_the_running_voter_forget_a_finalized_round() {
+        let dir = scratch_dir("lagging-endpoint");
+        let mut config = offline_config(&dir);
         let member = (
             Name::from_str("prod.a").unwrap().as_u64(),
             config.vote_key.public_key().compressed(),
         );
         config.schedule_pin =
             pulsevm_database::pack_schedule_hash(config.inner.schedule_version, &[member]);
-        let (url, _) = serve_ceremony(&config, finalized_on_read);
-        config.inner.nodeos_url = url;
-        config
-    }
+        let (height, pause_height) = (config.inner.height, config.inner.pause_height.unwrap());
+        let key = config.vote_key.public_key().to_string();
+        let chain = config.inner.source_chain_id.clone();
+        let digest = hex::encode(config.expected_digest);
+        let version = config.inner.schedule_version;
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (url, seen) =
+            spawn_http_server(move |path: &str, body: &serde_json::Value| match path {
+                "/v1/chain/get_info" => serde_json::json!({
+                    "head_block_num": pause_height,
+                    "last_irreversible_block_num": height,
+                    "chain_id": chain,
+                }),
+                // Finalized on the first read; from then on the node is behind the
+                // block that finalized it. Same declaration, not yet finalized.
+                "/v1/chain/get_table_rows" if body["table"] == "ceremony" => {
+                    let read = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    serde_json::json!({"rows": [{
+                        "h": height,
+                        "source_chain_id": chain,
+                        "schedule_version": version,
+                        "finalized": read == 0,
+                        "declaration_digest": digest,
+                        "init_time": "1700000000000000",
+                    }]})
+                }
+                "/v1/chain/get_table_rows" => {
+                    serde_json::json!({"rows": [{"producer": "prod.a", "key": key, "voted": true}]})
+                }
+                "/v1/chain/get_producer_schedule" => serde_json::json!({
+                    "active": {"version": version, "producers": [{
+                        "producer_name": "prod.a",
+                        "authority": [0, {"threshold": 1, "keys": [{"key": key, "weight": 1}]}],
+                    }]},
+                    "pending": null,
+                    "proposed": null,
+                }),
+                "/v1/chain/get_block" => serde_json::json!({
+                    "id": "11".repeat(32),
+                    "timestamp": "2023-11-14T22:13:20.000",
+                }),
+                "/v1/producer/paused" => serde_json::json!(true),
+                _ => serde_json::json!({}),
+            });
+        config.inner.nodeos_url = url.clone();
+        config.inner.stop_producer.producer_api_url = Some(url);
 
-    // The same, end to end through `run`: the chain stops showing the round
-    // after the voter armed it. Two replaced views and then the round again
-    // leave the record alone; three in a row move it aside.
-    #[tokio::test]
-    async fn a_round_the_chain_replaces_while_the_voter_runs_stops_being_enforced() {
-        // finalized, then two replaced reads, then finalized again.
-        let dir = scratch_dir("belief-blip");
-        let config = live_voter_config(&dir, vec![true, false, false, true]);
-        run(&config, false, 7).await.unwrap();
+        let polls = 8;
+        run(&config, false, polls).await.unwrap();
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|path| path.as_str() == "/v1/producer/pause")
+                .count(),
+            polls as usize,
+            "the pause must be held on every poll, the lagging ones included"
+        );
         assert!(
             config.finalized_marker.exists(),
-            "two odd reads must not disarm a live pause"
+            "a lagging node must not move the record of a finalized round aside"
         );
         assert!(!dir.join("voter.json.finalized.superseded").exists());
-        std::fs::remove_dir_all(&dir).unwrap();
-
-        // finalized once, then never again.
-        let dir = scratch_dir("belief-gone");
-        let config = live_voter_config(&dir, vec![true, false]);
-        run(&config, false, 7).await.unwrap();
-        assert!(
-            !config.finalized_marker.exists(),
-            "a round the chain stopped showing must not stay recorded as armed"
+        // One head timestamp per poll, plus the single settle read of P on the
+        // first (finalized) poll. Any signing attempt during the lag would add
+        // more settle reads and then a window scan.
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|path| path.as_str() == "/v1/chain/get_block")
+                .count(),
+            polls as usize + 1,
+            "nothing was settled or signed while the node disagreed"
         );
-        assert!(dir.join("voter.json.finalized.superseded").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
