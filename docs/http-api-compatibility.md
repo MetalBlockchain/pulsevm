@@ -91,8 +91,27 @@ Notes on individual routes:
   allows a block stamped T only for expirations at or after T). It is not
   decided by wall clock, so a transaction past its expiration reads `admitted`
   while a block stamped before it could still be accepted, and a client that
-  re-signs on `expired` cannot pay twice. Details in
+  re-signs on `expired` cannot pay twice. That holds across a state sync too:
+  the blocks a sync skips are never accepted by this node, so it cannot know
+  what they included, and when the sync installs it forgets every `admitted`
+  entry (they then read `unknown`, or `admitted` while still in this node's
+  pool) instead of later reading them `expired`. `included`, `execution_failed`
+  and `expired` entries were decided by blocks this node accepted and are kept.
+  Not tested: transactions gossiped into a node while it is still syncing.
+  Details in
   [mempool admission](mempool-admission.md#submission-and-execution-status).
+- `get_transaction_status` is a short-lived, node-local cache, not a record:
+  it holds the last 10,000 transaction outcomes in memory. In the rehearsal an
+  `included` status read `unknown` 48 s later, during a ~220 tx/s flood, after
+  ~10,500 later transactions had pushed it out. `included` ages out like
+  everything else, and a restart empties the store. A client that moves money
+  (an exchange crediting or re-sending a withdrawal) must confirm inclusion
+  from the block (`get_block` at the `block_num` the `included` status gave,
+  and the transaction id in it) or from a history service fed by this chain's
+  state history (`get_transaction` there; this node does not serve
+  `/v1/history`), not by polling `get_transaction_status` indefinitely.
+  `unknown` means "this node has no record", never "not executed", and is not
+  a reason to re-sign.
 - `push_transactions` takes an array and answers 202 with one entry per
   transaction; a failed one has an all-zero id and the failure as text in
   `processed.error`. An empty array answers `[]` (nodeos 5.0.3 fails with a
@@ -127,11 +146,11 @@ failure and a body `code` equal to it:
 | Body that does not parse into the route's parameters | 400 | `invalid_http_request` (3200006) |
 | Unknown account (`get_account`, `get_abi`, `get_raw_abi`, `get_code_hash`, a token or table contract) | 400 | `account_query_exception` (3060002) |
 | Block not held by this node (below the first block it has, or in the future) | 400 | `unknown_block_exception` (3100002) |
-| `get_block`, `get_block_header`, `get_raw_block`: `block_num_or_id` that is a number past 2^32, or hex shorter than a block id | 400 | `unknown_block_exception` (3100002) |
+| `get_block`, `get_block_header`, `get_raw_block`: `block_num_or_id` that is a number past 2^32, a negative number (as Leap, which wraps it to a block number nobody has), or hex shorter than a block id | 400 | `unknown_block_exception` (3100002) |
 | `get_block`, `get_block_header`, `get_raw_block`: `block_num_or_id` that is empty, longer than 64 characters, or neither a number nor hex | 500 | `block_id_type_exception` (3010008) |
 | `get_block_info` with a `block_num` that is not a number (a block id, say) | 400 | `invalid_http_request` (3200006) |
 | Keys do not satisfy the declared authorization | 401 | `unsatisfied_authorization` (3090003) |
-| Transaction expired | 500 | `expired_tx_exception` (3040005) |
+| Transaction expired (see the note on idle chains below) | 500 | `expired_tx_exception` (3040005) |
 | Expiration too far ahead | 500 | `tx_exp_too_far_exception` (3040006) |
 | Duplicate of an already included transaction | 409 | `tx_duplicate` (3040008) |
 | Malformed packed transaction or signature | 500 | `packed_transaction_type_exception` (3010010) |
@@ -142,6 +161,16 @@ failure and a body `code` equal to it:
 
 Submitting a transaction that is still waiting in the mempool is not an error:
 the route answers 200 with the same transaction id.
+
+**Head time on an idle chain is up to `empty_block_interval_ms` old.** A client
+that sets expiration from a recent block's time (eosjs or `@proton/js` with
+`blocksBehind: N`, or a hand-built `head_block_time + 30 s`) loses that age from
+its margin, about `(N + 1) x interval` for `blocksBehind`, and gets
+`expired_tx_exception` once it reaches the margin: the rehearsal at 60000
+refused such 30 s transactions after an idle minute. Clients that anchor on LIB,
+and WharfKit, were unaffected. Keep `(blocksBehind + 1) x interval` well under
+the client's expiration; the default 5000 with `blocksBehind: 3` and 30 s uses
+about 20 s of it. See [the operations guide](xpr-cutover-operations.md).
 
 **TaPoS is not enforced.** `ref_block_num` and `ref_block_prefix` are accepted
 as sent, so `invalid_ref_block_exception` (3040007) is never produced and a

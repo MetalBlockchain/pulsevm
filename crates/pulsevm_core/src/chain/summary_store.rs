@@ -38,6 +38,7 @@ use serde::{
 
 use pulsevm_error::ChainError;
 use spdlog::{
+    error,
     info,
     warn,
 };
@@ -123,11 +124,16 @@ impl SummaryStore {
             if !name.ends_with(".summary") {
                 continue;
             }
-            if let Some(summary) = Self::load(&dir, &path) {
+            // `Err(None)`: unreadable; `Err(Some(why))`: read, but fails its own check.
+            let verdict = match Self::load(&dir, &path) {
+                None => Err(None),
+                Some(summary) => Self::check(&summary).map(|()| summary).map_err(Some),
+            };
+            if let Ok(summary) = verdict {
                 snapshots_with_valid_summaries.insert(summary.height);
                 entries.push(summary);
             } else {
-                Self::log_removed_summary(&name, &path);
+                Self::log_removed_summary(&name, &path, verdict.err().flatten().as_deref());
                 if let Some(height) = name
                     .strip_suffix(".summary")
                     .and_then(|height| height.parse::<u64>().ok())
@@ -161,21 +167,112 @@ impl SummaryStore {
     /// Say why a kept summary is being deleted at startup. After an upgrade
     /// that changes the summary format every old summary goes here, and
     /// deleting them without a word looks like the node lost its snapshots.
-    fn log_removed_summary(name: &str, meta_path: &Path) {
+    fn log_removed_summary(name: &str, meta_path: &Path, failed_check: Option<&str>) {
         let old_format = fs::read(meta_path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Meta>(&bytes).ok())
             .and_then(|meta| hex::decode(meta.summary).ok())
             .and_then(|summary| crate::chain::state_sync::foreign_summary_format(&summary));
-        match old_format {
-            Some(format) => info!(
+        match (old_format, failed_check) {
+            (Some(format), _) => info!(
                 "deleted state summary {name}: it is in the older format {format} and this build uses {}; a new one is built at the next summary height",
                 crate::chain::state_sync::summary_format()
             ),
-            None => warn!(
+            (None, Some(why)) => warn!(
+                "deleted state summary {name}: it is damaged ({why}); a new one is built at the next summary height"
+            ),
+            (None, None) => warn!(
                 "deleted state summary {name}: its files were incomplete or unreadable; a new one is built at the next summary height"
             ),
         }
+    }
+
+    /// Check a summary against itself: the summary bytes must decode, and
+    /// what they say (height, id, snapshot hash and length, chunk commitment)
+    /// must agree with what the `.summary` file says next to them. `load` only
+    /// checks that the file parses, so a changed hex digit in the summary or
+    /// in a chunk leaf used to be kept and offered: peers then voted on a
+    /// summary nobody built, or every chunk of it failed its proof. Nothing
+    /// here reads the snapshot itself (gigabytes); its chunks are checked
+    /// against the leaves as they are served.
+    fn check(summary: &StoredSummary) -> Result<(), String> {
+        let target = crate::chain::state_sync::decode_summary_bytes(&summary.bytes)
+            .map_err(|e| format!("its summary bytes do not decode: {e}"))?;
+        let commitment = target
+            .protocol_commitment
+            .ok_or("its summary has no protocol commitment")?;
+        let id = crate::chain::state_sync::summary_id(
+            &target.block,
+            &target.schedule,
+            &target.state_root,
+            commitment,
+        )
+        .map_err(|e| format!("its summary has no id: {e}"))?;
+        let disagreements = [
+            (target.height != summary.height, "height"),
+            (id != summary.id, "id"),
+            (target.hash != summary.hash, "snapshot hash"),
+            (target.total_len != summary.len, "snapshot length"),
+            (
+                target.chunk_merkle_root
+                    != crate::chain::state_sync::chunk_merkle_root(&summary.chunk_merkle_leaves),
+                "chunk commitment",
+            ),
+        ];
+        match disagreements.iter().find(|(differs, _)| *differs) {
+            Some((_, field)) => Err(format!(
+                "its {field} differs from the one in its own summary bytes"
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Re-read the `.summary` file of a summary about to be offered and drop
+    /// the summary if the file no longer loads, fails its own check, or no
+    /// longer describes what is held in memory. Offers are rare (a peer's
+    /// state-sync vote), and the file is small next to the snapshot.
+    fn still_offerable(&self, entry: &StoredSummary) -> bool {
+        let (_, meta_name) = names(entry.height);
+        let meta_path = self.dir.join(&meta_name);
+        let problem = match Self::load(&self.dir, &meta_path) {
+            None => Some("its file is missing, incomplete or unreadable".to_string()),
+            Some(on_disk) => Self::check(&on_disk).err().or_else(|| {
+                let same = on_disk.id == entry.id
+                    && on_disk.bytes == entry.bytes
+                    && on_disk.hash == entry.hash
+                    && on_disk.len == entry.len
+                    && on_disk.chunk_merkle_leaves == entry.chunk_merkle_leaves;
+                (!same).then(|| "its file no longer matches the summary that was built".into())
+            }),
+        };
+        match problem {
+            None => true,
+            Some(why) => {
+                self.drop_summary(entry);
+                error!(
+                    "dropped state summary {meta_name}: {why}; it is no longer offered or served, and a new one is built at the next summary height"
+                );
+                false
+            }
+        }
+    }
+
+    /// The newest summary at or below `max_height` whose files still pass
+    /// their check, for offering to a peer. Damaged ones are dropped on the
+    /// way, so an older intact one is offered instead.
+    pub fn offer_newest_at_or_below(&self, max_height: u64) -> Option<StoredSummary> {
+        while let Some(entry) = self.newest_at_or_below(max_height) {
+            if self.still_offerable(&entry) {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    /// The summary for exactly `height`, if one is kept and its files still
+    /// pass their check, for offering to a peer.
+    pub fn offer_at(&self, height: u64) -> Option<StoredSummary> {
+        self.at(height).filter(|entry| self.still_offerable(entry))
     }
 
     fn load(dir: &Path, meta_path: &Path) -> Option<StoredSummary> {
@@ -407,6 +504,57 @@ impl SummaryStore {
     }
 }
 
+/// A self-consistent summary of `envelope` at `height`, for tests here and in
+/// the node crate: the store now refuses summaries whose bytes disagree with
+/// their own file, so made-up summary bytes no longer load.
+#[doc(hidden)]
+pub fn fixture_summary(height: u64, envelope: Vec<u8>, fill: u8) -> BuiltSummary {
+    use std::str::FromStr;
+
+    use crate::chain::{
+        block::SignedBlock,
+        crypto::PrivateKey,
+        name::Name,
+        producer_schedule::{
+            ProducerKey,
+            ProducerSchedule,
+        },
+        protocol_features::ProtocolScheduleCommitment,
+    };
+    let mut previous = [fill; 32];
+    previous[..4].copy_from_slice(&(height as u32 - 1).to_be_bytes());
+    let block = SignedBlock::new(
+        Id::new(previous),
+        Default::default(),
+        Name::from_str("pulse").unwrap(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+    );
+    let schedule = ProducerSchedule {
+        version: 0,
+        producers: vec![ProducerKey {
+            producer_name: Name::from_str("pulse").unwrap(),
+            block_signing_key: PrivateKey::random().get_public_key(),
+        }],
+    };
+    let commitment = ProtocolScheduleCommitment {
+        protocol_version: 1,
+        activated_schedule_hash: [fill; 32],
+    };
+    let built = BuiltSummary::new(
+        &block,
+        &schedule,
+        commitment,
+        [fill; 32],
+        [fill ^ 0x55; 32],
+        envelope,
+    )
+    .expect("fixture summary encodes");
+    assert_eq!(built.height, height);
+    built
+}
+
 fn remove_if_present(path: &Path) -> Result<(), ChainError> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -421,18 +569,7 @@ mod tests {
 
     fn built(height: u64, fill: u8, len: usize) -> BuiltSummary {
         let envelope: Vec<u8> = (0..len).map(|i| (i % 251) as u8 ^ fill).collect();
-        let chunk_merkle_leaves = crate::chain::state_sync::chunk_leaves(&envelope);
-        let chunk_merkle_root = crate::chain::state_sync::chunk_merkle_root(&chunk_merkle_leaves);
-        BuiltSummary {
-            height,
-            id: Id::new([fill; 32]),
-            bytes: vec![fill; 40],
-            hash: [fill ^ 0x55; 32],
-            chunk_merkle_root,
-            chunk_merkle_leaves,
-            state_root: [fill; 32],
-            envelope,
-        }
+        fixture_summary(height, envelope, fill)
     }
 
     #[test]
@@ -440,9 +577,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = SummaryStore::open(dir.path().join("summaries")).unwrap();
         assert!(store.newest_at_or_below(u64::MAX).is_none());
-        let stored = store.register(built(4096, 1, 1000)).unwrap();
+        let summary = built(4096, 1, 1000);
+        let id = summary.id.clone();
+        let stored = store.register(summary).unwrap();
         assert_eq!(stored.height, 4096);
-        assert_eq!(store.at(4096).unwrap().id, Id::new([1; 32]));
+        assert_eq!(store.at(4096).unwrap().id, id);
         assert!(
             store.at(4097).is_none(),
             "only the aligned height is offered"
@@ -474,11 +613,11 @@ mod tests {
     fn a_restart_takes_up_what_was_kept_and_drops_half_written_files() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("summaries");
-        {
+        let kept = {
             let store = SummaryStore::open(&path).unwrap();
             store.register(built(100, 1, 700)).unwrap();
-            store.register(built(200, 2, 700)).unwrap();
-        }
+            store.register(built(200, 2, 700)).unwrap()
+        };
         // A kill part-way through writing the next one.
         fs::write(path.join("300.snapshot.tmp"), b"half").unwrap();
         // And a pair that is not whole: the summary file without its snapshot.
@@ -502,7 +641,7 @@ mod tests {
         assert!(!path.join("300.snapshot.tmp").exists());
         assert!(!path.join("400.snapshot").exists());
         assert!(!path.join("999.summary").exists());
-        assert_eq!(reopened.at(200).unwrap().bytes, vec![2u8; 40]);
+        assert_eq!(reopened.at(200).unwrap().bytes, kept.bytes);
     }
 
     #[test]
@@ -689,5 +828,85 @@ mod tests {
 
         assert!(store.heights().is_empty());
         assert!(!path.join("4096.summary").exists() && !path.join("4096.snapshot").exists());
+    }
+
+    /// Change one hex digit of a field of a kept `.summary` file, keeping it
+    /// valid JSON and valid hex: the damage `load` alone does not see.
+    fn damage_meta(path: &Path, field: &str) {
+        let mut meta: Meta = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let flip = |hex: &mut String| {
+            let at = hex.len() - 3;
+            let digit = if &hex[at..at + 1] == "0" { "1" } else { "0" };
+            hex.replace_range(at..at + 1, digit);
+        };
+        match field {
+            "summary" => flip(&mut meta.summary),
+            "id" => flip(&mut meta.id),
+            "hash" => flip(&mut meta.hash),
+            "leaf" => flip(&mut meta.chunk_merkle_leaves[0]),
+            other => panic!("no field {other}"),
+        }
+        fs::write(path, serde_json::to_vec(&meta).unwrap()).unwrap();
+    }
+
+    // Rehearsal: a damaged `.summary` file that no peer had asked a chunk of
+    // stayed kept and offered. It must be dropped the next time it would be
+    // offered, with an older intact one offered instead, and at a restart.
+    #[test]
+    fn a_damaged_summary_file_is_dropped_when_offered_and_at_restart() {
+        for field in ["summary", "id", "hash", "leaf"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("summaries");
+            let store = SummaryStore::open(&path).unwrap();
+            store.register(built(100, 1, 1000)).unwrap();
+            store.register(built(200, 2, 1000)).unwrap();
+            assert_eq!(
+                store.offer_newest_at_or_below(u64::MAX).unwrap().height,
+                200
+            );
+            damage_meta(&path.join("200.summary"), field);
+
+            assert_eq!(
+                store.offer_newest_at_or_below(u64::MAX).unwrap().height,
+                100,
+                "{field}: the damaged one is skipped"
+            );
+            assert!(store.offer_at(200).is_none(), "{field}");
+            assert_eq!(store.heights(), vec![100], "{field}");
+            assert!(
+                !path.join("200.summary").exists() && !path.join("200.snapshot").exists(),
+                "{field}: dropped the way a damaged chunk drops it"
+            );
+            assert!(
+                store.offer_at(100).is_some(),
+                "{field}: the intact one stays"
+            );
+
+            // The same damage found at a restart, before anything is offered.
+            let store = SummaryStore::open(&path).unwrap();
+            store.register(built(300, 3, 1000)).unwrap();
+            damage_meta(&path.join("300.summary"), field);
+            drop(store);
+            let reopened = SummaryStore::open(&path).unwrap();
+            assert_eq!(reopened.heights(), vec![100], "{field}");
+            assert!(!path.join("300.snapshot").exists(), "{field}");
+        }
+    }
+
+    // A damaged chunk cannot be seen without reading the snapshot, which an
+    // offer does not do: it is still offered, and dropped the first time the
+    // chunk is served (see `a_damaged_snapshot_file_is_dropped_the_first_time_it_is_served`).
+    #[test]
+    fn a_damaged_chunk_is_caught_when_served_not_when_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("summaries");
+        let store = SummaryStore::open(&path).unwrap();
+        let stored = store.register(built(100, 3, 1000)).unwrap();
+        damage_byte(&path.join("100.snapshot"), 10);
+
+        assert!(store.offer_at(100).is_some());
+        assert!(store.read_chunk(100, &stored.hash, 0, 10).is_err());
+        assert!(store.offer_at(100).is_none());
+        assert!(store.offer_newest_at_or_below(u64::MAX).is_none());
     }
 }

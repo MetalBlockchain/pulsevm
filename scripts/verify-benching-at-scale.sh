@@ -3,15 +3,15 @@
 # on a real cluster (21 equal-weight validators in CI).
 #
 # Background, stated carefully because an earlier version of this comment got
-# it wrong. MetalGo benches a validator whose consensus polls keep failing, but
-# never more than a cap of the total stake: (1 - alpha_confidence/k) / 3. With
-# the settings Paul's rehearsal reported that is 8.33%, and the cap does NOT
-# depend on how many validators there are. What depends on the validator count
-# is one node's weight: at five equal validators a node is 20%, above the cap,
-# so it can never be benched and, while it fails polls, the others stall; at 21
-# it is 4.76%, below the cap, so it can be benched and the others recover.
-# That is the hypothesis this script tests. It is a measurement of a real
-# cluster, not a proof about MetalGo's parameters on the real subnet.
+# it wrong. A consensus poll samples 20 stake-weighted slots and ends at 15
+# votes, so it fails only when the silent validator holds 6 or more of them.
+# At five equal validators one node is 20% and fails about one poll in five;
+# at 21 it is 4.76% and rarely reaches 6 slots, so the others keep going.
+# Benching is not the reason: a benched peer is still sampled, so benching
+# removes the wait for its answer, not the failed poll (Paul's reading of
+# MetalGo 1.14.2). That is the hypothesis this script tests. It is a
+# measurement of a real cluster, not a proof about MetalGo's parameters on
+# the real subnet.
 #
 # Scenarios (PULSEVM_BENCHING_SCENARIOS, comma separated, run in this order):
 #   stop     SIGSTOP the victim (MetalGo, or its plugin) for a while, then

@@ -324,6 +324,16 @@ it would sign: it writes and delivers no confirmation and records the refusal
 durably. See `docs/xpr-cutover-operations.md`, "A successor signing id equal to
 the source: preflight cannot see it before H".
 
+The coordinator tool applies the same rule. `xpr_halt_ceremony declare` checks
+whichever of `--genesis` and `--platform-chain-id` it is given, and passes when
+it is given neither, which is the normal case before H. `xpr_halt_ceremony
+confirm` always has both, so it is where the check cannot be skipped: with a
+genesis pinned to the source chain id (or, unpinned, a platform id equal to it)
+it exits 1 with "refusing to confirm: ... must differ from the source chain id"
+before any key signs, and writes no confirmation file. A rehearsal measured the
+old behaviour: confirm signed and wrote that file, and only the voter refused.
+`chain-id` signs and writes nothing.
+
 **The conversion must be complete.** `xpr_import_check` refuses to write a
 migration checkpoint without the v2 deferred-transaction sidecar (with
 `source_chain_id`), because a sidecar-less conversion drops the

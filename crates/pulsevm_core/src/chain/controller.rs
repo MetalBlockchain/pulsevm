@@ -75,6 +75,8 @@ use crate::{
         },
         resource_limits::ResourceLimitsManager,
         state_history::{
+            ChecksumSidecar,
+            ChecksumSidecarRepair,
             ShLogError,
             StateHistoryLog,
             StateHistoryLogCheckpoint,
@@ -169,6 +171,56 @@ use spdlog::{
 };
 
 pub type ApplyHandlerFn = fn(&mut ApplyContext, &mut Database, &Action) -> Result<(), ChainError>;
+
+/// What start-up says about the chain-state checksums. A missing record is
+/// not a reason to refuse (a crash between the log append and the sidecar
+/// write leaves one), but an operator who lost the sidecar must be able to see
+/// that the newest entries went unchecked, which used to happen without a line.
+fn checksum_startup_lines(
+    sums_path: &Path,
+    repair: Option<&ChecksumSidecarRepair>,
+    checked: u32,
+    unrecorded: u32,
+    window: u32,
+) -> Vec<(spdlog::Level, String)> {
+    let mut lines = Vec::new();
+    match repair {
+        Some(ChecksumSidecarRepair::MovedOldFormat { from, to }) => lines.push((
+            spdlog::Level::Warn,
+            format!(
+                "chain state checksum file {} is in the header-less format of earlier builds; moved it to {} and started without it. The newest chain-state entries are not checksum-protected until {window} new blocks have been accepted",
+                from.display(),
+                to.display()
+            ),
+        )),
+        Some(ChecksumSidecarRepair::TruncatedTornTail { from, to }) => lines.push((
+            spdlog::Level::Warn,
+            format!(
+                "chain state checksum file {} ended in {} bytes that are not a whole record (a power cut or failed write leaves this; so do stray bytes added at the end). The records before them passed their checks, so the file was cut back from {from} to {to} bytes to keep new records on the record grid",
+                sums_path.display(),
+                from - to
+            ),
+        )),
+        None => {}
+    }
+    if unrecorded > 0 {
+        lines.push((
+            spdlog::Level::Warn,
+            format!(
+                "{unrecorded} of the {checked} newest chain-state entries checked at start-up have no checksum record in {}: they were checked for structure and block id only, so damage inside a row would not have been seen",
+                sums_path.display()
+            ),
+        ));
+    } else if checked > 0 {
+        lines.push((
+            spdlog::Level::Info,
+            format!(
+                "all {checked} newest chain-state entries checked at start-up matched their checksums"
+            ),
+        ));
+    }
+    lines
+}
 pub type ApplyHandlerMap = HashMap<
     (Name, Name, Name), // (receiver, contract, action)
     ApplyHandlerFn,
@@ -642,6 +694,10 @@ pub struct Controller {
     block_log: Option<StateHistoryLog>,
     trace_log: Option<StateHistoryLog>,
     chain_state_log: Option<StateHistoryLog>,
+    /// The checksum lines the last start-up logged, so tests can see them
+    /// without capturing the process-wide logger.
+    #[cfg(test)]
+    checksum_startup_lines: Vec<(spdlog::Level, String)>,
     /// An accepted block whose block-log append reached disk but whose Arena WAL
     /// frame did not. After rebuilding the controller at the durable revision,
     /// live initialization independently verifies and executes this block.
@@ -1302,26 +1358,49 @@ impl StagedSummary {
     pub fn build(self) -> Result<BuiltSummary, ChainError> {
         let StagedSummary { job, pending } = self;
         let built = job.build()?;
-        let chunk_merkle_leaves = state_sync::chunk_leaves(&built.envelope);
-        let chunk_merkle_root = state_sync::chunk_merkle_root(&chunk_merkle_leaves);
-        let summary = Controller::summary_from(
+        BuiltSummary::new(
             &pending.block,
             &pending.schedule,
             pending.protocol_commitment,
             built.state_root,
-            built.envelope.len() as u64,
-            &built.hash,
+            built.hash,
+            built.envelope,
+        )
+    }
+}
+
+impl BuiltSummary {
+    /// Describe `envelope` (whose hash is `hash`) as the snapshot of the state
+    /// at `block`: its chunk commitment, the summary bytes peers vote on, and
+    /// their id.
+    pub fn new(
+        block: &SignedBlock,
+        schedule: &ProducerSchedule,
+        protocol_commitment: crate::chain::protocol_features::ProtocolScheduleCommitment,
+        state_root: [u8; 32],
+        hash: [u8; 32],
+        envelope: Vec<u8>,
+    ) -> Result<Self, ChainError> {
+        let chunk_merkle_leaves = state_sync::chunk_leaves(&envelope);
+        let chunk_merkle_root = state_sync::chunk_merkle_root(&chunk_merkle_leaves);
+        let summary = Controller::summary_from(
+            block,
+            schedule,
+            protocol_commitment,
+            state_root,
+            envelope.len() as u64,
+            &hash,
             &chunk_merkle_root,
         )?;
         Ok(BuiltSummary {
             height: summary.height,
             id: summary.id,
             bytes: summary.bytes,
-            hash: built.hash,
+            hash,
             chunk_merkle_root,
             chunk_merkle_leaves,
-            state_root: built.state_root,
-            envelope: built.envelope,
+            state_root,
+            envelope,
         })
     }
 }
@@ -1422,6 +1501,8 @@ impl Controller {
             block_log: None,
             trace_log: None,
             chain_state_log: None,
+            #[cfg(test)]
+            checksum_startup_lines: Vec::new(),
             pending_accepted_recovery: None,
             node_config: None,
             state_discarded: false,
@@ -1652,6 +1733,18 @@ impl Controller {
             .as_ref()
             .map_or(10, |config| config.empty_block_interval_slots());
         std::time::Duration::from_millis(u64::from(slots) * 500)
+    }
+
+    /// How old the block the next build would sit on is, in whole slots the
+    /// way `build_block` counts them, so the heartbeat can ask for an empty
+    /// block exactly when the builder would take it. A couple of field reads
+    /// and one map lookup: cheap enough to call every slot. `None` when the
+    /// preferred block is unknown, where a build would fail anyway.
+    pub fn preferred_head_age(&self) -> Option<std::time::Duration> {
+        let parent = self.timestamp_for_parent(&self.preferred_id).ok()?;
+        let now: BlockTimestamp = TimePoint::now().into();
+        let slots = now.slot().saturating_sub(parent.slot());
+        Some(std::time::Duration::from_millis(u64::from(slots) * 500))
     }
 
     pub fn block_production_enabled(&self) -> bool {
@@ -5557,7 +5650,7 @@ impl Controller {
     /// unterminated-early `table_delta[]` sequence (the same decoder
     /// `pack_deltas`'s own round-trip test uses).
     fn verify_chain_state_log_tail(
-        &self,
+        &mut self,
         start: u32,
         end: u32,
         count: u32,
@@ -5565,16 +5658,58 @@ impl Controller {
         let Some(log) = self.chain_state_log.as_ref() else {
             return Ok(());
         };
+        let sidecar_refused = |error: ShLogError| {
+            ChainError::DatabaseError(format!(
+                "{error}. To start without the old records, stop the node, move {} out of the data directory and start again: new entries are checksummed from then on, entries already in the log are not",
+                log.sums_path().display()
+            ))
+        };
+        // Classified before the log is read, repaired only after it has passed:
+        // a refused start leaves every file as it was found.
+        let sidecar = log.inspect_checksum_sidecar().map_err(sidecar_refused)?;
+        let (checked, unrecorded) =
+            self.verify_chain_state_entries(log, &sidecar, start, end, count)?;
+        let repair = log
+            .repair_checksum_sidecar(&sidecar)
+            .map_err(sidecar_refused)?;
+        let lines =
+            checksum_startup_lines(log.sums_path(), repair.as_ref(), checked, unrecorded, count);
+        for (level, line) in &lines {
+            if *level == spdlog::Level::Warn {
+                warn!("{line}");
+            } else {
+                info!("{line}");
+            }
+        }
+        #[cfg(test)]
+        {
+            self.checksum_startup_lines = lines;
+        }
+        Ok(())
+    }
+
+    /// The structure, block-id and checksum checks of the newest `count`
+    /// chain-state entries. Returns how many were checked and how many of
+    /// those had no checksum record to compare with.
+    fn verify_chain_state_entries(
+        &self,
+        log: &StateHistoryLog,
+        sidecar: &ChecksumSidecar,
+        start: u32,
+        end: u32,
+        count: u32,
+    ) -> Result<(u32, u32), ChainError> {
         let Some((state_start, state_end)) = log.range() else {
-            return Ok(());
+            return Ok((0, 0));
         };
         let first = start
             .max(state_start)
             .max(end.saturating_sub(count.saturating_sub(1)));
         let last = end.min(state_end);
         if first > last {
-            return Ok(());
+            return Ok((0, 0));
         }
+        let mut unrecorded = 0;
         for height in first..=last {
             let block = self.read_logged_block(height)?.ok_or_else(|| {
                 ChainError::DatabaseError(format!(
@@ -5608,17 +5743,22 @@ impl Controller {
             // would quietly run without the protection. It is not rebuilt here
             // because nothing independent of the sidecar can vouch for these
             // payloads, so a rebuild would bless whatever damage the log has.
-            log.verify_checksum(height, &bytes).map_err(|error| match error {
-                ShLogError::SidecarDamaged { .. } => ChainError::DatabaseError(format!(
-                    "{error} (found while checking block {height}). To start without the old records, stop the node, delete {} and start again: new entries are checksummed from then on, entries already in the log are not",
-                    log.sums_path().display()
-                )),
-                _ => ChainError::DatabaseError(format!(
-                    "chain state log entry at block {height} is damaged: its payload does not match the checksum recorded when it was written"
-                )),
-            })?;
+            let recorded = log
+                .verify_checksum_in(sidecar, height, &bytes)
+                .map_err(|error| match error {
+                    ShLogError::SidecarDamaged { .. } => ChainError::DatabaseError(format!(
+                        "{error} (found while checking block {height}). To start without the old records, stop the node, move {} out of the data directory and start again: new entries are checksummed from then on, entries already in the log are not",
+                        log.sums_path().display()
+                    )),
+                    _ => ChainError::DatabaseError(format!(
+                        "chain state log entry at block {height} is damaged: its payload does not match the checksum recorded when it was written"
+                    )),
+                })?;
+            if !recorded {
+                unrecorded += 1;
+            }
         }
-        Ok(())
+        Ok((last - first + 1, unrecorded))
     }
 
     // ----- state sync (Avalanche StateSyncableVM) -------------------------
@@ -9687,6 +9827,33 @@ mod tests {
         Ok(())
     }
 
+    // The heartbeat asks for an empty block only when this says the parent is
+    // old enough, so it has to agree with the builder's own refusal.
+    #[tokio::test]
+    async fn preferred_head_age_agrees_with_the_empty_block_refusal() -> Result<(), ChainError> {
+        let (mut controller, _key, _chain_id, _temp) = init_test_controller()?;
+        let interval = controller.empty_block_interval();
+        let mut mempool = Mempool::new();
+
+        let age = controller
+            .preferred_head_age()
+            .expect("genesis is a known parent");
+        assert!(age >= interval, "{age:?}");
+        let first = controller.build_block(&mut mempool).await?;
+        controller.set_preferred_id(first.id()?);
+
+        let age = controller
+            .preferred_head_age()
+            .expect("the new block is known");
+        assert!(age < interval, "{age:?}");
+        let error = controller.build_block(&mut mempool).await.unwrap_err();
+        assert!(error.is_empty_block_skipped(), "{error}");
+
+        controller.set_preferred_id(Id::default());
+        assert_eq!(controller.preferred_head_age(), None);
+        Ok(())
+    }
+
     // Refusing to start here used to stall the whole chain under MetalGo.
     #[test]
     fn an_out_of_range_empty_block_interval_starts_at_the_default() -> Result<(), ChainError> {
@@ -11256,22 +11423,23 @@ mod tests {
         Ok(())
     }
 
-    // Rehearsal findings on the sidecar itself: three stray bytes turned the
-    // check off without a word, and one flipped byte refused a good log while
-    // blaming the log. Each must refuse naming the sidecar, leave the files as
-    // found, and start again once the sidecar is deleted as the message says.
+    // Rehearsal findings on the sidecar itself: one flipped byte refused a good
+    // log while blaming the log. Damage to a complete record, to the header, or
+    // in the middle of the file must refuse naming the sidecar, leave the files
+    // as found, and start again once the sidecar is moved as the message says.
+    // (Bytes past the last whole record are a torn tail, handled below.)
     #[tokio::test]
     async fn a_damaged_checksum_sidecar_is_refused_as_sidecar_damage() -> Result<(), ChainError> {
         type Damage = fn(&mut Vec<u8>);
         let damages: [(&str, Damage); 3] = [
-            ("three stray bytes", |bytes| {
-                bytes.extend_from_slice(&[0xab; 3])
-            }),
             ("one flipped byte", |bytes| {
                 let at = bytes.len() - 30;
                 bytes[at] ^= 0x01;
             }),
-            ("truncated", |bytes| bytes.truncate(bytes.len() - 7)),
+            ("bad header", |bytes| bytes[0] ^= 0x01),
+            ("mid-file garbage", |bytes| {
+                bytes.splice(8 + 60..8 + 60, [0xab; 3]);
+            }),
         ];
         for (what, damage) in damages {
             let chain = CrashChain::new(json!({}))?;
@@ -11301,7 +11469,7 @@ mod tests {
                 !error.contains("chain state log entry at block"),
                 "{what}: the log must not be blamed: {error}"
             );
-            assert!(error.contains("delete"), "{what}: {error}");
+            assert!(error.contains("move"), "{what}: {error}");
             assert_eq!(history_files(&chain), before, "{what}: files untouched");
 
             fs::remove_file(&sums).unwrap();
@@ -11310,6 +11478,159 @@ mod tests {
             drop(controller);
             chain.open()?;
         }
+        Ok(())
+    }
+
+    async fn chain_with_three_blocks() -> Result<(CrashChain, std::path::PathBuf), ChainError> {
+        let chain = CrashChain::new(json!({}))?;
+        let mut controller = chain.open()?;
+        for name in ["aa", "bb", "cc"] {
+            chain.accept(&mut controller, name).await?;
+        }
+        drop(controller);
+        let sums = Path::new(chain.path()).join("chain_state_log.sums");
+        Ok((chain, sums))
+    }
+
+    fn warned(controller: &Controller, needle: &str) -> bool {
+        controller
+            .checksum_startup_lines
+            .iter()
+            .any(|(level, line)| *level == spdlog::Level::Warn && line.contains(needle))
+    }
+
+    // Rehearsal: a sidecar ending in a partial record (a power cut, the file
+    // is not fsynced; or stray bytes appended) refused start. When every
+    // record before it passes its own check it is now cut back to the record
+    // grid with a warning, and the earlier records are still enforced.
+    #[tokio::test]
+    async fn a_torn_sidecar_tail_is_cut_back_with_a_warning() -> Result<(), ChainError> {
+        for (what, tail) in [("three stray bytes", 3u64), ("a torn last record", 53)] {
+            let (chain, sums) = chain_with_three_blocks().await?;
+            let clean = fs::read(&sums).unwrap();
+            let mut bytes = clean.clone();
+            if tail == 3 {
+                bytes.extend_from_slice(&[0xab; 3]);
+            } else {
+                bytes.truncate(clean.len() - 7);
+            }
+            fs::write(&sums, &bytes).unwrap();
+
+            let mut controller = chain.open()?;
+
+            let cut_to = if tail == 3 {
+                clean.len()
+            } else {
+                clean.len() - 60
+            };
+            assert_eq!(fs::read(&sums).unwrap(), clean[..cut_to], "{what}");
+            assert!(
+                warned(&controller, "was cut back"),
+                "{what}: {:?}",
+                controller.checksum_startup_lines
+            );
+            if tail != 3 {
+                assert!(
+                    warned(&controller, "1 of the 3 newest chain-state entries"),
+                    "{what}: {:?}",
+                    controller.checksum_startup_lines
+                );
+            }
+            // New records land on the grid: the next start checks them.
+            chain.accept(&mut controller, "dd").await?;
+            drop(controller);
+            let reopened = chain.open()?;
+            if tail == 3 {
+                assert!(
+                    !warned(&reopened, "no checksum record"),
+                    "{what}: {:?}",
+                    reopened.checksum_startup_lines
+                );
+            }
+        }
+        Ok(())
+    }
+
+    // The earlier records survive the cut and still refuse a damaged entry.
+    #[tokio::test]
+    async fn after_a_torn_sidecar_tail_earlier_entries_are_still_checked() -> Result<(), ChainError>
+    {
+        let chain = chain_state_log_with_damage(0, Some(100), true).await?;
+        let sums = Path::new(chain.path()).join("chain_state_log.sums");
+        let mut bytes = fs::read(&sums).unwrap();
+        bytes.extend_from_slice(&[0xab; 3]);
+        fs::write(&sums, &bytes).unwrap();
+        let before = history_files(&chain);
+
+        let error = chain.open().err().expect("must refuse").to_string();
+
+        assert!(
+            error.contains("chain state log entry at block") && error.contains("is damaged"),
+            "{error}"
+        );
+        assert_eq!(history_files(&chain), before, "files untouched");
+        Ok(())
+    }
+
+    // Rehearsal: a node that ran a552c519 has a header-less sidecar with 52-byte
+    // records and refused to start, stalling the other validators until the
+    // file was deleted by hand. It is now moved aside (kept) with a warning.
+    #[tokio::test]
+    async fn an_old_format_sidecar_is_moved_aside_and_the_node_starts() -> Result<(), ChainError> {
+        let (chain, sums) = chain_with_three_blocks().await?;
+        let old: Vec<u8> = (0..4u8).flat_map(|i| [i; 52]).collect();
+        fs::write(&sums, &old).unwrap();
+        let aside = Path::new(chain.path()).join("chain_state_log.sums.old-format");
+
+        let mut controller = chain.open()?;
+
+        assert!(!sums.exists());
+        assert_eq!(fs::read(&aside).unwrap(), old);
+        assert!(
+            warned(&controller, "chain_state_log.sums.old-format"),
+            "{:?}",
+            controller.checksum_startup_lines
+        );
+        assert!(
+            warned(&controller, "until 16 new blocks"),
+            "{:?}",
+            controller.checksum_startup_lines
+        );
+        chain.accept(&mut controller, "dd").await?;
+        drop(controller);
+        chain.open()?;
+        assert_eq!(
+            fs::read(&aside).unwrap(),
+            old,
+            "the moved file is not touched again"
+        );
+        Ok(())
+    }
+
+    // Rehearsal: with the sidecar moved away the node started without a line,
+    // even with the newest entry damaged. It must say how many of the checked
+    // entries had nothing to compare with.
+    #[tokio::test]
+    async fn a_missing_sidecar_is_named_at_start_up() -> Result<(), ChainError> {
+        let (chain, sums) = chain_with_three_blocks().await?;
+        let controller = chain.open()?;
+        assert!(
+            controller
+                .checksum_startup_lines
+                .iter()
+                .any(|(level, line)| *level == spdlog::Level::Info && line.contains("matched")),
+            "{:?}",
+            controller.checksum_startup_lines
+        );
+        drop(controller);
+
+        fs::remove_file(&sums).unwrap();
+        let controller = chain.open()?;
+        assert!(
+            warned(&controller, "3 of the 3 newest chain-state entries"),
+            "{:?}",
+            controller.checksum_startup_lines
+        );
         Ok(())
     }
 

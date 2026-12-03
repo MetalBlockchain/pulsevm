@@ -49,6 +49,9 @@ fn usage() {
     eprintln!(
         "  observes one head, so disagreement means the network is not frozen and the tool refuses."
     );
+    eprintln!(
+        "  confirm refuses, before signing, a genesis whose signing id (its chain_id pin, else --platform-chain-id) equals the declaration's source chain"
+    );
     eprintln!("  The successor chain id is derived from the migration genesis (the same");
     eprintln!("  bytes the new network boots from), never typed by hand.");
     eprintln!("  --platform-chain-id (the MetalGo blockchain id wallets sign under) is bound");
@@ -476,6 +479,16 @@ fn confirm(request: &ConfirmRequest) -> Result<String, String> {
         .map_err(|error| format!("read declaration {}: {error}", request.declaration))?;
     let declaration: HaltDeclaration =
         serde_json::from_slice(&raw).map_err(|error| format!("parse declaration: {error}"))?;
+    // Declare usually runs before the genesis exists and so had nothing to
+    // compare. Here both the genesis and the platform id are required, so this
+    // is the first point the rule can always decide, and the last one before a
+    // quorum signs something the restore gate will throw away with XPR paused.
+    check_signing_domain(
+        &declaration.source_chain_id,
+        Some(&request.genesis),
+        Some(&request.platform_chain_id),
+    )
+    .map_err(|error| format!("refusing to confirm: {error}"))?;
     if declaration.last_height != request.height {
         return Err(format!(
             "declaration height {} does not match --height {}",
@@ -645,6 +658,102 @@ mod tests {
         assert!(check_signing_domain(&source, Some(&pinned_elsewhere), Some(&source)).is_ok());
         // A genesis that was named but cannot be read is an error, not a pass.
         assert!(check_signing_domain(&source, Some("/nonexistent/genesis.json"), None).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // Paul's rehearsal: declare ran before the genesis existed (nothing to
+    // compare, so it passed), the genesis then arrived pinned to the source
+    // chain id, and confirm signed it. Only the voter refused. The confirmation
+    // is the artifact the restore gate reads, so confirm has to refuse too and
+    // leave nothing on disk an agent could count.
+    #[test]
+    fn confirming_refuses_a_genesis_pinned_to_the_source_chain_and_writes_nothing() {
+        let source = "41".repeat(32);
+        let checkpoint = "ab".repeat(32);
+        let dir = scratch("confirm-domain");
+        let key = pulsevm_crypto::K1PrivateKey::from_seed_string("halt-ceremony-test").unwrap();
+        let roster = dir.join("roster.json");
+        std::fs::write(
+            &roster,
+            format!(
+                r#"[{{"producer":"prod.a","key":"{}","weight":"1"}}]"#,
+                key.public_key()
+            ),
+        )
+        .unwrap();
+        let declaration = dir.join("declaration.json");
+        super::declare(&super::DeclareRequest {
+            height: 100,
+            source_chain: source.clone(),
+            roster: roster.to_str().unwrap().to_owned(),
+            contract: None,
+            platform_chain_id: None,
+            genesis: None,
+            keys: vec![key.to_string()],
+            out: declaration.to_str().unwrap().to_owned(),
+        })
+        .expect("with nothing pinned yet the declaration is signed");
+        let genesis = |name: &str, chain_id: Option<&str>| {
+            let id = chain_id
+                .map(|id| format!(r#","chain_id":"{id}""#))
+                .unwrap_or_default();
+            let path = dir.join(name);
+            std::fs::write(
+                &path,
+                format!(
+                    r#"{{"initial_timestamp":"2023-01-01T00:00:00","initial_key":"PUB_K1_8fsJkG5ka4o1G1wBhySUavHuGqstcjtXMrquxiRWVcYw8ZvZLX","initial_configuration":{{"max_block_net_usage":1048576,"target_block_net_usage_pct":1000,"max_transaction_net_usage":524288,"base_per_transaction_net_usage":12,"net_usage_leeway":500,"context_free_discount_net_usage_num":20,"context_free_discount_net_usage_den":100,"max_block_cpu_usage":3000000000,"target_block_cpu_usage_pct":2500,"max_transaction_cpu_usage":1000000000,"min_transaction_cpu_usage":100000,"max_transaction_lifetime":3600,"deferred_trx_expiration_window":600,"max_transaction_delay":3888000,"max_inline_action_size":4096,"max_inline_action_depth":6,"max_authority_depth":6,"max_action_return_value_size":256}},"migration_checkpoint_sha256":"{checkpoint}"{id}}}"#
+                ),
+            )
+            .unwrap();
+            path.to_str().unwrap().to_owned()
+        };
+        let request =
+            |genesis: String, platform: &str, out: &std::path::Path| super::ConfirmRequest {
+                declaration: declaration.to_str().unwrap().to_owned(),
+                height: 100,
+                pause_heads: vec![120],
+                pause_block_id: "22".repeat(32),
+                block_id: "11".repeat(32),
+                checkpoint: checkpoint.clone(),
+                genesis,
+                platform_chain_id: platform.to_owned(),
+                keys: vec![key.to_string()],
+                out: out.to_str().unwrap().to_owned(),
+            };
+
+        // Control: a distinct pin confirms, so the refusal below is the signing
+        // domain and not some other gap in the fixture.
+        let good = dir.join("good.json");
+        let other = "51".repeat(32);
+        super::confirm(&request(
+            genesis("elsewhere.json", Some(&"bb".repeat(32))),
+            &other,
+            &good,
+        ))
+        .expect("a successor with its own signing id confirms");
+        assert!(good.exists());
+
+        let out = dir.join("confirmation.json");
+        let pinned_to_source = genesis("pinned-source.json", Some(&source));
+        let unpinned = genesis("unpinned.json", None);
+        // The pin decides when there is one; without it the platform id is
+        // what wallets sign under, so that one equal to the source refuses too.
+        for (genesis, platform) in [(pinned_to_source, &other), (unpinned, &source)] {
+            let error = super::confirm(&request(genesis, platform, &out))
+                .expect_err("a successor signing under the source chain id was confirmed");
+            assert!(
+                error.contains("must differ from the source chain id"),
+                "{error}"
+            );
+            assert!(!out.exists(), "a refused confirmation was written anyway");
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("confirmation"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

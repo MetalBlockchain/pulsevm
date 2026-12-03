@@ -2,12 +2,11 @@ name: Benching at scale
 
 # What one failing validator does to the others' block production in a
 # 21-equal-weight-validator committee, where a 5-equal-weight one stalls.
-# MetalGo benches a validator whose polls keep failing, up to a cap of
-# (1 - alpha_confidence / k) / 3 of the stake: 8.33% with the settings the
-# rehearsal reported, at ANY validator count. What the count changes is one
-# node's weight: 20% at five (above the cap, never benched, the other four
-# stall while it fails polls), 4.76% at 21 (below the cap, so it can be
-# benched). See docs/xpr-cutover-operations.md, "benching". This boots a real
+# A poll samples 20 stake-weighted slots and fails only when the silent
+# validator holds 6 or more of them. One node is 20% of the stake at five
+# (about one poll in five fails and the other four stall) and 4.76% at 21
+# (it rarely reaches 6 slots). Benching is not the reason: a benched peer is
+# still sampled. See docs/xpr-cutover-operations.md, "stall". This boots a real
 # 21-node MetalGo+PulseVM cluster (no XPR/Leap/migration involved; a plain
 # genesis boot is enough for MetalGo-level liveness) and then, per scenario,
 # judges every 10 s window for every surviving node:

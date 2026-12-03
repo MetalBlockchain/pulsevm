@@ -1,0 +1,95 @@
+{
+ "about": "Canned inputs for scripts/ci/api-conformance.py self-test. The two packing vectors are transactions whose ids a Leap 5.0.3 node computed in the 2026-11-28 rehearsal (get_transaction_id, and the id in an expired_tx_exception); the key pair is one public key in both spellings.",
+ "ripemd160": [
+  {"in": "", "out": "9c1185a5c5e9fc54612808977ee8f548b2258d31"},
+  {"in": "abc", "out": "8eb208f7e05d987a9b044a8e98c6b087f15a0bfc"},
+  {"in": "message digest", "out": "5d0689ef49d2fae572b881b123a85ffa21595f36"},
+  {"in": "12345678901234567890123456789012345678901234567890123456789012345678901234567890", "out": "9b752e45573d4b39f4dbd3323cab82bf63326bfb"}
+ ],
+ "keys": [
+  {"eos": "EOS6zBp8vQZ36AjTbvNbYskQ7Mzucu9mMMw1woQuJyv1i89XbYhKr", "pub_k1": "PUB_K1_6zBp8vQZ36AjTbvNbYskQ7Mzucu9mMMw1woQuJyv1i89YeiGgw"}
+ ],
+ "names": [
+  {"name": "eosio", "le_hex": "0000000000ea3055"},
+  {"name": "eosio.token", "le_hex": "00a6823403ea3055"},
+  {"name": "transfer", "le_hex": "000000572d3ccdcd"},
+  {"name": "active", "le_hex": "00000000a8ed3232"},
+  {"name": "conform.none", "le_hex": "a0269d405eba2645"}
+ ],
+ "packing": [
+  {
+   "name": "get_transaction_id body",
+   "transaction": {"expiration": "2020-01-01T00:00:00", "ref_block_num": 29813, "ref_block_prefix": 3336436344, "max_net_usage_words": 0, "max_cpu_usage_ms": 0, "delay_sec": 0, "context_free_actions": [],
+    "actions": [{"account": "eosio.token", "name": "transfer", "authorization": [{"actor": "eosio", "permission": "active"}], "data": "0000000000ea305500408c7a02ea3055102700000000000004585052000000000b636f6e666f726d616e6365"}], "transaction_extensions": []},
+   "leap_id": "d729b223bda4ae74a49d742c15dfbc64cb1ff31197b37cd0c147b81348aa128e"
+  },
+  {
+   "name": "expired self-transfer",
+   "transaction": {"expiration": "2020-01-01T00:00:00", "ref_block_num": 29813, "ref_block_prefix": 3336436344, "max_net_usage_words": 0, "max_cpu_usage_ms": 0, "delay_sec": 0, "context_free_actions": [],
+    "actions": [{"account": "eosio.token", "name": "transfer", "authorization": [{"actor": "conform.none", "permission": "active"}], "data": "a0269d405eba264500408c7a02ea30551027000000000000045850520000000018636f6e666f726d616e63653a206e65766572206c616e6473"}], "transaction_extensions": []},
+   "packed_hex": "00e10b5e757478faddc6000000000100a6823403ea3055000000572d3ccdcd01a0269d405eba264500000000a8ed323239a0269d405eba264500408c7a02ea30551027000000000000045850520000000018636f6e666f726d616e63653a206e65766572206c616e647300",
+   "leap_id": "12a935a409de4bd131fd2bf230d7a056335893c6f95226b2812170f1e22cdaab"
+  }
+ ],
+ "doc_501_routes": ["compute_transaction", "get_block_header_state", "get_scheduled_transactions", "send_read_only_transaction"],
+ "classify": [
+  {"name": "same bytes", "req": {"tags": ["get_info"]}, "a": {"status": 200, "body": {"x": 1}}, "b": {"status": 200, "body": {"x": 1}}, "want": "identical"},
+  {"name": "volatile field compared by shape", "req": {"tags": ["get_info"], "volatile": ["head_block_num"]},
+   "a": {"status": 200, "body": {"head_block_num": 1, "x": 1}}, "b": {"status": 200, "body": {"head_block_num": 2, "x": 1}}, "want": "equal-after-normalization"},
+  {"name": "volatile field of another type", "req": {"tags": ["get_info"], "volatile": ["total_cpu_weight"]},
+   "a": {"status": 200, "body": {"total_cpu_weight": "5"}}, "b": {"status": 200, "body": {"total_cpu_weight": 5}}, "want": "DIFF"},
+  {"name": "ignored field", "req": {"tags": ["get_info"], "ignore": ["pulsevm_head_block_time"]},
+   "a": {"status": 200, "body": {"x": 1}}, "b": {"status": 200, "body": {"x": 1, "pulsevm_head_block_time": "t"}}, "want": "equal-after-normalization"},
+  {"name": "unordered array", "req": {"tags": ["get_supported_apis"], "unordered": ["apis"]},
+   "a": {"status": 200, "body": {"apis": ["b", "a"]}}, "b": {"status": 200, "body": {"apis": ["a", "b"]}}, "want": "equal-after-normalization"},
+  {"name": "masked numbers in a 2xx error text", "req": {"tags": ["push_transactions"], "mask": ["*.processed.error"]},
+   "a": {"status": 202, "body": [{"processed": {"error": "expired at 2026-11-28T08:00:00.000 block 2782336"}}]},
+   "b": {"status": 202, "body": [{"processed": {"error": "expired at 2026-12-01T09:00:00 block 1234567"}}]}, "want": "equal-after-normalization"},
+  {"name": "error that differs only in file and line", "req": {"tags": ["get_account"]},
+   "a": {"status": 400, "body": {"code": 400, "message": "Account Query Exception", "error": {"code": 3060002, "name": "account_query_exception", "what": "Account Query Exception", "details": [{"message": "unknown key", "file": "a.cpp", "line_number": 1, "method": "m"}]}}},
+   "b": {"status": 400, "body": {"code": 400, "message": "Account Query Exception", "error": {"code": 3060002, "name": "account_query_exception", "what": "Account Query Exception", "details": [{"message": "unknown key", "file": "", "line_number": 0}]}}},
+   "want": "equal-after-normalization"},
+  {"name": "parse error with the wrong body code", "req": {"tags": ["get_account"]},
+   "a": {"status": 400, "body": {"code": 400, "message": "Invalid Request", "error": {"code": 3200006, "name": "invalid_http_request", "what": "invalid http request"}}},
+   "b": {"status": 400, "body": {"code": 500, "message": "Invalid Request", "error": {"code": 0, "name": "parse_error", "what": "Invalid JSON"}}},
+   "want": "error-shape-diff"},
+  {"name": "Leap answers, PulseVM router 404s", "req": {"tags": ["get_producers"]},
+   "a": {"status": 200, "body": {"rows": []}}, "b": {"status": 404, "body": "404 page not found\n"}, "want": "DIFF"},
+  {"name": "both 404, one plain text", "req": {"tags": ["get_actions"]},
+   "a": {"status": 404, "body": {"code": 404, "message": "Not Found", "error": {"code": 0, "name": "exception"}}}, "b": {"status": 404, "body": "404 page not found\n"}, "want": "error-shape-diff"},
+  {"name": "documented 501", "req": {"tags": ["compute_transaction"]}, "cov": {"b501": true},
+   "a": {"status": 500, "body": {"code": 500}}, "b": {"status": 501, "body": {"code": 501, "message": "not served"}}, "want": "B-501-expected"},
+  {"name": "undocumented 501 against an answer", "req": {"tags": ["get_info"]}, "cov": {"b501": false},
+   "a": {"status": 200, "body": {"x": 1}}, "b": {"status": 501, "body": {"code": 501}}, "want": "DIFF"},
+  {"name": "202 is not 200", "req": {"tags": ["send_transaction2"]},
+   "a": {"status": 202, "body": {"transaction_id": "t"}}, "b": {"status": 200, "body": {"transaction_id": "t"}}, "want": "DIFF"},
+  {"name": "CORS preflight, same verdict in other words", "req": {"tags": ["get_info"], "cors": "preflight", "headers": {"origin": "https://dapp.example.org", "access-control-request-method": "POST", "access-control-request-headers": "content-type"}},
+   "a": {"status": 200, "body": "", "headers": {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "Content-Type"}},
+   "b": {"status": 204, "body": "", "headers": {"access-control-allow-origin": "*", "access-control-allow-headers": "content-type, x-other"}}, "want": "equal-after-normalization"},
+  {"name": "CORS preflight, header refused on one side", "req": {"tags": ["get_info"], "cors": "preflight", "headers": {"origin": "https://dapp.example.org", "access-control-request-method": "POST", "access-control-request-headers": "content-type"}},
+   "a": {"status": 200, "body": "", "headers": {"Access-Control-Allow-Origin": "*"}},
+   "b": {"status": 200, "body": "", "headers": {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "Content-Type"}}, "want": "DIFF"},
+  {"name": "no answer from B", "req": {"tags": ["get_info"]}, "a": {"status": 200, "body": {"x": 1}}, "b": {"error": "ConnectionRefusedError"}, "want": "transport-error"}
+ ],
+ "ratchet": {
+  "corpus_ids": ["same", "better", "worse", "prov", "new", "moved", "ok-unlisted"],
+  "baseline": {
+   "same": {"class": "DIFF", "a_status": 200, "b_status": 404},
+   "better": {"class": "error-shape-diff"},
+   "worse": {"class": "error-shape-diff"},
+   "prov": {"class": "equal-after-normalization", "provisional": true},
+   "moved": {"class": "error-shape-diff", "a_status": 400, "b_status": 404},
+   "gone": {"class": "DIFF"}
+  },
+  "results": [
+   {"id": "same", "cls": "DIFF", "a": 200, "b": 404},
+   {"id": "better", "cls": "identical", "a": 400, "b": 400},
+   {"id": "worse", "cls": "DIFF", "a": 400, "b": 200},
+   {"id": "prov", "cls": "DIFF", "a": 200, "b": 500},
+   {"id": "new", "cls": "error-shape-diff", "a": 400, "b": 500},
+   {"id": "moved", "cls": "error-shape-diff", "a": 400, "b": 500},
+   {"id": "ok-unlisted", "cls": "identical", "a": 200, "b": 200}
+  ],
+  "want": {"regressed": ["new", "worse"], "provisional": ["prov"], "improved": ["better"], "moved": ["moved"], "stale": ["gone"]}
+ }
+}

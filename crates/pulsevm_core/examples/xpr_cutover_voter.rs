@@ -60,7 +60,10 @@ use serde::{
 
 macro_rules! log_line {
     ($($arg:tt)*) => {{
-        println!("[cutover-voter {}] {}", now_stamp(), format!($($arg)*));
+        let line = format!($($arg)*);
+        #[cfg(test)]
+        tests::LOGGED.with(|logged| logged.borrow_mut().push(line.clone()));
+        println!("[cutover-voter {}] {}", now_stamp(), line);
     }};
 }
 
@@ -3110,6 +3113,10 @@ async fn run(config: &LoadedConfig, dry_run: bool, max_polls: u64) -> Result<(),
     let mut settle: (Option<String>, u32) = (None, 0);
     let mut pause_note = String::new();
     let mut last_note = String::new();
+    // Each refusal gets its own slot: the vote refusal and the signing
+    // refusal hold together for as long as the pause does.
+    let mut vote_refusal_log = RepeatLog::default();
+    let mut signing_refusal_log = RepeatLog::default();
     let mut polls = 0u64;
     loop {
         polls += 1;
@@ -3224,7 +3231,11 @@ async fn run(config: &LoadedConfig, dry_run: bool, max_polls: u64) -> Result<(),
                 "{PIN_ABORT_PREFIX}the live active schedule no longer hashes to confirmation.schedule_sha256 (a schedule version bump?): abort this round before H, publish the new hash, rebuild the genesis and ceremony id, and re-run the declaration"
             ));
         }
-        match decide(config, &view) {
+        let decision = decide(config, &view);
+        if !matches!(decision, Decision::Refuse(_)) {
+            vote_refusal_log.clear();
+        }
+        match decision {
             Decision::Vote => {
                 if dry_run {
                     log_line!(
@@ -3253,7 +3264,7 @@ async fn run(config: &LoadedConfig, dry_run: bool, max_polls: u64) -> Result<(),
                 note_throttled(&mut last_note, &mut polls, &format!("waiting: {reason}"));
             }
             Decision::Refuse(reason) => {
-                note_throttled(&mut last_note, &mut polls, &format!("refusing: {reason}"));
+                note_repeating(&mut vote_refusal_log, &format!("refusing: {reason}"));
             }
         }
         // The pause comes first. It is awaited before anything that talks to
@@ -3360,17 +3371,26 @@ async fn run(config: &LoadedConfig, dry_run: bool, max_polls: u64) -> Result<(),
         // re-asserts it after a nodeos restart, so the refusal is made
         // unmistakable on disk instead of through the exit code.
         let refusal = sign_due.then(|| signing_refusal(config)).flatten();
+        if refusal.is_none() {
+            signing_refusal_log.clear();
+        }
         if let Some(reason) = &refusal {
             if dry_run {
-                note_throttled(
-                    &mut last_note,
-                    &mut polls,
+                note_repeating(
+                    &mut signing_refusal_log,
                     &format!("DRY RUN: would refuse to sign the confirmation: {reason}"),
                 );
             } else if !refusal_recorded {
                 match record_signing_refusal(config, reason) {
                     Ok((marker, aside)) => {
                         refusal_recorded = true;
+                        // The ALARM below says it; the per-poll reminder
+                        // starts counting from here instead of repeating it
+                        // on the very next poll.
+                        let _ = signing_refusal_log.note(
+                            std::time::Instant::now(),
+                            &format!("signing refused: {reason}"),
+                        );
                         log_line!(
                             "ALARM event=cutover.signing_refused producer={} outcome=failure: {reason}; no confirmation is signed or delivered for this declaration, recorded in {}{}. The pause is unaffected",
                             config.inner.producer,
@@ -3383,9 +3403,8 @@ async fn run(config: &LoadedConfig, dry_run: bool, max_polls: u64) -> Result<(),
                                 .unwrap_or_default()
                         );
                     }
-                    Err(error) => note_throttled(
-                        &mut last_note,
-                        &mut polls,
+                    Err(error) => note_repeating(
+                        &mut signing_refusal_log,
                         &format!(
                             "ALARM event=cutover.signing_refused producer={} outcome=failure: {reason}; nothing is signed, but the refusal could not be recorded ({error}) and is retried every poll",
                             config.inner.producer
@@ -3393,9 +3412,8 @@ async fn run(config: &LoadedConfig, dry_run: bool, max_polls: u64) -> Result<(),
                     ),
                 }
             } else {
-                note_throttled(
-                    &mut last_note,
-                    &mut polls,
+                note_repeating(
+                    &mut signing_refusal_log,
                     &format!("signing refused: {reason}"),
                 );
             }
@@ -3851,6 +3869,66 @@ async fn run_pause_only(state: &PauseState, dry_run: bool, max_polls: u64) -> Re
     }
 }
 
+/// How long a refusal that holds every poll stays quiet before it is logged
+/// again. A refusing voter can sit at the pause for hours; at a 2 s poll an
+/// unthrottled line is 1800 a hour and buries everything else on the host.
+const REPEAT_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Throttle for one condition that is re-evaluated every poll, such as a
+/// refusal. Unlike `note_throttled` it owns its slot, so two conditions that
+/// hold together cannot evict each other and both print every poll, which is
+/// what the refusal lines did. A line differing from the last one (ignoring
+/// digits, since heads and counters tick while the condition stays the same)
+/// prints at once; the same line prints again after `REPEAT_LOG_INTERVAL`
+/// with how many repeats were held back. `clear` when the condition stops, so
+/// its return is logged immediately.
+#[derive(Default)]
+struct RepeatLog {
+    last: Option<(String, std::time::Instant)>,
+    suppressed: u64,
+}
+
+impl RepeatLog {
+    fn key(line: &str) -> String {
+        line.chars().filter(|c| !c.is_ascii_digit()).collect()
+    }
+
+    /// What to print for this occurrence, if anything.
+    fn note(&mut self, now: std::time::Instant, line: &str) -> Option<String> {
+        let key = Self::key(line);
+        match &self.last {
+            Some((last, at)) if *last == key => {
+                let quiet = now.saturating_duration_since(*at);
+                if quiet < REPEAT_LOG_INTERVAL {
+                    self.suppressed += 1;
+                    return None;
+                }
+                let held_back = std::mem::take(&mut self.suppressed);
+                self.last = Some((key, now));
+                Some(format!(
+                    "{line} (repeated {held_back} more time(s) in the last {} s)",
+                    quiet.as_secs()
+                ))
+            }
+            _ => {
+                self.last = Some((key, now));
+                self.suppressed = 0;
+                Some(line.to_owned())
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+fn note_repeating(log: &mut RepeatLog, line: &str) {
+    if let Some(line) = log.note(std::time::Instant::now(), line) {
+        log_line!("{line}");
+    }
+}
+
 fn note_throttled(last_note: &mut String, polls: &mut u64, note: &str) {
     if *last_note != note || *polls % 12 == 0 {
         log_line!("{note}");
@@ -3982,6 +4060,17 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        // What `log_line!` printed on this thread, so a test can count lines.
+        // `#[tokio::test]` runs `run` on the test's own thread.
+        pub(super) static LOGGED: std::cell::RefCell<Vec<String>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn take_logged() -> Vec<String> {
+        LOGGED.with(|logged| std::mem::take(&mut *logged.borrow_mut()))
+    }
 
     fn test_key() -> K1PrivateKey {
         K1PrivateKey::from_seed_string("cutover-voter-test").unwrap()
@@ -5241,6 +5330,83 @@ mod tests {
         run(&restarted, false, 12).await.unwrap();
         assert!(out.exists(), "acknowledged, the corrected round signs");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Paul's rehearsal: a voter refusing a source-pinned genesis wrote two lines
+    // every poll (2 s) for as long as it held the pause. The two repeating
+    // lines shared one throttle slot and kept evicting each other. The ALARM
+    // that records the refusal is a state change and must still be printed.
+    #[tokio::test]
+    async fn a_refusing_voter_logs_each_refusal_once_not_every_poll() {
+        let dir = scratch_dir("refusal-throttle");
+        let config = signable_voter(&dir, &"41".repeat(32));
+        take_logged();
+        run(&config, false, 24).await.unwrap();
+        let logged = take_logged();
+        let count = |needle: &str| logged.iter().filter(|line| line.contains(needle)).count();
+        let dump = logged.join("\n");
+        assert!(
+            count("ALARM event=cutover.signing_refused") >= 1,
+            "the recorded refusal must be logged:\n{dump}"
+        );
+        assert_eq!(
+            count("event=cutover.signing_domain_invalid"),
+            1,
+            "the startup alarm:\n{dump}"
+        );
+        assert_eq!(
+            count("refusing: signing domain"),
+            1,
+            "the vote refusal repeats every poll:\n{dump}"
+        );
+        assert!(
+            count("signing refused: ") <= 1,
+            "the signing refusal repeats every poll:\n{dump}"
+        );
+        assert!(
+            logged.len() <= 10,
+            "{} lines over 24 polls:\n{dump}",
+            logged.len()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_repeating_line_prints_first_then_once_a_minute_with_the_held_back_count() {
+        let start = std::time::Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let mut log = RepeatLog::default();
+        let refusing = "refusing: signing domain: must differ";
+        assert_eq!(log.note(at(0), refusing).as_deref(), Some(refusing));
+        for secs in (2..60).step_by(2) {
+            assert_eq!(log.note(at(secs), refusing), None, "at {secs} s");
+        }
+        assert_eq!(
+            log.note(at(60), refusing).as_deref(),
+            Some(
+                "refusing: signing domain: must differ (repeated 29 more time(s) in the last 60 s)"
+            )
+        );
+        assert_eq!(log.note(at(62), refusing), None);
+        // A head or counter ticking inside the line is the same condition.
+        assert_eq!(
+            log.note(at(64), "head 121 reached H 100"),
+            Some("head 121 reached H 100".into())
+        );
+        assert_eq!(log.note(at(66), "head 122 reached H 100"), None);
+        // A different line is a change of state: printed at once, and it
+        // restarts the count rather than inheriting the old one.
+        assert_eq!(log.note(at(67), refusing).as_deref(), Some(refusing));
+        assert_eq!(log.note(at(68), refusing), None);
+        // The condition went away and came back: its return is news.
+        log.clear();
+        assert_eq!(log.note(at(69), refusing).as_deref(), Some(refusing));
+        assert_eq!(
+            log.note(at(129), refusing).as_deref(),
+            Some(
+                "refusing: signing domain: must differ (repeated 0 more time(s) in the last 60 s)"
+            )
+        );
     }
 
     // Before H there is no genesis and usually no platform id, so preflight has

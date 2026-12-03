@@ -968,6 +968,12 @@ impl Vm for VirtualMachine {
         let mut block_timer = block_timer.write().await;
         block_timer.production_enabled = controller.block_production_enabled();
         block_timer.heartbeat_interval = controller.empty_block_interval();
+        // try_read, not read: this runs every slot and must not queue behind
+        // a build or verify; a busy controller is simply asked next slot.
+        let probed = self.controller.clone();
+        block_timer.head_age = Some(Arc::new(move || {
+            probed.try_read().ok()?.preferred_head_age()
+        }));
         block_timer.start(server_addr.clone()).await;
 
         let last_accepted_block_id = controller.last_accepted_block().id().map_err(|e| {
@@ -1926,6 +1932,7 @@ impl Vm for VirtualMachine {
         let network = self.network_manager.clone();
         let sync_finished = self.sync_finished.clone();
         let summaries = self.summaries.clone();
+        let rpc_service = self.rpc_service.clone();
         tokio::spawn(async move {
             let height = target.height;
             let hash = target.hash;
@@ -1968,6 +1975,9 @@ impl Vm for VirtualMachine {
                         Ok(()) => {
                             info!("state sync applied at height {}", height);
                             drop(controller);
+                            // The blocks the sync skipped were never accepted here, so
+                            // the status store cannot know what they included.
+                            rpc_service.note_state_synced(&target.block);
                             info!(
                                 "authenticated state sync succeeded; prior quarantined data is retained for operator recovery or cleanup"
                             );
@@ -2377,10 +2387,6 @@ mod ram_usage_metric_tests {
 #[cfg(test)]
 mod state_summary_rpc_tests {
     use super::*;
-    use pulsevm_core::{
-        controller::BuiltSummary,
-        id::Id,
-    };
 
     #[tokio::test]
     async fn summary_rpc_methods_only_serve_persisted_summaries() {
@@ -2429,24 +2435,12 @@ mod state_summary_rpc_tests {
         let vm = VirtualMachine::new("127.0.0.1:0".parse().unwrap()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         vm.summaries.open(dir.path().join("summaries")).unwrap();
-        let expected_id_bytes = [0x42; 32];
-        let expected_id = Id::new(expected_id_bytes);
-        let expected_bytes = vec![0x24; 16];
-        let envelope = vec![0x77u8; 300];
-        let chunk_merkle_leaves = pulsevm_core::state_sync::chunk_leaves(&envelope);
-        let chunk_merkle_root = pulsevm_core::state_sync::chunk_merkle_root(&chunk_merkle_leaves);
-        vm.summaries
-            .register_built_for_test(BuiltSummary {
-                height: 4096,
-                id: expected_id,
-                bytes: expected_bytes.clone(),
-                hash: [0x55; 32],
-                chunk_merkle_root,
-                chunk_merkle_leaves,
-                state_root: [0x66; 32],
-                envelope,
-            })
-            .unwrap();
+        // A self-consistent summary: offering one re-checks it against its
+        // own bytes, so made-up bytes are no longer served.
+        let built = pulsevm_core::summary_store::fixture_summary(4096, vec![0x77u8; 300], 0x42);
+        let expected_id_bytes = built.id.as_bytes().to_vec();
+        let expected_bytes = built.bytes.clone();
+        vm.summaries.register_built_for_test(built).unwrap();
 
         let response = vm
             .get_state_summary(Request::new(vm::GetStateSummaryRequest { height: 4096 }))
@@ -2454,7 +2448,7 @@ mod state_summary_rpc_tests {
             .unwrap()
             .into_inner();
         assert_eq!(response.err, 0);
-        assert_eq!(response.id, expected_id_bytes.to_vec());
+        assert_eq!(response.id, expected_id_bytes);
         assert_eq!(response.bytes, expected_bytes);
     }
 }

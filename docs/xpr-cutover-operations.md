@@ -832,27 +832,60 @@ checksum recorded when it was written"). A log with no `.sums` file, an empty on
 entries with no record, is not refused: absence of a checksum is not damage, so
 existing data directories keep starting, and a crash between the log append and the
 sidecar write (the sidecar is then one whole record short) keeps starting too.
-Entries older than the newest 16 are not re-checked.
+Entries older than the newest 16 are not re-checked. Start-up always says what it
+checked: `all N newest chain-state entries checked at start-up matched their
+checksums` (info), or, when some had no record (sidecar deleted, moved, or cut at a
+whole record), a warning `K of the N newest chain-state entries checked at start-up
+have no checksum record in .../chain_state_log.sums`. Before, a node with its sidecar
+gone started without a line, even with its newest entry damaged.
 
-Damage to the sidecar itself is refused as sidecar damage, not log damage. Stray
-bytes on its end, a truncation, a flipped byte in any of its newest 256 records,
-or a missing or wrong format header all stop start-up with "checksum sidecar
+Damage to the sidecar itself is refused as sidecar damage, not log damage: a flipped
+byte in any of its newest 256 complete records, a missing or wrong format header,
+or bytes inserted in the middle (the records after them are then off the record
+grid and fail their own check) all stop start-up with "checksum sidecar
 .../chain_state_log.sums is damaged (...); the log itself was not shown to be
 damaged", and every file is left as found. Before this, three stray bytes threw
 later records off the record grid and silently turned the check off, and one
-flipped byte refused a good log with a message blaming the log. A sidecar written
-by an earlier rehearsal build (no format header) is refused the same way.
+flipped byte refused a good log with a message blaming the log.
 
-Recovery: stop the node, delete `chain_state_log.sums` and start again. Entries
-appended from then on are checksummed; entries already in the log are not, so the
-newest 16 are only structure-checked until 16 new blocks have been accepted. Start-up
-does not rebuild the sidecar on its own: nothing independent of the sidecar can
-vouch for the log payloads (the block only fixes the entry's block id, and the
-structure check cannot see a changed byte inside a row), so a rebuild would record
-checksums of whatever damage the log already has. Deleting is the operator's call
-for that reason. The sidecar is not fsynced; a power loss that tears or zero-fills
-its last record is refused the same way and recovered the same way. Records older
-than the newest 256 are not re-read at start-up.
+A partial record at the very end is not refused. The sidecar is not fsynced, so a
+power cut can leave its last record torn, and that refused start (in the rehearsal,
+with MetalGo up, it stalled the validator). If every complete record before the
+partial one passes its own check, start-up cuts the partial bytes off with a warning
+(`... ended in K bytes that are not a whole record ...; the file was cut back from A
+to B bytes`) and starts. Stray bytes appended at the end look exactly the same and
+are treated the same way: a loud warning and a truncation, no longer a refusal. That
+keeps the protection on: the earlier records are still verified (a damaged one, or
+a damaged log entry they cover, is still refused), and the cut puts the file back on
+the record grid, so the records appended next are found and checked at the next
+start. What is lost is the record for the newest entry when its own record was the
+torn one; the warning about entries without a record then names it. The cut is made
+only after the log has passed its checks, so a refused start still leaves every file
+as found. A power cut that leaves a whole last record as zeros (a file extended
+before its data reached the disk) is a damaged complete record and is still refused;
+it has not been seen in a rehearsal, and recovery is the same as below.
+
+**Upgrading from a552c519 or earlier:** a node that ran a build writing the older
+header-less sidecar (52-byte records, no `PVSHSUM2` header) now moves it to
+`chain_state_log.sums.old-format` (or `.old-format.1`, ... if that exists; nothing is
+deleted or overwritten), logs a warning naming both paths that the newest entries
+are not checksum-protected until 16 new blocks are accepted, and starts; in the
+rehearsal it refused to start and the other validators stalled until the file was
+deleted by hand. Only a clean old file is taken this way (non-empty, a whole number
+of 52-byte records, no current header, and none of its bytes parse as a current
+record); anything else without the header is still refused.
+
+Recovery from a refusal: stop the node, move `chain_state_log.sums` out of the data
+directory and start again. Entries appended from then on are checksummed; entries
+already in the log are not, so the newest 16 are only structure-checked until 16 new
+blocks have been accepted (the start-up warning counts them). Start-up does not
+rebuild the sidecar on its own: nothing independent of the sidecar can vouch for the
+log payloads (the block only fixes the entry's block id, and the structure check
+cannot see a changed byte inside a row), so a rebuild would record checksums of
+whatever damage the log already has. Removing it is the operator's call for that
+reason. Records older than the newest 256 are not re-read at start-up. Only the
+chain-state sidecar is checked at start-up; `trace_log.sums` is written but not
+read.
 A damaged size field in the first entry used to read as a torn tail and silently
 cut every entry after it; when the index shows later entries existed it is now
 refused. Both refusals, and the refusal for a log whose block ids no longer run in
@@ -869,7 +902,16 @@ proof from one peer the next peer is asked only from that offset, not from zero.
 every peer's copy fails, the node falls back to replaying blocks, and a summary this
 node itself keeps at that height is re-checked against the chunk hashes recorded when
 it was built and dropped if damaged. A node also checks each chunk it serves against
-those hashes and stops offering a snapshot whose file no longer matches.
+those hashes and stops offering a snapshot whose file no longer matches. The small
+`<height>.summary` file is now checked against itself too, at start and each time
+the summary is about to be offered: its summary bytes must decode and agree with the
+height, id, snapshot hash and length, and chunk hashes written beside them. Before,
+a `.summary` with a changed hex digit was kept and offered as long as no peer had
+asked for a chunk of it. One that fails is dropped exactly as a failed chunk drops
+one (no longer offered, both files deleted; a new one is built at the next summary
+height, and an older intact one is offered meanwhile), with an error line naming the
+file and the field that disagreed. The snapshot itself is still only checked chunk
+by chunk as it is served: reading gigabytes per offer is not done.
 
 **The write-ahead log checksum is keyed** (`PVMWAL04`). A plain hash of length and
 payload can be computed by anyone, and a payload carries contract row bytes
@@ -1181,8 +1223,8 @@ caught by its own Merkle proof as it arrives, not only by the envelope hash afte
 full payload downloads; a damaged peer costs one bad chunk, not one full transfer.
 Plan large validator syncs and keep them rare until the validator-poll test is green.
 The cutover fault stage requires state sync to start and finish; the 21-equal-weight
-up-but-not-answering and kill scenarios are measured weekly (`benching-scale.yml`),
-but a 21-producer validator *sync* stall, specifically, remains unmeasured.
+up-but-not-answering and kill scenarios are scheduled weekly in `benching-scale.yml`
+(never run yet; see the stall section), and a 21-producer validator *sync* stall, specifically, remains unmeasured.
 The copy under the lock at each summary height, the cost of every kept summary on disk
 (about the size of the state, two kept), and the memory of a build (the copy and the
 canonical bytes together) remain costs of this design.
@@ -1276,7 +1318,11 @@ Both ceremony and launcher use `scripts/lib/migration-genesis.sh` so their
 checkpoint, schedule, key and signing-ID fields cannot drift independently.
 
 The builder can emit an empty block after five seconds without a block; the
-normal-operation heartbeat requests one every five seconds. The actual accepted
+producer's timer checks every 500 ms slot and asks for one as soon as the head
+is that old, so an idle gap is the interval plus at most a slot and whatever
+the consensus engine adds. (The 438362fc rehearsal heartbeat fired on its own
+fixed period, was refused when it landed just short of the interval, and left
+gaps up to twice the interval: 121.5 s at 60000.) The actual accepted
 block timestamp stays the source of `head_block_time`. This refreshes client
 expiry anchors after idle periods. Empty blocks run onblock and consume history
 storage; their cadence is a local production policy, not a new validation rule.
@@ -1295,7 +1341,14 @@ chain, and a wrong cadence or log level is not worth that; grep the log for
 so how long a validator can be down before it is far enough behind to state-sync:
 `state_sync_min_blocks_behind` (1024) times the interval, which is about 85 minutes
 at the default. Raise the interval to lengthen that window; clients then see head
-time advance less often on an idle chain. Producers that are not the scheduled one
+time advance less often on an idle chain, and head time can be the whole
+interval old. Clients that set expiration from a recent block (eosjs or
+`@proton/js` with `blocksBehind: N`, or `head_block_time + 30 s` by hand) lose
+about `(N + 1) x interval` of their margin and get `expired_tx_exception` once
+it is gone; at 60000 the rehearsal refused 30 s ones after an idle minute, while
+LIB-anchored clients and WharfKit were fine. Keep `(blocksBehind + 1) x
+interval` well under the shortest client expiration in use: the default 5000 is
+safe for `blocksBehind: 3` with 30 s (about 20 s of it). Producers that are not the scheduled one
 log "no block built: ... built block has no transactions" at debug level on each
 wake-up: it is the normal outcome for them, not a failure, and every other build
 error is still logged at error level.
@@ -1364,23 +1417,30 @@ about 4.76%, below the cap, so it can be benched. (Earlier text here said the
 cap itself was about 4.76% at 21; that was wrong.)
 
 **Why a syncing validator stalls the chain, and what to do about it.** Read from
-the MetalGo source (v1.13.5), not measured on the rehearsal subnet: the snow
-parameters and benchlist flags Paul ran with are not in this repo, and the numbers
-below assume MetalGo's defaults (K=20, alpha=15, beta=20). While a chain is in
-state-sync or bootstrap gear, MetalGo installs no-op query handlers
-(`state_syncer.go`, `bootstrapper.go`) that drop polls and send nothing back. The
-validator that asked waits out its 5-10 s query timeout. Each poll samples 20
-stake-weighted slots, and one of five equal validators holds about four of them, so
-roughly one poll in five cannot finish before the timeout, and a poll that fails to
-reach alpha resets the consecutive-success count that beta requires. That fits the
-empty 10 s windows Paul measured. A node with no stake is never polled, which is why
-a non-validator sync did not stall. The plugin never sees these polls, so nothing in
-this repo can answer them.
+the MetalGo source, not measured on the rehearsal subnet. Which version each
+claim comes from: the no-op query handlers (`state_syncer.go`, `bootstrapper.go`)
+were read in v1.13.5 and not re-read in 1.14.2 for this text; the poll and benching
+behaviour in the next two paragraphs, and the query timeout (2-10 s, starting at
+5 s), are what Paul's node runs, MetalGo 1.14.2, and I have not re-read them in
+that source myself. The snow parameters and benchlist flags Paul ran with are not in
+this repo, and the numbers below assume K=20, alpha=15, beta=20. While a chain is in
+state-sync or bootstrap gear, MetalGo installs no-op query handlers that drop polls
+and send nothing back. The validator that asked waits out the query timeout. Each
+poll samples 20 stake-weighted slots. A poll ends as soon as it has 15 votes, so it
+fails only when the silent validator holds 6 or more of the 20 slots (not merely
+one): one of five equal validators holds about four on average, which is why roughly
+one poll in five fails, and a poll that fails to reach alpha resets the
+consecutive-success count that beta requires. That fits the empty 10 s windows Paul
+measured. Benching does not fix this: a benched peer is still sampled, so benching
+removes the wait for its answer, not the failed poll. A node with no stake is never
+polled, which is why a non-validator sync did not stall. The plugin never sees these
+polls, so nothing in this repo can answer them.
 
 Until the subnet's parameters or stake split change, treat a long sync or a replay
 catch-up on a validator as a planned operation: remove the validator from the subnet
-validator set (or confirm its weight is under the benching cap) before the sync, and
-add it back once it has reached the tip. Do not start a catch-up on a live validator
+validator set before the sync, and add it back once it has reached the tip. The only
+other lever is a share small enough that the node rarely holds 6 of 20 slots (about
+4.76% at 21 equal validators); being under the benching cap is not one. Do not start a catch-up on a live validator
 while the committee is small. This is an operator procedure, not a guard; nothing
 enforces it. What still needs a real multi-host run: the actual snow parameters, how
 long a replay takes under them, and the same sync with the node removed from the set
@@ -1394,17 +1454,54 @@ the validator set first there was no stall, for two syncs and a 233 s replay. On
 classic subnet that is a `RemoveSubnetValidatorTx` signed with the subnet control
 keys, and the re-add the same way, so someone who holds those keys has to be part of
 the plan; on an ACP-77 L1 it is a ValidatorManager change. Two corrections to the
-model above, from MetalGo 1.14.2: a poll ends at 15 votes, so it fails only when the
-silent validator holds 6 or more of the 20 slots (predicted 19.6% failed polls at five
-equal validators, measured 19.4-21.5%); and a benched peer is still sampled, so
-benching removes the wait, not the failed poll. 21 validators work because one node's
-4.76% rarely reaches 6 slots, not because of benching.
+model above, from MetalGo 1.14.2 (already folded into it): a poll ends at 15 votes, so it
+fails only when the silent validator holds 6 or more of the 20 slots (predicted 19.6%
+failed polls at five equal validators, measured 19.4-21.5%); and a benched peer is
+still sampled, so benching removes the wait, not the failed poll. 21 validators work
+because one node's 4.76% rarely reaches 6 slots, not because of benching.
 
-**Several validators at once.** The same model at 21 equal validators, arithmetic and
-not measured: one silent validator gives 0.025% failed polls, two 0.89%, four 16.6%.
-One syncing producer is fine at 21, but four at once (for example after a bad
+**Several validators at once.** The same model at 21 **equal-stake** validators,
+arithmetic and not measured. Each poll draws 20 slots, each slot silent with
+probability s/21, and fails when 6 or more are silent. A block needs 20 consecutive
+successful polls (beta), so the expected polls per block is
+(1 - r^20) / ((1 - r) r^20) with r = 1 - P(fail):
+
+| Silent of 21 | Failed polls | Polls per block (20 is the floor) | Failed polls per block |
+|---|---|---|---|
+| 1 | 0.025% | 20.05 | 0.05 |
+| 2 | 0.89% | 22.0 | 2 |
+| 3 | 5.5% | 38 | 18 |
+| 4 | 16.6% | 220 | 200 |
+
+Unequal stake changes every number in this table: a validator's slots follow its
+share, so a large silent validator reaches 6 slots far more often. The one-silent
+and four-silent rows agree with Paul's model; his 5.5% and about 38 polls per block
+for three silent agree with mine. His estimate that this adds roughly 4-21 s a block
+I could not reproduce: 18 failed polls at the 2-10 s query timeout cost 36-182 s if
+they ran one after another, and how much they overlap depends on MetalGo's repoll
+concurrency, which I did not read. Treat the added seconds as unverified; the polls
+per block are the solid part. One syncing producer is fine at 21, two is barely
+measurable, three starts to cost real time, and four at once (for example after a bad
 upgrade, or a rolling restart done in parallel) brings the five-validator stall back.
 Restart and upgrade validators one at a time and wait for each to reach the tip.
+
+**Measured: 21 validators under load.** 21 MetalGo processes on one 8-vCPU host, equal
+weights, 5 tx/s, with k, alpha and beta as above. About 10% of polls failed with no
+fault at all, because the host was oversubscribed. With validators silent for 90 s:
+
+| Silent | Failed polls | Blocks in 90 s | Empty 10 s windows |
+|---|---|---|---|
+| 0 | 6-12% | 60-70 | 0 |
+| 1 | no rise | 67-71 | 0 |
+| 2 | no measurable rise | 47-48 | 0 after the first two |
+| 4 | 33-34% | 11-16 | 2 of 8 on all 16 others |
+
+This is not 21 real hosts: the nodes shared one CPU budget, so the baseline is noisier
+than a real committee. The 10% failed-poll floor with no fault shows how noisy it is, so
+read each row as a difference from that floor.
+A validator syncing took 0.7 s here and a replay of 1,055 blocks 3.5 s, so this setup
+cannot show a sync stall; it shows what silent validators do to the others, which is
+the part the model above predicts (one and two harmless, four stalling).
 
 **A plugin that is up but not answering is worse than a dead one.** If the plugin
 process is stopped (SIGSTOP, a debugger, a host that freezes the VM) for about 40 s or
@@ -1416,19 +1513,31 @@ rate. This is MetalGo's behaviour, not the plugin's, and nothing here can change
 Alert on the plugin process being stopped, not only on it being gone, and restart the
 node rather than waiting for it to resume.
 
-The 21-equal-validator case runs as its own scheduled CI job
-(`.github/workflows/benching-scale.yml`, weekly plus `workflow_dispatch`, since
-21 real node processes is materially heavier than the 5-node rehearsal), through
+The 21-equal-validator case has its own CI job
+(`.github/workflows/benching-scale.yml`, scheduled weekly plus `workflow_dispatch`,
+since 21 real node processes is materially heavier than the 5-node rehearsal). It
+has **never run** as of this writing: the workflow exists only on the
+`feat/handover-rehearsal` branch, so GitHub does not know it
+(`gh run list --workflow benching-scale.yml` returns HTTP 404 on the default branch),
+and a schedule only fires from the default branch. It will start running weekly once
+this branch is merged, and can be run by hand before that with `workflow_dispatch`
+from a branch that has it. It runs through
 `scripts/verify-benching-at-scale.sh`, which fails one validator and judges every
 surviving node per 10 s window (at least one block each, after a 30 s grace for
 benching to take effect). The first version only waited for one block in 90 s
 after a `kill -9`; that proves only that a dead node is tolerated (a five-node
 kill also made 92 blocks in 180 s), so it is no longer the test. The scenarios:
 
-- `stop`: SIGSTOP the validator's MetalGo process (or its plugin with
-  `PULSEVM_BENCHING_STOP_TARGET=plugin`), so it is up but not answering. Its polls
-  time out instead of being refused, which is what a hung validator looks like.
-  Scheduled.
+- `stop`: SIGSTOP the validator's MetalGo process (the default), so it is up but not
+  answering. Its polls time out instead of being refused, which is what a hung
+  validator looks like. Scheduled. The script can also stop the plugin instead
+  (`PULSEVM_BENCHING_STOP_TARGET=plugin`), but that case is **not** in the
+  scheduled matrix: MetalGo shuts the chain down on that node after about 40 s of
+  gRPC keepalive failure and it does not come back after SIGCONT, while the
+  scenario ends by waiting for the victim to catch up (`wait_victim_caught_up`) and
+  would fail on a node that was shut down by design. Judging it needs a script change
+  (expect the victim to die, judge only the survivors), so it is left out rather
+  than added as a check that fails for the wrong reason.
 - `kill`: a dead validator, the easy case. Scheduled.
 - `restart`: kill, let the others get ahead, start it again and judge the others
   while it catches up. Implemented, **not scheduled**: on a plain-genesis chain
@@ -1496,8 +1605,9 @@ Remaining evidence and work: the native API conformance report (279 differences)
 must be supplied before individual differences can be classified; the real
 frozen pre-cut index and mainnet provider sizes remain untested. Real passkeys,
 Anchor, Ledger, cleos, and post-LIVE msig execution remain integration gates.
-A 21-equal-weight-validator up-but-not-answering and kill check now runs weekly
-in CI (`benching-scale.yml`); a syncing validator and a plugin startup refusal at
+A 21-equal-weight-validator up-but-not-answering and kill check is scheduled weekly
+in CI (`benching-scale.yml`) but has not run yet, and a one-off 21-process run on one
+host exists only as the measurement in the stall section; a syncing validator and a plugin startup refusal at
 that scale, and the real (unequal) mainnet weight distribution, do not and
 remain gates. The box soak is evidence for eb5f1ffb, not for the changes
 listed in this section.

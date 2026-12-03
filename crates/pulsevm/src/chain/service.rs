@@ -391,6 +391,28 @@ impl TransactionStatusStore {
         }
     }
 
+    /// A state sync jumped the node to `block_num` without accepting the
+    /// blocks in between, so their inclusions were never recorded. An
+    /// `Admitted` entry may have been included in one of them; keeping it
+    /// would let the next accepted block past its expiration report `expired`
+    /// for a transaction that executed, and a client that re-signs on
+    /// `expired` pays twice. So those entries are forgotten and read `unknown`
+    /// (or `admitted` while still pooled), which claims nothing. `Included`,
+    /// `failed` and `expired` entries were decided by blocks this node did
+    /// accept and stay true. The synced block itself is recorded as accepted.
+    fn note_state_synced(
+        &mut self,
+        block_num: u32,
+        included: impl Iterator<Item = Id>,
+        timestamp: TimePoint,
+    ) {
+        let entries = &mut self.entries;
+        entries.retain(|_, status| status.status != TransactionStatus::Admitted);
+        self.order.retain(|id| entries.contains_key(id));
+        self.admitted_expiry.clear();
+        self.note_accepted_block(block_num, included, timestamp);
+    }
+
     /// Record and return `Expired` once `tx_id`, still `Admitted`, can no
     /// longer be included by any block. Validation accepts a transaction in a
     /// block stamped T only while its expiration E >= T, and every block after
@@ -510,6 +532,22 @@ impl RpcService {
             .write()
             .expect("transaction status lock poisoned")
             .note_accepted_block(
+                block.block_num(),
+                block
+                    .transactions
+                    .iter()
+                    .map(|receipt| receipt.transaction_id().clone()),
+                block.timestamp().to_time_point(),
+            );
+    }
+
+    /// Call once a state sync has installed `block` as the new head. See
+    /// `TransactionStatusStore::note_state_synced`.
+    pub fn note_state_synced(&self, block: &SignedBlock) {
+        self.transaction_statuses
+            .write()
+            .expect("transaction status lock poisoned")
+            .note_state_synced(
                 block.block_num(),
                 block
                     .transactions
@@ -1027,6 +1065,14 @@ impl RpcServer for RpcService {
                 return Err(not_found());
             };
             return controller.get_block_by_height(n)?.ok_or_else(not_found);
+        }
+        // fc's to_uint64 wraps a negative number (eosjs can send -1) to a huge
+        // block number, so nodeos reports it not found rather than malformed.
+        if block_num_or_id
+            .strip_prefix('-')
+            .is_some_and(|n| n.parse::<u64>().is_ok())
+        {
+            return Err(not_found());
         }
         if !block_num_or_id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(BLOCK_ID_TYPE.rpc_error(format!("Invalid block ID: {block_num_or_id}")));
@@ -2874,6 +2920,72 @@ mod tests {
         assert_eq!(store.entries[&id].status, TransactionStatus::Included);
     }
 
+    fn tx_id(byte: u8) -> Id {
+        Id::new([byte; 32])
+    }
+
+    // Known gap closed: a state sync skips blocks without recording their
+    // inclusions. An admitted transaction included in one of them used to read
+    // `expired` once the next accepted block passed its expiration, inviting
+    // a second payment. After the sync it is forgotten instead, while what
+    // accepted blocks decided stays.
+    #[test]
+    fn a_state_sync_forgets_admitted_entries_and_keeps_decided_ones() {
+        let mut store = TransactionStatusStore::default();
+        let (skipped, included, synced, later) = (tx_id(1), tx_id(2), tx_id(3), tx_id(4));
+        store.admit(skipped.clone(), at_sec(100));
+        store.admit(included.clone(), at_sec(100));
+        store.note_accepted_block(5, [included.clone()].into_iter(), at_sec(50));
+
+        store.note_state_synced(900, [synced.clone()].into_iter(), at_sec(90));
+
+        assert!(!store.entries.contains_key(&skipped));
+        assert!(!store.order.contains(&skipped));
+        assert!(store.admitted_expiry.is_empty());
+        assert_eq!(store.entries[&included].block_num, Some(5));
+        assert_eq!(store.entries[&synced].status, TransactionStatus::Included);
+        assert_eq!(store.entries[&synced].block_num, Some(900));
+        assert_eq!(store.accepted_head_time, Some(at_sec(90)));
+
+        // A later block past the old expiration says nothing about it.
+        store.note_accepted_block(901, std::iter::empty(), at_sec(200));
+        assert!(store.expire_if_window_closed(&skipped).is_none());
+        assert!(!store.entries.contains_key(&skipped));
+
+        // Admissions after the sync work as before.
+        store.admit(later.clone(), at_sec(300));
+        store.note_accepted_block(902, std::iter::empty(), at_sec(300));
+        assert_eq!(
+            store.expire_if_window_closed(&later).unwrap().status,
+            TransactionStatus::Expired
+        );
+    }
+
+    #[tokio::test]
+    async fn after_a_state_sync_a_skipped_admitted_transaction_reads_unknown_not_expired() {
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let expiration = TimePointSec::new(TimePoint::now().sec_since_epoch() + 30);
+        let tx = expiring_newaccount_tx(&genesis_key, "alice", expiration, &chain_id);
+        assert!(service.admit_transaction(tx.clone()).await.unwrap());
+        mempool.write().await.prune_expired(&at_sec(u32::MAX));
+        let block_at = |seconds: u32| {
+            SignedBlock::new(
+                Id::default(),
+                at_sec(seconds).into(),
+                Name::from_str("pulse").unwrap(),
+                VecDeque::new(),
+                Digest::default(),
+                Digest::default(),
+            )
+        };
+
+        service.note_state_synced(&block_at(expiration.sec_since_epoch() - 1));
+        service.note_accepted_block(&block_at(expiration.sec_since_epoch() + 1));
+
+        let status = service.transaction_status(tx.id().clone()).await.unwrap();
+        assert_eq!(status.status, TransactionStatus::Unknown);
+    }
+
     fn assert_typed(code: i32, body: &serde_json::Value, http: i32, fc_code: i64, name: &str) {
         assert_eq!(code, http, "{body}");
         assert_eq!(body["code"], http, "{body}");
@@ -3791,7 +3903,14 @@ mod tests {
             r#""""#.to_string(),
         ];
         // Hex shorter than an id is zero-padded by fc and then simply not found.
-        let unknown = [r#""abcd""#.to_string(), r#""4294967296""#.to_string()];
+        // A negative number wraps to a block number nobody has: Paul got 400
+        // unknown_block_exception from Leap for the JSON number -1.
+        let unknown = [
+            r#""abcd""#.to_string(),
+            r#""4294967296""#.to_string(),
+            "-1".to_string(),
+            r#""-1""#.to_string(),
+        ];
         for route in ["get_block", "get_block_header", "get_raw_block"] {
             let path = format!("/v1/chain/{route}");
             for id in &not_an_id {

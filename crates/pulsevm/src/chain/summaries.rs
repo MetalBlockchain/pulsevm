@@ -63,13 +63,13 @@ impl SummaryService {
     pub fn offer_latest(&self, tip: u64, min_age: u64) -> Option<StoredSummary> {
         self.store
             .get()?
-            .newest_at_or_below(tip.saturating_sub(min_age))
+            .offer_newest_at_or_below(tip.saturating_sub(min_age))
     }
 
     /// The summary for exactly `height`, if this node keeps one. Peers vote on
     /// heights chosen by the host, so only the fixed heights are answered.
     pub fn offer_at(&self, height: u64) -> Option<StoredSummary> {
-        self.store.get()?.at(height)
+        self.store.get()?.offer_at(height)
     }
 
     /// One chunk of a kept snapshot, read from its file off the async threads.
@@ -125,25 +125,10 @@ impl SummaryService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pulsevm_core::{
-        controller::BuiltSummary,
-        id::Id,
-    };
+    use pulsevm_core::controller::BuiltSummary;
 
     fn built(height: u64) -> BuiltSummary {
-        let envelope = vec![height as u8; 300];
-        let chunk_merkle_leaves = pulsevm_core::state_sync::chunk_leaves(&envelope);
-        let chunk_merkle_root = pulsevm_core::state_sync::chunk_merkle_root(&chunk_merkle_leaves);
-        BuiltSummary {
-            height,
-            id: Id::new([height as u8; 32]),
-            bytes: vec![height as u8; 16],
-            hash: [height as u8 ^ 0x55; 32],
-            chunk_merkle_root,
-            chunk_merkle_leaves,
-            state_root: [0; 32],
-            envelope,
-        }
+        pulsevm_core::summary_store::fixture_summary(height, vec![height as u8; 300], height as u8)
     }
 
     fn service_with(heights: &[u64]) -> (tempfile::TempDir, SummaryService) {
