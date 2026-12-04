@@ -1,0 +1,484 @@
+name: Compatibility and timing
+
+# The checks a human rehearser kept catching by hand, run on real MetalGo +
+# PulseVM networks so CI finds them first:
+#   upgrade     a network written by the previous build (PREVIOUS_REF) is
+#               restarted node by node on the current build, cleanly and with
+#               kill -9; each node must start, say it moved an old-format
+#               checksum sidecar aside, catch up, and the others must not stall.
+#               (A a552c519 data dir once refused to start on the next head.)
+#   heartbeat   idle block timing at empty_block_interval_ms 500, 2000, 5000,
+#               judged per gap; the combined table is in the run summary.
+#   sidecar     damage matrix on the chain-state checksum sidecar through the
+#               real binary (stray bytes, flipped byte, torn record, bad header,
+#               deleted), plus 20 kill -9 restarts under load.
+#   expiry      a transaction reported expired must never become included
+#               (a slow block stamped before its expiration landing late).
+# What each asserts, exactly, is in the header of its script in scripts/ci.
+# Every verdict is shown to fail on canned regressions first (self-test job),
+# so a broken judge cannot call a real run a pass.
+#
+# When it runs (mirrors scale-faults.yml's `run-scale`):
+#   push, pull_request  self-test, build, previous-build and upgrade only, when
+#                       the paths below change. heartbeat, sidecar and expiry
+#                       (and the heartbeat table) are skipped.
+#   schedule            nightly, every job
+#   workflow_dispatch   every job
+#   pull_request label   `run-compat`: every job, on that pull request
+# The upgrade check is the one a pull request can break most directly (a data
+# dir from the previous build must start on the new one); heartbeat timing, the
+# sidecar damage matrix and the expiry race are slower, timing-dependent
+# behaviour that the nightly run and the label cover.
+#
+# Not covered: a real power cut (needs a recording block device; stays manual),
+# and an upgrade across a protocol version change (PREVIOUS_REF must speak the
+# same rpcchainvm protocol as METALGO_VERSION).
+
+on:
+  push:
+    # feat/handover-rehearsal used to be listed too. It has an open pull request
+    # against main, so every push ran this twice (push + pull_request) on the
+    # same code; the pull_request run is the one kept.
+    branches: [ main ]
+    paths:
+      - 'scripts/ci/**'
+      - 'scripts/verify-five-node-replay.sh'
+      - 'crates/**'
+      - 'Cargo.lock'
+      - 'genesis.json'
+      - 'docker/handover/patches/**'
+      - '.github/workflows/compat-and-timing.yml'
+  pull_request:
+    branches: [ main ]
+    # `labeled` so adding `run-compat` starts the full run.
+    types: [ opened, synchronize, reopened, labeled ]
+    paths:
+      - 'scripts/ci/**'
+      - 'scripts/verify-five-node-replay.sh'
+      - 'crates/**'
+      - 'Cargo.lock'
+      - 'genesis.json'
+      - 'docker/handover/patches/**'
+      - '.github/workflows/compat-and-timing.yml'
+  schedule:
+    # Nightly, clear of cutover-e2e (03:17) so the two do not queue together.
+    - cron: '47 1 * * *'
+  workflow_dispatch:
+    inputs:
+      previous_ref:
+        description: 'Commit or tag of the previous build to upgrade from'
+        required: false
+        default: 'a552c519'
+        type: string
+      strict_heartbeat:
+        description: '1 = gaps within one slot of the setting; 0 = tolerate the known 2x'
+        required: false
+        default: '1'
+        type: choice
+        options: [ '1', '0' ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compat-and-timing-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  METALGO_VERSION: v1.14.2-tahoe
+  # Same pinned runner and startup-timeout patch as cutover-e2e.yml.
+  RUNNER_COMMIT: 869d8a0cd62dac3a0fd1c503a36bdd6dfabda025
+  # Builds MetalGo and the runner on a cache miss, and is part of their cache key.
+  GO_VERSION: '1.26.10'
+  # Inputs reach scripts only through the environment, never interpolated
+  # into a run block; the ref is validated before use.
+  PREVIOUS_REF: ${{ inputs.previous_ref || 'a552c519' }}
+  STRICT_HEARTBEAT: ${{ inputs.strict_heartbeat || '1' }}
+
+jobs:
+  self-test:
+    name: compat-self-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      # 'true' when the slow legs (heartbeat, sidecar, expiry) run; one place
+      # for the rule, read by each of them.
+      heavy: ${{ steps.scope.outputs.heavy }}
+    steps:
+      - name: Decide which legs run
+        id: scope
+        env:
+          HEAVY: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'run-compat')) }}
+        run: |
+          echo "heartbeat, sidecar, expiry: $HEAVY"
+          echo "heavy=$HEAVY" >> "$GITHUB_OUTPUT"
+      - name: Checkout source code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # bash -n, shellcheck (preinstalled on the hosted image), and every
+      # verdict against canned regressions.
+      - name: Judging logic goes red on regressions
+        run: bash scripts/ci/self-test.sh
+
+  build:
+    name: compat-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
+      # Same values as every workflow sharing the rust-cache keys (they are part
+      # of the key); see test.yml.
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+
+      - name: Configure LLVM APT repository
+        run: wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key|sudo apt-key add - && sudo echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y gcc-13 cmake zlib1g-dev pkg-config llvm-22-dev libpolly-22-dev python3 jq
+
+      - name: Checkout source code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # Needs room for one release build and the two Go binaries (a few GB);
+      # the image has far more, so the delete only runs if it ever does not.
+      - name: Free disk space if needed
+        run: bash .github/scripts/ensure-disk-space.sh 25
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - name: Install Protobuf (protoc)
+        uses: ./.github/actions/setup-protoc
+        with:
+          version: '27.1'
+
+      # Registry and compiled dependencies, shared with the other release
+      # builds (shared-key "release"); see test.yml for what is not cached.
+      - name: Cache cargo registry and dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release
+
+      - name: MetalGo and the patched metal-network-runner
+        uses: ./.github/actions/metal-binaries
+        with:
+          metalgo-version: ${{ env.METALGO_VERSION }}
+          runner-commit: ${{ env.RUNNER_COMMIT }}
+          runner-patches: docker/handover/patches/metal-network-runner-startup-timeout.patch
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Build the current plugin and the transaction tool
+        run: |
+          cargo build --locked --release -p pulsevm
+          cargo build --locked --release -p pulsevm_core --example make_probe_tx
+
+      # A tarball keeps the executable bits, which artifacts drop.
+      - name: Package binaries
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          cp target/release/pulsevm target/release/examples/make_probe_tx \
+             metalgo/build/metalgo metal-network-runner/bin/metal-network-runner "$RUNNER_TEMP/bin/"
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/compat-binaries.tgz" bin
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: compat-binaries
+          path: ${{ runner.temp }}/compat-binaries.tgz
+          retention-days: 3
+
+  previous-build:
+    name: compat-previous-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
+    steps:
+      - name: Checkout source code (full history, to reach the previous ref)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve the previous ref
+        id: prev
+        run: |
+          if [[ ! "$PREVIOUS_REF" =~ ^[A-Za-z0-9._/-]{1,100}$ ]]; then
+            echo "::error::PREVIOUS_REF is not a plain ref name or commit"
+            exit 1
+          fi
+          sha="$(git rev-parse --verify "${PREVIOUS_REF}^{commit}")"
+          echo "previous build: $PREVIOUS_REF = $sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      # The previous build never changes for a given commit, so its binary is
+      # cached by commit and compiled once.
+      - name: Cache the previous plugin
+        id: cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/previous-bin
+          key: ${{ runner.os }}-amd64-pulsevm-previous-${{ steps.prev.outputs.sha }}
+
+      - name: Configure LLVM APT repository
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key|sudo apt-key add - && sudo echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+
+      - name: Install dependencies
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: sudo apt-get update && sudo apt-get install -y gcc-13 cmake zlib1g-dev pkg-config llvm-22-dev libpolly-22-dev
+
+      - name: Install Rust
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - name: Install Protobuf (protoc)
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: ./.github/actions/setup-protoc
+        with:
+          version: '27.1'
+
+      - name: Cache cargo registry
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-amd64-compat-previous-registry-${{ steps.prev.outputs.sha }}
+          restore-keys: |
+            ${{ runner.os }}-amd64-compat-previous-registry-
+
+      - name: Build the plugin at the previous ref
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          PREV_SHA: ${{ steps.prev.outputs.sha }}
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/previous-src" "$PREV_SHA"
+          (cd "$RUNNER_TEMP/previous-src" && cargo build --locked --release -p pulsevm)
+          mkdir -p "$RUNNER_TEMP/previous-bin"
+          cp "$RUNNER_TEMP/previous-src/target/release/pulsevm" "$RUNNER_TEMP/previous-bin/pulsevm"
+
+      - name: Package the previous plugin
+        run: tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/previous-plugin.tgz" previous-bin
+
+      - name: Upload the previous plugin
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: previous-plugin
+          path: ${{ runner.temp }}/previous-plugin.tgz
+          retention-days: 3
+
+  upgrade:
+    name: compat-upgrade-from-previous
+    needs: [ self-test, build, previous-build ]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: compat-binaries
+          path: ${{ runner.temp }}/dl
+      - name: Download the previous plugin
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: previous-plugin
+          path: ${{ runner.temp }}/dl
+      - name: Unpack binaries
+        run: |
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/dl/compat-binaries.tgz"
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/dl/previous-plugin.tgz"
+      - name: Upgrade a previous-build network node by node
+        env:
+          METALGO_EXEC_PATH: ${{ runner.temp }}/bin/metalgo
+          METAL_NETWORK_RUNNER_PATH: ${{ runner.temp }}/bin/metal-network-runner
+          PULSEVM_PLUGIN_BIN: ${{ runner.temp }}/bin/pulsevm
+          PULSEVM_PROBE_BIN: ${{ runner.temp }}/bin/make_probe_tx
+          PULSEVM_PREVIOUS_PLUGIN_BIN: ${{ runner.temp }}/previous-bin/pulsevm
+          COMPAT_WORK_DIR: ${{ runner.temp }}/work
+        run: |
+          set -o pipefail
+          scripts/ci/upgrade-from-previous.sh 2>&1 | tee "$RUNNER_TEMP/upgrade.log"
+          grep -q '^upgrade: PASS' "$RUNNER_TEMP/upgrade.log"
+      - name: Upload the evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: compat-upgrade-evidence
+          path: |
+            ${{ runner.temp }}/upgrade.log
+            ${{ runner.temp }}/work/evidence
+          retention-days: 14
+          if-no-files-found: warn
+
+  heartbeat:
+    name: compat-heartbeat-${{ matrix.interval_ms }}ms
+    needs: [ self-test, build ]
+    if: needs.self-test.outputs.heavy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        interval_ms: [ 500, 2000, 5000 ]
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: compat-binaries
+          path: ${{ runner.temp }}/dl
+      - name: Unpack binaries
+        run: tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/dl/compat-binaries.tgz"
+      - name: Measure idle block timing
+        env:
+          METALGO_EXEC_PATH: ${{ runner.temp }}/bin/metalgo
+          METAL_NETWORK_RUNNER_PATH: ${{ runner.temp }}/bin/metal-network-runner
+          PULSEVM_PLUGIN_BIN: ${{ runner.temp }}/bin/pulsevm
+          PULSEVM_PROBE_BIN: ${{ runner.temp }}/bin/make_probe_tx
+          COMPAT_WORK_DIR: ${{ runner.temp }}/work
+          HEARTBEAT_INTERVAL_MS: ${{ matrix.interval_ms }}
+          HEARTBEAT_IDLE_SECS: '120'
+          HEARTBEAT_ROW_OUT: ${{ runner.temp }}/rows/heartbeat-${{ matrix.interval_ms }}.json
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/rows"
+          scripts/ci/heartbeat-timing.sh 2>&1 | tee "$RUNNER_TEMP/heartbeat.log"
+          grep -q '^heartbeat: PASS' "$RUNNER_TEMP/heartbeat.log"
+      - name: Upload the table row
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: heartbeat-row-${{ matrix.interval_ms }}
+          path: ${{ runner.temp }}/rows
+          retention-days: 14
+          if-no-files-found: ignore
+      - name: Upload the evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: compat-heartbeat-${{ matrix.interval_ms }}-evidence
+          path: |
+            ${{ runner.temp }}/heartbeat.log
+            ${{ runner.temp }}/work/evidence
+          retention-days: 14
+          if-no-files-found: warn
+
+  heartbeat-table:
+    name: compat-heartbeat-table
+    needs: [ self-test, heartbeat ]
+    # always(): the table is written even when a leg failed, but not when the
+    # heartbeat legs were not scheduled to run at all.
+    if: always() && needs.self-test.outputs.heavy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download rows
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: heartbeat-row-*
+          path: ${{ runner.temp }}/rows
+          merge-multiple: true
+      # The same columns as the rehearsal report: setting, blocks/min, min and
+      # max gap. Informational; each leg already failed on its own row.
+      - name: Write the table to the run summary
+        run: |
+          shopt -s nullglob
+          rows=("$RUNNER_TEMP"/rows/*.json)
+          if [[ ${#rows[@]} -eq 0 ]]; then
+            echo "No heartbeat rows were produced." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          {
+            echo "### Idle heartbeat timing (STRICT_HEARTBEAT=$STRICT_HEARTBEAT)"
+            echo
+            python3 -I scripts/ci/lib/compat_judge.py heartbeat-table "${rows[@]}" || true
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  sidecar:
+    name: compat-sidecar-damage
+    needs: [ self-test, build ]
+    if: needs.self-test.outputs.heavy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: compat-binaries
+          path: ${{ runner.temp }}/dl
+      - name: Unpack binaries
+        run: tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/dl/compat-binaries.tgz"
+      - name: Damage the sidecar five ways, then kill -9 twenty times
+        env:
+          METALGO_EXEC_PATH: ${{ runner.temp }}/bin/metalgo
+          METAL_NETWORK_RUNNER_PATH: ${{ runner.temp }}/bin/metal-network-runner
+          PULSEVM_PLUGIN_BIN: ${{ runner.temp }}/bin/pulsevm
+          PULSEVM_PROBE_BIN: ${{ runner.temp }}/bin/make_probe_tx
+          COMPAT_WORK_DIR: ${{ runner.temp }}/work
+          KILL_CYCLES: '20'
+        run: |
+          set -o pipefail
+          scripts/ci/sidecar-damage.sh 2>&1 | tee "$RUNNER_TEMP/sidecar.log"
+          grep -q '^sidecar: PASS' "$RUNNER_TEMP/sidecar.log"
+      - name: Upload the evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: compat-sidecar-evidence
+          path: |
+            ${{ runner.temp }}/sidecar.log
+            ${{ runner.temp }}/work/evidence
+          retention-days: 14
+          if-no-files-found: warn
+
+  expiry:
+    name: compat-expired-never-included
+    needs: [ self-test, build ]
+    if: needs.self-test.outputs.heavy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: compat-binaries
+          path: ${{ runner.temp }}/dl
+      - name: Unpack binaries
+        run: tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/dl/compat-binaries.tgz"
+      - name: Hold a block past a transaction's expiration, then land it
+        env:
+          METALGO_EXEC_PATH: ${{ runner.temp }}/bin/metalgo
+          METAL_NETWORK_RUNNER_PATH: ${{ runner.temp }}/bin/metal-network-runner
+          PULSEVM_PLUGIN_BIN: ${{ runner.temp }}/bin/pulsevm
+          PULSEVM_PROBE_BIN: ${{ runner.temp }}/bin/make_probe_tx
+          COMPAT_WORK_DIR: ${{ runner.temp }}/work
+        run: |
+          set -o pipefail
+          scripts/ci/expired-never-included.sh 2>&1 | tee "$RUNNER_TEMP/expiry.log"
+          grep -q '^expiry: PASS' "$RUNNER_TEMP/expiry.log"
+      - name: Upload the evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: compat-expiry-evidence
+          path: |
+            ${{ runner.temp }}/expiry.log
+            ${{ runner.temp }}/work/evidence
+          retention-days: 14
+          if-no-files-found: warn

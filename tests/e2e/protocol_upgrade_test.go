@@ -48,6 +48,20 @@ func installChainUpgrade(
 		return fmt.Errorf("chain config content has no entry for %s", chainID)
 	}
 	chainConfig.Upgrade = upgrade
+
+	// This test counts blocks: its first transaction must become H-1 and the
+	// head must not move before it. An idle chain now builds an empty block
+	// every few seconds (the heartbeat that keeps head time fresh), which would
+	// advance the head into the unsupported activation on its own. Stretch the
+	// heartbeat to its maximum so the chain stays idle for the length of the test.
+	var nodeConfig map[string]any
+	if err := json.Unmarshal(chainConfig.Config, &nodeConfig); err != nil {
+		return fmt.Errorf("parsing the node config inside the chain config: %w", err)
+	}
+	nodeConfig["empty_block_interval_ms"] = 60000
+	if chainConfig.Config, err = json.Marshal(nodeConfig); err != nil {
+		return fmt.Errorf("encoding the node config with a slow heartbeat: %w", err)
+	}
 	chainConfigs[chainID] = chainConfig
 
 	raw, err = json.Marshal(chainConfigs)

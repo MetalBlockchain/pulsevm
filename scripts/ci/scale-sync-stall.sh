@@ -1,0 +1,454 @@
+#!/usr/bin/env bash
+# What a validator that is catching up does to the other validators, measured on
+# a real five-validator MetalGo+PulseVM committee, at a size where the catch-up
+# lasts long enough to judge.
+#
+# Why this exists. The rehearsal on a real box measured two stalls that CI could
+# not reproduce at its usual state size (docs/xpr-cutover-operations.md, "Why a
+# syncing validator stalls the chain" and "What the rehearsal measured"): a state
+# sync of about 2 GB took ~37 s and emptied every 10 s window inside it, and
+# replay catch-ups of 1,115 / 1,741 / 4,156 blocks stalled five validators for
+# 77 / 119 / 271 s. With the node taken out of the validator set first there was
+# no stall. The cutover faults leg (run-handover.sh verify-restarts) syncs a few
+# MB, which is over before a window closes. This script makes the catch-up long:
+#
+#   SCALE_KIND=statesync  grows the contract state to SCALE_STATE_MB (a filler
+#                         contract, scripts/ci/scale-fill.wat, writes the bytes
+#                         itself so the block log stays small), then makes a node
+#                         far enough behind that it installs a snapshot.
+#   SCALE_KIND=replay     makes peers produce SCALE_REPLAY_BLOCKS (>= 1,000)
+#                         CPU-heavy blocks while the node is away, with state
+#                         sync turned off (the workflow boots the cluster with
+#                         state_sync_min_blocks_behind far above the chain), so
+#                         it must fetch and apply every block.
+#
+# and judges every SYNC_STALL_WINDOW_SECS window across ALL validators while the
+# node catches up, from a trace of their heads (scripts/ci/scale-lib.sh).
+#
+# What each mode proves:
+#
+#   SCALE_MODE=validator     node5, a full-weight validator, is killed, left
+#                            behind and restarted. This REPRODUCES the known
+#                            stall and measures it; it does not demand that it
+#                            is gone (it cannot be: MetalGo drops polls while a
+#                            chain is syncing or bootstrapping, and one of five
+#                            equal validators holds too much stake for the others
+#                            to finish polls without it). It fails only outside
+#                            the documented envelope: a state-sync gap over
+#                            SYNC_STALL_MAX_SECS (30 s), a replay gap longer than
+#                            the replay itself plus SCALE_RECOVERY_SECS, a chain
+#                            that does not come back once the node has caught
+#                            up, or a catch-up too short to close one window.
+#                            The window table it prints is the evidence.
+#   SCALE_MODE=nonvalidator  a node with NO stake catches up instead. This is the
+#                            operator procedure (remove the validator from the
+#                            set before a long sync, add it back at the tip)
+#                            EMULATED: a fresh non-validator node is added with
+#                            `control add-node` and tracks the subnet, rather
+#                            than removing node5 with a RemoveSubnetValidatorTx.
+#                            The sampling is what matters and it is the same (a
+#                            node with no weight is never polled), but this does
+#                            not exercise the P-chain removal and re-add. It
+#                            asserts ZERO empty windows: anything else means a
+#                            non-validator's catch-up costs the validators
+#                            liveness, which the model says it cannot.
+#
+# Why not the real removal: the runner's `remove-subnet-validator` also drops the
+# subnet from the node's track-subnets and restarts it, so the node then never
+# syncs the chain at all; doing the procedure for real means relaunching MetalGo
+# by hand with the subnet re-tracked, which could not be tried here.
+#
+# Usage: scripts/ci/scale-sync-stall.sh            (against a running cluster)
+#        scripts/ci/scale-sync-stall.sh --self-test (no cluster: judging only)
+#
+# SCALE_KIND / SCALE_MODE        as above (required)
+# SCALE_STATE_MB                 state to create for statesync (default 512)
+# SCALE_FILL_ROWS / _ROW_BYTES   rows per fill action and their size (64 x 65536,
+#                                4 MiB per transaction)
+# SCALE_REPLAY_BLOCKS            blocks the node must replay (default 1200)
+# SCALE_REPLAY_SPIN              extra CPU passes per rewritten row (default 24)
+# SYNC_STALL_WINDOW_SECS         window length (default 3 for statesync, 10 replay)
+# SYNC_STALL_MIN_BLOCKS          blocks a window needs to count as not empty (1)
+# SYNC_STALL_MAX_SECS            gap bound; default 30, except a validator replay,
+#                                where unset means "the whole replay + slack"
+# SCALE_RECOVERY_SECS            slack and post-catch-up window (default 30)
+# SCALE_ALLOW_SHORT_SYNC=1       accept a catch-up that closed no window (proves
+#                                nothing, says so); default is to fail
+# SCALE_CATCHUP_TIMEOUT_SECS     give up on the catch-up after this (default 1200)
+# SCALE_VICTIM                   validator to restart in validator mode (node5)
+# SCALE_OBSERVER                 name of the added non-validator (scaleobs1)
+# SCALE_EVIDENCE_DIR             where the trace and table go (default $TMPDIR)
+# PULSEVM_PRODUCER_KEY           key that signs the filler's transactions; the
+#                                cluster must be booted with system account and
+#                                producer name `eosio` (the probe tool creates
+#                                accounts as eosio), as the workflow does
+# METAL_NETWORK_RUNNER_PATH / METAL_NETWORK_RUNNER_ENDPOINT / METALGO_EXEC_PATH
+#                                for `control add-node` in nonvalidator mode
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# shellcheck source=scripts/ci/scale-lib.sh
+source "$SCRIPT_DIR/scale-lib.sh"
+
+if [[ "${1:-}" == "--self-test" ]]; then
+  scale_self_test
+  exit 0
+fi
+
+KIND="${SCALE_KIND:?set SCALE_KIND to statesync or replay}"
+MODE="${SCALE_MODE:?set SCALE_MODE to validator or nonvalidator}"
+case "$KIND" in statesync|replay) ;; *) echo "error: SCALE_KIND must be statesync or replay" >&2; exit 2 ;; esac
+case "$MODE" in validator|nonvalidator) ;; *) echo "error: SCALE_MODE must be validator or nonvalidator" >&2; exit 2 ;; esac
+
+STATE_MB="${SCALE_STATE_MB:-512}"
+FILL_ROWS="${SCALE_FILL_ROWS:-64}"
+FILL_ROW_BYTES="${SCALE_FILL_ROW_BYTES:-65536}"
+REPLAY_BLOCKS="${SCALE_REPLAY_BLOCKS:-1200}"
+REPLAY_SPIN="${SCALE_REPLAY_SPIN:-24}"
+if [[ "$KIND" == statesync ]]; then WINDOW_S="${SYNC_STALL_WINDOW_SECS:-3}"; else WINDOW_S="${SYNC_STALL_WINDOW_SECS:-10}"; fi
+MIN_BLOCKS="${SYNC_STALL_MIN_BLOCKS:-1}"
+if [[ "$KIND" == replay && "$MODE" == validator ]]; then MAX_GAP_S="${SYNC_STALL_MAX_SECS:-}"; else MAX_GAP_S="${SYNC_STALL_MAX_SECS:-30}"; fi
+RECOVERY_S="${SCALE_RECOVERY_SECS:-30}"
+ALLOW_SHORT="${SCALE_ALLOW_SHORT_SYNC:-0}"
+CATCHUP_TIMEOUT_S="${SCALE_CATCHUP_TIMEOUT_SECS:-1200}"
+VICTIM="${SCALE_VICTIM:-node5}"
+OBSERVER="${SCALE_OBSERVER:-scaleobs1}"
+EVIDENCE="${SCALE_EVIDENCE_DIR:-${TMPDIR:-/tmp}/scale-evidence}"
+# The development key the cluster was booted with: run-local.sh's default unless
+# overridden. Read from there so the repository holds one copy, not two.
+KEY="${PULSEVM_PRODUCER_KEY:-$(sed -nE 's/^PRODUCER_KEY="\$\{PULSEVM_PRODUCER_KEY:-([^}]+)\}"$/\1/p' "$REPO_ROOT/scripts/run-local.sh")}"
+PROBE="${SCALE_PROBE_BIN:-$REPO_ROOT/target/release/examples/make_probe_tx}"
+FILL_ACCOUNT="scalefill"
+mkdir -p "$EVIDENCE"
+TAG="$KIND-$MODE"
+TRACE="$EVIDENCE/trace-$TAG.txt"
+: >"$TRACE"
+
+log() { echo "scale[$TAG]: $*"; }
+die() { echo "scale[$TAG]: error: $*" >&2; exit 1; }
+for tool in curl jq awk python3; do command -v "$tool" >/dev/null || die "$tool is required"; done
+[[ -n "$KEY" ]] || die "no signing key: set PULSEVM_PRODUCER_KEY (run-local.sh's default could not be read)"
+[[ -x "$PROBE" ]] || (cd "$REPO_ROOT" && cargo build --locked --release -p pulsevm_core --example make_probe_tx) || die "probe tool build failed"
+
+# ---- the cluster --------------------------------------------------------------
+declare -a NAMES=() DIRS=() RPCS=()
+while read -r name dir; do
+  [[ -n "$name" ]] || continue
+  NAMES+=("$name"); DIRS+=("$dir")
+done < <(scale_running_nodes)
+[[ "${#NAMES[@]}" -ge 3 ]] || die "found ${#NAMES[@]} running nodes; boot the cluster first"
+CHAIN_ID=""; SUBNET_ID=""
+read -r CHAIN_ID SUBNET_ID <<<"$(scale_chain_ids "$(scale_http_port "${DIRS[0]}")" || true)"
+[[ -n "$CHAIN_ID" && -n "$SUBNET_ID" ]] || die "no PulseVM chain answers on ${NAMES[0]}"
+for dir in "${DIRS[@]}"; do RPCS+=("http://127.0.0.1:$(scale_http_port "$dir")/ext/bc/$CHAIN_ID/rpc"); done
+log "${#NAMES[@]} nodes (${NAMES[*]}), chain $CHAIN_ID on subnet $SUBNET_ID"
+
+dir_of() { local i; for i in "${!NAMES[@]}"; do [[ "${NAMES[$i]}" == "$1" ]] && { echo "${DIRS[$i]}"; return; }; done; }
+rpc_of() { local i; for i in "${!NAMES[@]}"; do [[ "${NAMES[$i]}" == "$1" ]] && { echo "${RPCS[$i]}"; return; }; done; }
+
+# The validators whose production is judged: every node except, in validator
+# mode, the one that is catching up.
+declare -a PEER_RPCS=() PEER_NAMES=()
+for i in "${!NAMES[@]}"; do
+  [[ "$MODE" == validator && "${NAMES[$i]}" == "$VICTIM" ]] && continue
+  [[ "${NAMES[$i]}" == "$OBSERVER" ]] && continue
+  PEER_RPCS+=("${RPCS[$i]}"); PEER_NAMES+=("${NAMES[$i]}")
+done
+peer_heads() { local r out=""; for r in "${PEER_RPCS[@]}"; do out+="$(scale_head_of "$r") "; done; echo "${out% }"; }
+best_peer_head() { peer_heads | tr ' ' '\n' | sort -n | tail -1; }
+any_rpc() { echo "${PEER_RPCS[0]}"; }
+
+# ---- transactions -------------------------------------------------------------
+# TaPoS from the current head; the probe tool signs, curl submits.
+TAPOS=""
+refresh_tapos() {
+  local info head id
+  info="$(scale_rpc "$(any_rpc)" '{"jsonrpc":"2.0","id":1,"method":"pulsevm.getInfo","params":{}}')" || return 1
+  head="$(jq -r '.result.head_block_num' <<<"$info")"; id="$(jq -r '.result.head_block_id' <<<"$info")"
+  CHAIN_HEX="$(jq -r '.result.chain_id' <<<"$info")"
+  TAPOS="$((head & 0xFFFF)) $(python3 -c "print(int.from_bytes(bytes.fromhex('$id')[8:12], 'little'))")"
+}
+submit() { # rpc, body -> 0 if the node took it
+  local out
+  out="$(scale_rpc "$1" "$2" 2>/dev/null || true)"
+  jq -e '.result' >/dev/null 2>&1 <<<"$out"
+}
+le_hex() { # value, bytes
+  python3 -c "import sys; print(int(sys.argv[1]).to_bytes(int(sys.argv[2]), 'little').hex())" "$1" "$2"
+}
+fill_tx() { # base rows row_bytes spin expiration_offset
+  local data
+  data="$(le_hex "$1" 8)$(le_hex "$2" 4)$(le_hex "$3" 4)$(le_hex "$4" 4)"
+  # shellcheck disable=SC2086
+  "$PROBE" raw "$CHAIN_HEX" "$KEY" $TAPOS "$(($(date +%s) + 1800 - $5))" "$FILL_ACCOUNT" fill "$FILL_ACCOUNT" "$data"
+}
+ram_usage() {
+  scale_rpc "$(any_rpc)" "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"pulsevm.getAccount\",\"params\":{\"account_name\":\"$FILL_ACCOUNT\"}}" \
+    | jq -er '.result.ram_usage' 2>/dev/null || echo 0
+}
+
+deploy_filler() {
+  local wasm="$EVIDENCE/scale-fill.wasm"
+  if [[ -n "${SCALE_FILL_WASM:-}" ]]; then cp "$SCALE_FILL_WASM" "$wasm"
+  else command -v wat2wasm >/dev/null || die "wat2wasm is required (apt-get install wabt)"
+    wat2wasm "$SCRIPT_DIR/scale-fill.wat" -o "$wasm"; fi
+  refresh_tapos || die "getInfo failed"
+  # shellcheck disable=SC2086
+  submit "$(any_rpc)" "$("$PROBE" newaccount "$CHAIN_HEX" "$KEY" $TAPOS "$(($(date +%s) + 1800))" "$FILL_ACCOUNT")" \
+    || die "could not create $FILL_ACCOUNT (is the cluster booted with system account eosio and this key?)"
+  sleep 3
+  refresh_tapos
+  # shellcheck disable=SC2086
+  submit "$(any_rpc)" "$("$PROBE" setcode "$CHAIN_HEX" "$KEY" $TAPOS "$(($(date +%s) + 1799))" "$FILL_ACCOUNT" "$wasm")" \
+    || die "could not deploy the filler contract"
+  sleep 3
+  # One small fill proves the contract runs before the long one starts: the
+  # account's RAM must grow by at least the row (the account and code already
+  # take a few KB, so an absolute threshold would pass with no row at all).
+  local before
+  before="$(ram_usage)"
+  refresh_tapos
+  submit "$(any_rpc)" "$(fill_tx 900000000 1 4096 0 0)" || die "the filler contract refused a one-row fill"
+  for _ in $(seq 1 30); do [[ "$(ram_usage)" -ge $((before + 4096)) ]] && break; sleep 1; done
+  [[ "$(ram_usage)" -ge $((before + 4096)) ]] || die "a 4 KB row never showed in $FILL_ACCOUNT's RAM usage ($before -> $(ram_usage))"
+  log "filler contract deployed and running"
+}
+
+# Grow the state to STATE_MB, sending each transaction to a different validator.
+grow_state() {
+  local per_tx=$((FILL_ROWS * FILL_ROW_BYTES)) want=$((STATE_MB * 1048576)) sent=0 base=0 i=0 t0=$SECONDS ram
+  local txs=$(( (want + per_tx - 1) / per_tx ))
+  log "growing state to ${STATE_MB} MB: $txs transactions of $((per_tx / 1048576)) MiB"
+  refresh_tapos
+  while [[ "$sent" -lt "$txs" ]]; do
+    if submit "${PEER_RPCS[$((i % ${#PEER_RPCS[@]}))]}" "$(fill_tx "$base" "$FILL_ROWS" "$FILL_ROW_BYTES" 0 $((sent % 1000)))"; then
+      sent=$((sent + 1)); base=$((base + FILL_ROWS))
+    fi
+    i=$((i + 1))
+    if (( i % 16 == 0 )); then refresh_tapos || true; log "  sent $sent/$txs, state $(( $(ram_usage) / 1048576 )) MB"; fi
+    if (( i > txs * 4 )); then die "the validators refused too many fill transactions ($sent of $i taken)"; fi
+    sleep 0.25
+  done
+  for _ in $(seq 1 300); do
+    ram="$(ram_usage)"
+    [[ "$ram" -ge $((want * 95 / 100)) ]] && break
+    sleep 2
+  done
+  [[ "$ram" -ge $((want * 95 / 100)) ]] || die "only $((ram / 1048576)) MB of the ${STATE_MB} MB landed"
+  log "state grown to $((ram / 1048576)) MB of contract rows in $((SECONDS - t0)) s"
+  df -h "$(dir_of "${PEER_NAMES[0]}")" | tail -1
+}
+
+# CPU-heavy blocks that do not grow the state: rewrite the same 16 rows.
+REWRITER_PID=""
+start_rewriter() {
+  (
+    n=0
+    while true; do
+      refresh_tapos >/dev/null 2>&1 || { sleep 1; continue; }
+      submit "${PEER_RPCS[$((n % ${#PEER_RPCS[@]}))]}" "$(fill_tx 0 16 65536 "$REPLAY_SPIN" $((n % 1700)))" || true
+      n=$((n + 1))
+      sleep 0.5
+    done
+  ) &
+  REWRITER_PID=$!
+}
+stop_rewriter() {
+  if [[ -n "$REWRITER_PID" ]]; then kill "$REWRITER_PID" 2>/dev/null || true; fi
+  REWRITER_PID=""
+}
+trap 'stop_rewriter' EXIT
+
+# ---- the node that catches up -----------------------------------------------
+CATCHER_RPC=""
+CATCHER_DIR=""
+newest_summary_height() { # node dir
+  find "$1" -name '*.summary' 2>/dev/null | sed -E 's#.*/([0-9]+)\.summary$#\1#' | grep -E '^[0-9]+$' | sort -n | tail -1
+}
+newest_snapshot_bytes() { # node dir
+  local f
+  f="$(find "$1" -name '*.snapshot' 2>/dev/null | awk -F/ '{ h = $NF; sub(/\.snapshot$/, "", h); print h " " $0 }' \
+    | sort -n | tail -1 | cut -d' ' -f2-)"
+  if [[ -n "$f" ]]; then wc -c <"$f" | tr -d ' '; else echo 0; fi
+}
+
+prepare_validator_catchup() {
+  local pid cmd behind_from target min_behind
+  CATCHER_DIR="$(dir_of "$VICTIM")"; CATCHER_RPC="$(rpc_of "$VICTIM")"
+  [[ -n "$CATCHER_DIR" ]] || die "no node named $VICTIM"
+  cmd="$(scale_node_cmd "$VICTIM")"; pid="$(scale_node_pid "$VICTIM")"
+  [[ -n "$cmd" && -n "$pid" ]] || die "$VICTIM is not running"
+  printf '%s' "$cmd" >"$EVIDENCE/victim-cmd.txt"
+  behind_from="$(scale_head_of "$CATCHER_RPC")"
+  log "kill -9 $VICTIM (pid $pid) at head $behind_from"
+  pkill -9 -P "$pid" 2>/dev/null || true
+  kill -9 "$pid"
+  if [[ "$KIND" == statesync ]]; then
+    # Far enough behind that it installs a snapshot: a summary must exist more
+    # than state_sync_min_blocks_behind past where it stopped, on the peers.
+    min_behind="$(jq -r '.state_sync_min_blocks_behind // 1024' "$(find "$CATCHER_DIR/configs/chains/$CHAIN_ID" -name config.json | head -1)" 2>/dev/null || echo 1024)"
+    target=$((behind_from + min_behind + 1))
+    log "waiting for a summary past height $target on ${PEER_NAMES[0]} (state_sync_min_blocks_behind $min_behind)"
+    local have=0
+    for _ in $(seq 1 600); do
+      have="$(newest_summary_height "$(dir_of "${PEER_NAMES[0]}")")"
+      [[ "${have:-0}" -ge "$target" ]] && break
+      sleep 2
+    done
+    [[ "${have:-0}" -ge "$target" ]] || die "no state summary past $target appeared within 20 minutes (newest ${have:-none})"
+    sleep 5  # the summary's minimum age, in blocks, at the heartbeat
+  else
+    target=$((behind_from + REPLAY_BLOCKS))
+    log "peers produce $REPLAY_BLOCKS heavy blocks while $VICTIM is down (to $target)"
+    start_rewriter
+    for _ in $(seq 1 2400); do [[ "$(best_peer_head)" -ge "$target" ]] && break; sleep 1; done
+    [[ "$(best_peer_head)" -ge "$target" ]] || die "the peers did not reach $target within 40 minutes"
+  fi
+  log "peers at $(best_peer_head); $VICTIM is $(( $(best_peer_head) - behind_from )) blocks behind"
+}
+
+launch_validator() {
+  bash -c "$(cat "$EVIDENCE/victim-cmd.txt")" >>"$EVIDENCE/victim-relaunch.log" 2>&1 &
+}
+
+observer_flag() { # the runner's node-binary flag for add-node
+  local help
+  help="$("$METAL_NETWORK_RUNNER_PATH" control add-node --help 2>&1)"
+  if grep -q -- '--metalgo-path' <<<"$help"; then echo --metalgo-path
+  elif grep -q -- '--avalanchego-path' <<<"$help"; then echo --avalanchego-path
+  else die "metal-network-runner add-node has no node-binary flag"; fi
+}
+
+launch_observer() {
+  local chain_cfg node_cfg chain_cfgs
+  [[ -x "${METAL_NETWORK_RUNNER_PATH:-}" ]] || die "METAL_NETWORK_RUNNER_PATH must point at the runner for add-node"
+  [[ -x "${METALGO_EXEC_PATH:-}" ]] || die "METALGO_EXEC_PATH must point at metalgo for add-node"
+  chain_cfg="$(find "$(dir_of "${PEER_NAMES[0]}")/configs/chains/$CHAIN_ID" -name config.json | head -1)"
+  [[ -f "$chain_cfg" ]] || die "cannot find the chain config of ${PEER_NAMES[0]}"
+  # Same chain settings as the validators, but it never builds a block: it must
+  # be a pure observer, or it would be a producer that happens to hold no stake.
+  chain_cfgs="$(jq -c --arg id "$CHAIN_ID" '{($id): (. + {block_production_enabled: false} | tojson)}' "$chain_cfg")"
+  node_cfg="$(jq -cn --arg subnet "$SUBNET_ID" '{"track-subnets": $subnet, "db-type": "pebbledb"}')"
+  log "adding $OBSERVER: tracks subnet $SUBNET_ID, holds no stake, never polled"
+  "$METAL_NETWORK_RUNNER_PATH" control add-node "$OBSERVER" \
+    --endpoint="${METAL_NETWORK_RUNNER_ENDPOINT:-localhost:8080}" \
+    "$(observer_flag)" "$METALGO_EXEC_PATH" \
+    --plugin-dir "${PULSEVM_PLUGIN_DIR:-$REPO_ROOT/build/plugins}" \
+    --node-config "$node_cfg" --chain-configs "$chain_cfgs" >>"$EVIDENCE/observer-add.log" 2>&1 \
+    || { cat "$EVIDENCE/observer-add.log" >&2; die "control add-node $OBSERVER failed"; }
+}
+
+observer_found() { # sets CATCHER_DIR/CATCHER_RPC once the process is up
+  local name dir port
+  while read -r name dir; do
+    [[ "$name" == "$OBSERVER" ]] || continue
+    port="$(scale_http_port "$dir" || true)"
+    [[ -n "$port" ]] || return 1
+    CATCHER_DIR="$dir"; CATCHER_RPC="http://127.0.0.1:$port/ext/bc/$CHAIN_ID/rpc"
+    return 0
+  done < <(scale_running_nodes)
+  return 1
+}
+
+# ---- measure -------------------------------------------------------------------
+main() {
+  deploy_filler
+  if [[ "$KIND" == statesync ]]; then grow_state; fi
+
+  if [[ "$MODE" == validator ]]; then
+    prepare_validator_catchup
+  elif [[ "$KIND" == replay ]]; then
+    # A fresh observer replays the whole chain; at least REPLAY_BLOCKS of it
+    # are heavy blocks made from here on.
+    local from; from="$(best_peer_head)"
+    start_rewriter
+    log "peers produce $REPLAY_BLOCKS heavy blocks (past $from) before $OBSERVER joins"
+    for _ in $(seq 1 2400); do [[ "$(best_peer_head)" -ge $((from + REPLAY_BLOCKS)) ]] && break; sleep 1; done
+    [[ "$(best_peer_head)" -ge $((from + REPLAY_BLOCKS)) ]] || die "the chain did not make $REPLAY_BLOCKS blocks within 40 minutes"
+  fi
+
+  local finished_before=0 started_before=0 t_launch t_caught="" mine best sample_t
+  if [[ -n "$CATCHER_DIR" ]]; then
+    finished_before="$(scale_log_count "$CATCHER_DIR" 'state sync finished')"
+    started_before="$(scale_log_count "$CATCHER_DIR" 'starting state sync')"
+  fi
+  # Peers keep producing heavy blocks during a replay, as they would on a live chain.
+  if [[ "$KIND" == replay && -z "$REWRITER_PID" ]]; then start_rewriter; fi
+  echo "# peers: ${PEER_NAMES[*]}" >"$TRACE.header"
+
+  t_launch="$(scale_now_ms)"
+  if [[ "$MODE" == validator ]]; then launch_validator; else launch_observer; fi
+  log "catch-up started; sampling ${#PEER_RPCS[@]} validators"
+  while true; do
+    sample_t="$(scale_now_ms)"
+    echo "$sample_t $(peer_heads)" >>"$TRACE"
+    if [[ -z "$CATCHER_RPC" ]]; then observer_found || true; fi
+    if [[ -n "$CATCHER_RPC" ]]; then
+      mine="$(scale_head_of "$CATCHER_RPC")"
+      best="$(tail -1 "$TRACE" | tr ' ' '\n' | tail -n +2 | sort -n | tail -1)"
+      if [[ "$mine" -gt 0 && "$mine" -ge $((best - 2)) ]]; then t_caught="$sample_t"; break; fi
+    fi
+    if (( sample_t - t_launch > CATCHUP_TIMEOUT_S * 1000 )); then die "the node did not catch up within ${CATCHUP_TIMEOUT_S} s (trace: $TRACE)"; fi
+    sleep 0.25
+  done
+  local catchup_ms=$((t_caught - t_launch))
+  # The peers must make blocks again once the node is back.
+  cp "$TRACE" "$TRACE.catchup"
+  local head_at_catchup recovered=0
+  head_at_catchup="$(best_peer_head)"
+  for _ in $(seq 1 "$RECOVERY_S"); do
+    if [[ "$(best_peer_head)" -gt "$head_at_catchup" ]]; then recovered=1; break; fi
+    sleep 1
+  done
+  stop_rewriter
+
+  # What path the node took.
+  local finished_after started_after
+  finished_after="$(scale_log_count "$CATCHER_DIR" 'state sync finished')"
+  started_after="$(scale_log_count "$CATCHER_DIR" 'starting state sync')"
+  if [[ "$KIND" == statesync ]]; then
+    [[ "$finished_after" -gt "$finished_before" ]] || die "the node caught up without a state sync ('state sync finished' never logged): it fetched blocks instead, so this measured the wrong thing"
+  else
+    [[ "$finished_after" -eq "$finished_before" ]] || die "the node state-synced instead of replaying: the cluster must be booted with state sync out of reach (PULSEVM_STATE_SYNC_MIN_BLOCKS_BEHIND)"
+  fi
+
+  # ---- judge ---------------------------------------------------------------
+  local windows judged empty fewest gap_ms chain_gap_ms k=0 c
+  mapfile -t windows < <(scale_windows_from_trace $((WINDOW_S * 1000)) "$TRACE.catchup")
+  read -r judged empty fewest <<<"$(scale_count_windows "$MIN_BLOCKS" "${windows[@]}")"
+  gap_ms="$(scale_worst_peer_gap_ms "$TRACE.catchup")"
+  chain_gap_ms="$(scale_chain_gap_ms "$TRACE.catchup")"
+  {
+    echo "== $KIND catch-up, $MODE mode: ${#PEER_RPCS[@]} validators judged (${PEER_NAMES[*]})"
+    echo "   catch-up ${catchup_ms} ms; state sync logged: started $((started_after - started_before)), finished $((finished_after - finished_before))"
+    if [[ "$KIND" == statesync ]]; then
+      local moved; moved="$(newest_snapshot_bytes "$(dir_of "${PEER_NAMES[0]}")")"
+      echo "   snapshot a peer serves: $((moved / 1048576)) MB; at this rate a 10 s window needs $(scale_needed_mb "$moved" "$catchup_ms" 10) MB and a ${WINDOW_S} s one $(scale_needed_mb "$moved" "$catchup_ms" "$WINDOW_S") MB"
+    fi
+    echo "   window (${WINDOW_S} s) | fewest blocks on any validator"
+    for c in "${windows[@]}"; do
+      k=$((k + 1))
+      printf '   %15d | %d%s\n' "$k" "$c" "$([[ "$c" -lt "$MIN_BLOCKS" ]] && echo '  EMPTY')"
+    done
+    echo "   windows judged $judged, empty $empty, fewest ${fewest}"
+    echo "   longest gap: worst validator ${gap_ms} ms, whole chain ${chain_gap_ms} ms"
+    echo "   blocks within ${RECOVERY_S} s after the catch-up: $([[ "$recovered" == 1 ]] && echo yes || echo NO)"
+  } | tee "$EVIDENCE/table-$TAG.txt"
+  if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+    { echo '```'; cat "$EVIDENCE/table-$TAG.txt"; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+  fi
+  if [[ "$MODE" == validator && "$empty" -gt 0 ]]; then
+    echo "::warning::$KIND of a validator emptied $empty of $judged ${WINDOW_S}s windows (longest gap ${gap_ms} ms): the documented MetalGo validator stall, measured"
+  fi
+  if [[ "$judged" -lt 1 && "$KIND" == statesync ]]; then
+    echo "::warning::the state sync was over before one ${WINDOW_S}s window closed; raise SCALE_STATE_MB"
+  fi
+  if scale_verdict "$KIND" "$MODE" "$judged" "$empty" "$gap_ms" "$catchup_ms" "$MAX_GAP_S" "$RECOVERY_S" "$recovered" "$ALLOW_SHORT" | tee -a "$EVIDENCE/table-$TAG.txt"; then
+    log "PASS"
+  else
+    die "FAIL (trace: $TRACE.catchup)"
+  fi
+}
+
+main
