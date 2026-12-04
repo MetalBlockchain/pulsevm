@@ -262,6 +262,27 @@ fn require_account(db: &pulsevm_core::Database, account: Name) -> Result<(), Err
     }
 }
 
+/// nodeos's token queries look the table up in the contract's ABI before
+/// reading it (`get_table_type` in chain_plugin.cpp), so a contract that does
+/// not declare `table` (or has no ABI) is a contract_table_query_exception, not
+/// an empty answer that reads like "no balance".
+fn require_abi_table(
+    db: &pulsevm_core::Database,
+    code: Name,
+    table: &str,
+) -> Result<(), ErrorObjectOwned> {
+    let declared = db
+        .arena_account_abi_bytes(code.as_u64())
+        .filter(|bytes| !bytes.is_empty())
+        .and_then(|bytes| AbiDefinition::read(bytes.as_slice(), &mut 0).ok())
+        .is_some_and(|abi| abi.tables.iter().any(|t| t.name.to_string() == table));
+    if declared {
+        Ok(())
+    } else {
+        Err(CONTRACT_TABLE_QUERY.rpc_error(format!("Table {table} is not specified in the ABI")))
+    }
+}
+
 const MAX_TRACKED_TRANSACTION_STATUSES: usize = 10_000;
 const MAX_TRACKED_TRANSACTION_ERROR_BYTES: usize = 1_024;
 
@@ -920,6 +941,7 @@ impl RpcServer for RpcService {
         let controller = self.controller.read().await;
         let db = controller.database();
         require_account(&db, code)?;
+        require_abi_table(&db, code, "accounts")?;
         let response = match symbol {
             Some(s) => {
                 let balance_str = db
@@ -956,6 +978,7 @@ impl RpcServer for RpcService {
         let controller = self.controller.read().await;
         let database = controller.database();
         require_account(&database, code)?;
+        require_abi_table(&database, code, "stat")?;
         let response = database.get_currency_stats(code.as_u64(), symbol.as_str())?;
         let stats: Value = serde_json::from_str(&response).map_err(|e| {
             ErrorObjectOwned::owned(500, "serialization_error", Some(format!("{}", e)))
@@ -2675,14 +2698,20 @@ mod tests {
             assert!(body["error"]["what"].is_string());
         }
 
+        // `pulse` has no ABI, so it has no `stat` table to read.
         let (code, stats) = nodeos_response(
             &service,
             "/v1/chain/get_currency_stats",
             r#"{"code":"pulse","symbol":"XPR"}"#,
         )
         .await;
-        assert_eq!(code, 200);
-        assert!(stats.is_array() || stats.is_object());
+        assert_typed(
+            code,
+            &stats,
+            500,
+            3_060_003,
+            "contract_table_query_exception",
+        );
 
         let (code, body) = nodeos_response(&service, "/v1/chain/unknown", "{}").await;
         assert_eq!(code, 404);
@@ -3363,13 +3392,328 @@ mod tests {
             r#"{"code":"eosio.null","limit":5}"#,
             r#"{"code":"conform.none","limit":5}"#,
             r#"{"limit":5}"#,
-            r#"{}"#,
         ] {
             let (code, body) =
                 nodeos_response(&service, "/v1/chain/get_table_by_scope", request).await;
             assert_eq!(code, 200, "{request}: {body}");
             assert_eq!(body["rows"], json!([]), "{request}");
             assert_eq!(body["more"], "", "{request}");
+        }
+        // With nothing at all in the object the route never runs: nodeos's
+        // http_plugin treats `{}` as a missing body for params_required routes.
+        let (code, body) = nodeos_response(&service, "/v1/chain/get_table_by_scope", "{}").await;
+        assert_typed(code, &body, 400, 3_200_006, "invalid_http_request");
+    }
+
+    /// The routes nodeos 5.0.3 registers as `possible_no_params` or `no_params`
+    /// (chain_api_plugin.cpp); every other route it serves is `params_required`.
+    const OPTIONAL_BODY_ROUTES: [&str; 4] = [
+        "get_info",
+        "get_activated_protocol_features",
+        "get_consensus_parameters",
+        "get_producer_schedule",
+    ];
+
+    #[tokio::test]
+    async fn an_empty_body_on_a_params_required_route_is_a_request_body_is_required() {
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+        let required = |body: &serde_json::Value| {
+            assert_eq!(
+                body["error"]["details"][0]["message"], "A Request body is required",
+                "{body}"
+            );
+        };
+        let checked = crate::api::nodeos_compat::CHAIN_HANDLER_METHODS
+            .iter()
+            .filter(|m| !OPTIONAL_BODY_ROUTES.contains(m))
+            .filter(|m| !crate::api::nodeos_compat::UNSERVED_METHODS.contains(m))
+            // These two have their own parse_params in chain_api_plugin.cpp,
+            // which only treats a zero-length body as missing.
+            .filter(|m| !["get_transaction_id", "get_transaction_status"].contains(m));
+        let mut routes = 0;
+        for method in checked {
+            // is_empty_content in http_plugin.hpp: spaces trimmed at the ends,
+            // then nothing, or braces holding only spaces and tabs.
+            for request in ["", "{}", "  {  }  ", "{\t}", " "] {
+                let (code, body) =
+                    nodeos_response(&service, &format!("/v1/chain/{method}"), request).await;
+                assert_typed(code, &body, 400, 3_200_006, "invalid_http_request");
+                required(&body);
+            }
+            routes += 1;
+        }
+        // Includes the 501 routes and push_block: nodeos parses before it runs.
+        assert!(routes >= 25, "only {routes} routes checked");
+
+        for method in ["get_transaction_id", "get_transaction_status"] {
+            let (code, body) = nodeos_response(&service, &format!("/v1/chain/{method}"), "").await;
+            assert_typed(code, &body, 400, 3_200_006, "invalid_http_request");
+            required(&body);
+            // `{}` is a body to them; it fails their own parsing instead.
+            let (_, body) = nodeos_response(&service, &format!("/v1/chain/{method}"), "{}").await;
+            assert_ne!(
+                body["error"]["details"][0]["message"], "A Request body is required",
+                "{method}"
+            );
+        }
+
+        // A newline is not trimmed or skipped, so this is a body to parse.
+        let (code, body) = nodeos_response(&service, "/v1/chain/get_account", "{\n}").await;
+        assert_typed(code, &body, 400, 3_200_006, "invalid_http_request");
+        assert_eq!(
+            body["error"]["details"][0]["message"],
+            "Unable to parse valid input from POST body"
+        );
+
+        for method in OPTIONAL_BODY_ROUTES {
+            for request in ["", "{}"] {
+                let (code, body) =
+                    nodeos_response(&service, &format!("/v1/chain/{method}"), request).await;
+                assert_eq!(code, 200, "{method} {request:?}: {body}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn push_block_is_routed_but_blocks_only_arrive_through_consensus() {
+        use crate::api::nodeos_compat::{
+            CHAIN_HANDLER_METHODS,
+            supported_apis,
+        };
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+        // Registered, so MetalGo routes it here instead of its plain-text 404.
+        assert!(CHAIN_HANDLER_METHODS.contains(&"push_block"));
+
+        // Recorded nodeos 5.0.3 answer for push_block#001-err-empty-object.
+        let (code, body) = nodeos_response(&service, "/v1/chain/push_block", "{}").await;
+        assert_typed(code, &body, 400, 3_200_006, "invalid_http_request");
+        assert_eq!(
+            body["error"]["details"][0]["message"],
+            "A Request body is required"
+        );
+
+        let (code, body) = nodeos_response(
+            &service,
+            "/v1/chain/push_block",
+            r#"{"timestamp":"2026-01-01T00:00:00.000","producer":"pulse"}"#,
+        )
+        .await;
+        assert_eq!(code, 501, "{body}");
+        assert_eq!(body["code"], 501);
+        assert_eq!(body["error"]["name"], "exception");
+        assert!(
+            body["error"]["details"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("push_block"),
+            "{body}"
+        );
+        assert!(!supported_apis().contains(&"/v1/chain/push_block".to_string()));
+    }
+
+    /// A minimal ABI declaring `tables` (all `i64`, row type `account`).
+    fn abi_with_tables(tables: &[&str]) -> Vec<u8> {
+        fn string(out: &mut Vec<u8>, s: &str) {
+            out.push(s.len() as u8);
+            out.extend_from_slice(s.as_bytes());
+        }
+        let mut abi = Vec::new();
+        string(&mut abi, "eosio::abi/1.2");
+        abi.push(0); // types
+        abi.push(1); // structs
+        string(&mut abi, "account");
+        string(&mut abi, "");
+        abi.push(1);
+        string(&mut abi, "balance");
+        string(&mut abi, "asset");
+        abi.push(0); // actions
+        abi.push(tables.len() as u8);
+        for table in tables {
+            abi.extend_from_slice(&Name::from_str(table).unwrap().as_u64().to_le_bytes());
+            string(&mut abi, "i64");
+            abi.push(0); // key_names
+            abi.push(0); // key_types
+            string(&mut abi, "account");
+        }
+        abi.extend_from_slice(&[0, 0, 0]);
+        abi
+    }
+
+    #[tokio::test]
+    async fn token_queries_default_missing_fields_and_need_the_token_tables_in_the_abi() {
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+
+        // fc leaves a field the body omits at its default, so a missing
+        // `account` or `symbol` still reaches the contract lookup (recorded
+        // nodeos answers for get_currency_balance#007 and get_currency_stats#005).
+        for (method, request) in [
+            ("get_currency_balance", r#"{"code":"eosio.token"}"#),
+            ("get_currency_stats", r#"{"code":"eosio.token"}"#),
+        ] {
+            let (code, body) =
+                nodeos_response(&service, &format!("/v1/chain/{method}"), request).await;
+            assert_typed(code, &body, 400, 3_060_002, "account_query_exception");
+            assert_eq!(
+                body["error"]["details"][0]["message"], "Fail to retrieve account for eosio.token",
+                "{method}"
+            );
+        }
+
+        // `pulse` exists but has no ABI: nodeos's get_table_type finds no
+        // `accounts` / `stat` table and throws contract_table_query_exception.
+        for (method, request, table) in [
+            (
+                "get_currency_balance",
+                r#"{"code":"pulse","account":"pulse"}"#,
+                "accounts",
+            ),
+            (
+                "get_currency_balance",
+                r#"{"code":"pulse","account":"pulse","symbol":"XPR"}"#,
+                "accounts",
+            ),
+            (
+                "get_currency_stats",
+                r#"{"code":"pulse","symbol":"XPR"}"#,
+                "stat",
+            ),
+        ] {
+            let (code, body) =
+                nodeos_response(&service, &format!("/v1/chain/{method}"), request).await;
+            assert_typed(
+                code,
+                &body,
+                500,
+                3_060_003,
+                "contract_table_query_exception",
+            );
+            assert_eq!(
+                body["error"]["details"][0]["message"],
+                format!("Table {table} is not specified in the ABI"),
+                "{method}"
+            );
+        }
+
+        // A contract whose ABI declares only `stat` still fails the balance query.
+        let install = |name: &'static str, abi: Vec<u8>| {
+            let service = service.clone();
+            async move {
+                let controller = service.controller.read().await;
+                let mut db = controller.database();
+                let code = Name::from_str(name).unwrap().as_u64();
+                db.create_account(code, 0).unwrap();
+                db.create_account_metadata(code, false).unwrap();
+                db.update_account_abi(code, &abi).unwrap();
+            }
+        };
+        install("stat.only", abi_with_tables(&["stat"])).await;
+        let (code, body) = nodeos_response(
+            &service,
+            "/v1/chain/get_currency_balance",
+            r#"{"code":"stat.only","account":"pulse"}"#,
+        )
+        .await;
+        assert_typed(
+            code,
+            &body,
+            500,
+            3_060_003,
+            "contract_table_query_exception",
+        );
+        let (code, body) = nodeos_response(
+            &service,
+            "/v1/chain/get_currency_stats",
+            r#"{"code":"stat.only","symbol":"XPR"}"#,
+        )
+        .await;
+        assert_eq!((code, body), (200, json!({})));
+
+        // A token contract with both tables and no rows: empty answers.
+        install("tok.test", abi_with_tables(&["accounts", "stat"])).await;
+        for (method, request, empty) in [
+            (
+                "get_currency_balance",
+                r#"{"code":"tok.test","account":"pulse"}"#,
+                json!([]),
+            ),
+            ("get_currency_balance", r#"{"code":"tok.test"}"#, json!([])),
+            (
+                "get_currency_stats",
+                r#"{"code":"tok.test","symbol":"XPR"}"#,
+                json!({}),
+            ),
+            ("get_currency_stats", r#"{"code":"tok.test"}"#, json!({})),
+        ] {
+            let (code, body) =
+                nodeos_response(&service, &format!("/v1/chain/{method}"), request).await;
+            assert_eq!((code, &body), (200, &empty), "{method} {request}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_block_of_a_produced_block_prints_every_field_nodeos_prints() {
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let packed = newaccount_tx(&genesis_key, &genesis_key, "blockfields", &chain_id);
+        service.admit_transaction(packed).await.unwrap();
+        let produced = build_and_accept(&service, &mempool).await;
+        let id = produced.id().unwrap().to_string();
+        let (_, genesis) =
+            nodeos_response(&service, "/v1/chain/get_block", r#"{"block_num_or_id":1}"#).await;
+
+        for request in [
+            format!(r#"{{"block_num_or_id":{}}}"#, produced.block_num()),
+            format!(r#"{{"block_num_or_id":"{}"}}"#, produced.block_num()),
+            format!(r#"{{"block_num_or_id":"{id}"}}"#),
+        ] {
+            let (code, block) = nodeos_response(&service, "/v1/chain/get_block", &request).await;
+            assert_eq!(code, 200, "{request}: {block}");
+            // nodeos 5.0.3: the signed_block's own fields plus the id,
+            // block_num and ref_block_prefix get_block adds. The 62c7
+            // conformance run had ref_block_prefix and producer_signature
+            // missing on produced blocks; pin the set so neither drops again.
+            let mut keys: Vec<&str> = block
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                [
+                    "action_mroot",
+                    "block_extensions",
+                    "block_num",
+                    "confirmed",
+                    "header_extensions",
+                    "id",
+                    "new_producers",
+                    "previous",
+                    "producer",
+                    "producer_signature",
+                    "ref_block_prefix",
+                    "schedule_version",
+                    "timestamp",
+                    "transaction_mroot",
+                    "transactions"
+                ],
+                "{request}"
+            );
+            assert_eq!(block["id"], id);
+            assert_eq!(block["block_num"], produced.block_num());
+            let id_bytes = hex::decode(&id).unwrap();
+            assert_eq!(
+                block["ref_block_prefix"],
+                u32::from_le_bytes(id_bytes[8..12].try_into().unwrap())
+            );
+            assert!(block["new_producers"].is_null());
+            assert_eq!(
+                block["producer_signature"],
+                produced.signed_block_header.signature.to_string()
+            );
+            // A real signature, not the all-zero default the genesis block holds.
+            assert_ne!(block["producer_signature"], genesis["producer_signature"]);
+            assert_eq!(block["transactions"].as_array().unwrap().len(), 1);
         }
     }
 
@@ -3496,12 +3840,14 @@ mod tests {
             .map(|api| api.as_str().unwrap().to_string())
             .collect();
 
-        // Act: probe every registered route with an empty query body. A served
-        // route answers anything but a 404/501 routing answer.
+        // Act: probe every registered route with a body that is not empty. A
+        // served route answers anything but a 404/501 routing answer. `{}`
+        // would not do: like nodeos, an empty body is refused with a 400 before
+        // a route runs, so it cannot tell a served route from a 501 one.
         let mut served = Vec::new();
         for method in crate::api::nodeos_compat::CHAIN_HANDLER_METHODS {
             let url = format!("/v1/chain/{method}");
-            let (code, body) = nodeos_response(&service, &url, "{}").await;
+            let (code, body) = nodeos_response(&service, &url, r#"{"probe":1}"#).await;
             let unserved_shape =
                 (code == 404 || code == 501) && body["error"]["name"] == "exception";
             if !unserved_shape {
@@ -3517,6 +3863,7 @@ mod tests {
             "get_block_header_state",
             "get_scheduled_transactions",
             "get_accounts_by_authorizers",
+            "push_block",
         ] {
             assert!(
                 !listed.contains(&format!("/v1/chain/{unserved}")),
@@ -3533,9 +3880,10 @@ mod tests {
             "get_scheduled_transactions",
             "compute_transaction",
             "send_read_only_transaction",
+            "push_block",
         ] {
             let (code, body) =
-                nodeos_response(&service, &format!("/v1/chain/{method}"), "{}").await;
+                nodeos_response(&service, &format!("/v1/chain/{method}"), r#"{"probe":1}"#).await;
             assert_eq!(code, 501, "{method}");
             assert_eq!(body["code"], 501);
             assert_eq!(body["error"]["name"], "exception");
@@ -3950,10 +4298,10 @@ mod tests {
     }
 
     /// Replay request bodies from nodeos 5.0.3's conformance corpus and compare
-    /// the HTTP status, `error.name` and top-level key set with what nodeos
-    /// answered. The fixture is a hand-picked subset (only requests whose answer
-    /// does not depend on the contracts of the recorded chain), so the test is
-    /// offline and deterministic.
+    /// the HTTP status, `error.name`, the first error detail (where recorded)
+    /// and the top-level key set with what nodeos answered. The fixture is a hand-picked subset
+    /// (only requests whose answer does not depend on the contracts of the recorded chain), so
+    /// the test is offline and deterministic.
     #[tokio::test]
     async fn recorded_nodeos_answers_match_on_status_error_name_and_keys() {
         let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
@@ -3974,6 +4322,14 @@ mod tests {
             );
             if let Some(name) = case["error_name"].as_str() {
                 assert_eq!(answer["error"]["name"], name, "{id}: {answer}");
+            }
+            // The first detail is the message a client shows; later ones carry
+            // fc internals (file names, parser offsets) and are not compared.
+            if let Some(detail) = case["detail"].as_str() {
+                assert_eq!(
+                    answer["error"]["details"][0]["message"], detail,
+                    "{id}: {answer}"
+                );
             }
             match &case["keys"] {
                 serde_json::Value::Array(expected) => {
@@ -3996,6 +4352,6 @@ mod tests {
             }
             replayed += 1;
         }
-        assert!(replayed >= 20, "fixture shrank to {replayed} cases");
+        assert!(replayed >= 50, "fixture shrank to {replayed} cases");
     }
 }

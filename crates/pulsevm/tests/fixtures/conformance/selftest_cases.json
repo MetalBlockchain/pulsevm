@@ -31,7 +31,7 @@
    "leap_id": "12a935a409de4bd131fd2bf230d7a056335893c6f95226b2812170f1e22cdaab"
   }
  ],
- "doc_501_routes": ["compute_transaction", "get_block_header_state", "get_scheduled_transactions", "send_read_only_transaction"],
+ "doc_501_routes": ["compute_transaction", "get_block_header_state", "get_scheduled_transactions", "push_block", "send_read_only_transaction"],
  "classify": [
   {"name": "same bytes", "req": {"tags": ["get_info"]}, "a": {"status": 200, "body": {"x": 1}}, "b": {"status": 200, "body": {"x": 1}}, "want": "identical"},
   {"name": "volatile field compared by shape", "req": {"tags": ["get_info"], "volatile": ["head_block_num"]},

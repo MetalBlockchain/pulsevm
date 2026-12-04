@@ -130,6 +130,7 @@ pub const CHAIN_HANDLER_METHODS: &[&str] = &[
     "send_transaction2",
     "compute_transaction",
     "send_read_only_transaction",
+    "push_block",
 ];
 
 /// The `/v1/node` routes, registered the same way.
@@ -154,7 +155,54 @@ pub const NOT_IMPLEMENTED_METHODS: &[(&str, &str)] = &[
         "send_read_only_transaction",
         "PulseVM executes transactions only when a block is built",
     ),
+    (
+        "push_block",
+        "blocks reach PulseVM only through MetalGo consensus",
+    ),
 ];
+
+/// The chain routes nodeos 5.0.3 registers as `no_params` or
+/// `possible_no_params` (chain_api_plugin.cpp). Every other route it serves is
+/// `params_required`, and its http_plugin refuses an empty body for those before
+/// the route runs.
+const OPTIONAL_BODY_METHODS: &[&str] = &[
+    "get_info",
+    "get_activated_protocol_features",
+    "get_consensus_parameters",
+    "get_producer_schedule",
+];
+
+/// nodeos's `is_empty_content` (http_plugin.hpp): spaces (only spaces) are
+/// trimmed from both ends, and what is left is nothing, or a pair of braces with
+/// only spaces and tabs between them.
+fn is_empty_content(body: &str) -> bool {
+    let trimmed = body.trim_matches(' ');
+    if trimmed.is_empty() {
+        return true;
+    }
+    trimmed.len() > 1
+        && trimmed.starts_with('{')
+        && trimmed.ends_with('}')
+        && trimmed[1..trimmed.len() - 1]
+            .bytes()
+            .all(|b| b == b' ' || b == b'\t')
+}
+
+/// Whether nodeos would refuse this body as missing for `method` before
+/// running it. `get_transaction_id` and `get_transaction_status` have their own
+/// parse_params in chain_api_plugin.cpp that only checks for a zero-length body.
+fn body_is_missing(method: &str, body: &str) -> bool {
+    if OPTIONAL_BODY_METHODS.contains(&method) || UNSERVED_METHODS.contains(&method) {
+        return false;
+    }
+    if !CHAIN_HANDLER_METHODS.contains(&method) {
+        return false;
+    }
+    match method {
+        "get_transaction_id" | "get_transaction_status" => body.is_empty(),
+        _ => is_empty_content(body),
+    }
+}
 
 /// Routes nodeos 5.0.3 itself does not serve (they live in a later release or a
 /// plugin), answered with its 404 `Unknown Endpoint` so a client sees the same
@@ -191,6 +239,10 @@ pub async fn handle_nodeos_request(
     let (code, body) = match route {
         (Namespace::Node, "get_supported_apis") => routes::handle_get_supported_apis(),
         (Namespace::Node, _) => unknown_endpoint(),
+        (Namespace::Chain, method) if body_is_missing(method, body) => (
+            INVALID_HTTP_REQUEST.http,
+            INVALID_HTTP_REQUEST.body("A Request body is required"),
+        ),
         (Namespace::Chain, method) => match method {
             "get_info" => handle_get_info(rpc_service).await,
             "get_account" => handle_get_account(rpc_service, body).await,
@@ -890,6 +942,9 @@ struct TableByScopeRequest {
 #[derive(serde::Deserialize)]
 struct CurrencyBalanceRequest {
     code: Name,
+    // fc leaves an omitted field at its default, so nodeos runs the query for
+    // the empty name instead of refusing the body.
+    #[serde(default)]
     account: Name,
     #[serde(default)]
     symbol: Option<String>,
@@ -898,6 +953,8 @@ struct CurrencyBalanceRequest {
 #[derive(serde::Deserialize)]
 struct CurrencyStatsRequest {
     code: Name,
+    // As `account` above: an omitted symbol is the empty one.
+    #[serde(default)]
     symbol: String,
 }
 

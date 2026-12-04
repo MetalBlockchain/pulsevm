@@ -40,11 +40,19 @@ plain-text `404 page not found`:
 | `get_block_header_state` | 501 | PulseVM has no DPoS `block_header_state` |
 | `get_scheduled_transactions` | 501 | the deferred-transaction table is not exposed over HTTP |
 | `compute_transaction`, `send_read_only_transaction` | 501 | a transaction runs only when a block is built |
+| `push_block` | 501 | blocks reach PulseVM only through MetalGo consensus; a pushed block is never applied |
 | `get_accounts_by_authorizers` | 404 `Unknown Endpoint` | nodeos 5.0.3 does not serve it either |
 | any other path | 404 `Unknown Endpoint` | as nodeos |
 
 A path that was never registered with the MetalGo router still gets the
 router's own plain-text 404: the node cannot answer a path it is not routed.
+
+The 501 routes, like every route that takes parameters, first refuse an empty
+body with nodeos's 400 (see Errors), so `push_block` with `{}` answers exactly
+what nodeos 5.0.3 answers. nodeos itself answers any other `push_block` body
+with 202 `{}` and drops a block it cannot apply without reporting it; PulseVM
+says it does not take blocks this way instead of imitating that. A `push_block`
+body over the 64 KiB query limit gets the 413 before the 501.
 
 Notes on individual routes:
 
@@ -134,6 +142,19 @@ Notes on individual routes:
 - `get_code` / `get_raw_code_and_abi` return the wasm as base64 (`code_as_wasm`
   is ignored); an account with no contract has empty `wasm`.
 - `get_transaction_id` takes the un-exploded transaction (action data as hex).
+- For an account with no contract, `get_abi` answers 200 with only
+  `account_name` (no `abi` field) and `get_raw_abi` answers `abi: ""`, an
+  all-zero `code_hash` and the `abi_hash` of the empty ABI bytes, sha256("") =
+  `e3b0c442...b855`, as nodeos computes it over the stored bytes.
+- `get_currency_balance` and `get_currency_stats` read a field the body omits
+  as its default, as nodeos (fc) does: no `account` is the empty name, no
+  `symbol` the empty symbol. The contract must exist (else 400
+  `account_query_exception`) and its ABI must declare the `accounts` /
+  `stat` table (else 500 `contract_table_query_exception`, "Table accounts is
+  not specified in the ABI"); a contract that declares it but holds no rows
+  answers `[]` / `{}`.
+- `get_table_by_scope` treats `code` and `table` as filters: without them, or
+  for a code that does not exist, it answers 200 with no rows, as nodeos does.
 
 ## Errors
 
@@ -144,6 +165,7 @@ failure and a body `code` equal to it:
 | Failure | HTTP | `error.name` (code) |
 |---|---|---|
 | Body that does not parse into the route's parameters | 400 | `invalid_http_request` (3200006) |
+| Empty body on a route that takes parameters (every route except `get_info`, `get_activated_protocol_features`, `get_consensus_parameters`, `get_producer_schedule`): nothing, or `{}` with only spaces or tabs inside, after trimming spaces. `get_transaction_id` and `get_transaction_status` count only a zero-length body | 400 | `invalid_http_request` (3200006), "A Request body is required" |
 | Unknown account (`get_account`, `get_abi`, `get_raw_abi`, `get_code_hash`, a token or table contract) | 400 | `account_query_exception` (3060002) |
 | Block not held by this node (below the first block it has, or in the future) | 400 | `unknown_block_exception` (3100002) |
 | `get_block`, `get_block_header`, `get_raw_block`: `block_num_or_id` that is a number past 2^32, a negative number (as Leap, which wraps it to a block number nobody has), or hex shorter than a block id | 400 | `unknown_block_exception` (3100002) |
@@ -155,7 +177,7 @@ failure and a body `code` equal to it:
 | Duplicate of an already included transaction | 409 | `tx_duplicate` (3040008) |
 | Malformed packed transaction or signature | 500 | `packed_transaction_type_exception` (3010010) |
 | Any other rejected transaction (for example a missing contract account) | 500 | `transaction_exception` (3040000) |
-| `get_table_rows` for a table not in the ABI, an unsupported secondary key type or a bad `index_position` | 500 | `contract_table_query_exception` (3060003) |
+| `get_table_rows` for a table not in the ABI, an unsupported secondary key type or a bad `index_position`; `get_currency_balance` / `get_currency_stats` on a contract whose ABI has no `accounts` / `stat` table | 500 | `contract_table_query_exception` (3060003) |
 | `get_required_keys` with no `transaction` | 500 | `transaction_type_exception` (3010006) |
 | `send_transaction2` with no `transaction` | 500 | `packed_transaction_type_exception` (3010010) |
 

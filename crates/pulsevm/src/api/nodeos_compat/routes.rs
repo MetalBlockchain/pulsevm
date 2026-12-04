@@ -354,14 +354,8 @@ fn producer_rows(table: &Value, lower_bound: &str, limit: usize) -> (Vec<Value>,
 }
 
 pub(super) async fn handle_get_producers(rpc: &RpcService, body: &str) -> (i32, String) {
-    // nodeos reads an empty object as a missing body for this route.
-    let trimmed = body.trim();
-    if trimmed.is_empty() || trimmed == "{}" {
-        return (
-            400,
-            super::INVALID_HTTP_REQUEST.body("A Request body is required"),
-        );
-    }
+    // An empty body or `{}` never gets here: handle_nodeos_request refuses it
+    // as a missing body, as nodeos does for every params_required route.
     let Ok(req) = serde_json::from_str::<ProducersRequest>(body) else {
         return invalid_request();
     };
