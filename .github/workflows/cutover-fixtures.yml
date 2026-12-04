@@ -7,6 +7,10 @@ name: Cutover fixtures
 on:
   push:
     branches: [ main ]
+    # A docs-only push cannot change the fixtures' result.
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
   pull_request:
     branches: [ main ]
     paths:
@@ -31,6 +35,11 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
+      # Same values as every workflow sharing the rust-cache keys (they are part
+      # of the key); see test.yml.
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
       XPR_NODEOS_IMAGE: pulsevm-leap:5.0.3-amd64
       XPR_PLATFORM: linux/amd64
 
@@ -54,14 +63,13 @@ jobs:
         with:
           version: '27.1'
 
-      - name: Cache cargo registry
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      # Registry and compiled dependencies from test.yml's debug cache (the fixtures
+      # build debug examples); restore only. Never the workspace crates.
+      - name: Cache cargo registry and dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-amd64-cutover-fixtures-${{ hashFiles('**/Cargo.lock') }}
+          shared-key: debug
+          save-if: false
 
       # The Leap binary is the checksum-pinned official 5.0.3 release.
       - name: Build the pinned Leap image

@@ -21,6 +21,11 @@ name: Cutover end to end
 on:
   push:
     branches: [ main ]
+    # A docs-only push cannot change the scenario (nothing it runs reads docs/
+    # or a Markdown file). Pull requests already list the paths that matter.
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
   pull_request:
     branches: [ main ]
     paths:
@@ -55,6 +60,8 @@ env:
   # seconds to start); it is carried as a patch in this repository and applied
   # on top, so nothing outside this repository has to change for CI to pass.
   RUNNER_COMMIT: 869d8a0cd62dac3a0fd1c503a36bdd6dfabda025
+  # Builds MetalGo and the runner on a cache miss, and is part of their cache key.
+  GO_VERSION: '1.26.10'
 
 jobs:
   cutover:
@@ -67,6 +74,11 @@ jobs:
         scenario: [ clean, chaos, faults ]
     env:
       LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
+      # Same values as every workflow sharing the rust-cache keys (they are part
+      # of the key); see test.yml.
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
       XPR_NODEOS_IMAGE: pulsevm-leap:5.0.3-amd64
       XPR_PLATFORM: linux/amd64
       TERMINAL_HEIGHT: '150'
@@ -110,13 +122,14 @@ jobs:
 
     steps:
       # The rehearsal refuses to run below 12% free disk (Leap and MetalGo both
-      # misbehave below 10%), and release builds plus the Docker images are large
-      # for a hosted runner. These preinstalled toolchains are not used here.
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
-          sudo docker image prune -af >/dev/null 2>&1 || true
-          df -h / | tail -1
+      # misbehave below 10%). Measured on this runner: / is 145 GB, the 12%
+      # floor is ~17 GB, and the whole scenario (release and debug builds, the
+      # Leap image, five nodes, three Leap containers) used ~5-10 GB. The image
+      # has far more than floor + job free, so the old unconditional delete of
+      # the preinstalled toolchains (2-4.5 min) is now done only if / has under
+      # 40 GB free, and then in parallel. The step prints df either way.
+      - name: Free disk space if needed
+        run: bash .github/scripts/ensure-disk-space.sh 40
 
       - name: Configure LLVM APT repository
         run: wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key|sudo apt-key add - && sudo echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
@@ -137,46 +150,32 @@ jobs:
         with:
           version: '27.1'
 
-      - name: Cache cargo registry
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      # Registry, git checkouts and compiled dependencies, shared with every
+      # workflow that builds the release plugin (shared-key "release"); never
+      # the workspace crates (see test.yml). The old entry cached the whole
+      # target dir, and the three legs raced to save the same key. Only the
+      # clean leg saves now; the others restore.
+      - name: Cache cargo registry and dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-amd64-cutover-e2e-${{ hashFiles('**/Cargo.lock') }}
+          shared-key: release
+          save-if: ${{ matrix.scenario == 'clean' }}
 
-      - name: Set up Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        with:
-          go-version: '1.26.10'
-
+      # ~12 s measured: an ADD of the checksum-pinned Leap .deb onto
+      # ubuntu:22.04. Cheaper than saving and loading the image through the
+      # cache, so it is still built here.
       - name: Build the pinned Leap image
         run: docker build -t "$XPR_NODEOS_IMAGE" -f tools/xpr-chainbase-export/localnet/Dockerfile.leap-amd64 tools/xpr-chainbase-export/localnet
 
-      - name: Check out metalgo
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # Pinned upstream builds (1-2.5 min per leg); cached by version, runner
+      # commit, patch contents and Go version, built only on a miss.
+      - name: MetalGo and the patched metal-network-runner
+        uses: ./.github/actions/metal-binaries
         with:
-          repository: MetalBlockchain/metalgo
-          ref: ${{ env.METALGO_VERSION }}
-          path: metalgo
-
-      - name: Build metalgo
-        working-directory: metalgo
-        run: ./scripts/build.sh
-
-      - name: Check out metal-network-runner
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          repository: MetalBlockchain/metal-network-runner
-          ref: ${{ env.RUNNER_COMMIT }}
-          path: metal-network-runner
-
-      - name: Patch and build metal-network-runner
-        working-directory: metal-network-runner
-        run: |
-          git apply "$GITHUB_WORKSPACE/docker/handover/patches/metal-network-runner-startup-timeout.patch"
-          ./scripts/build.sh
+          metalgo-version: ${{ env.METALGO_VERSION }}
+          runner-commit: ${{ env.RUNNER_COMMIT }}
+          runner-patches: docker/handover/patches/metal-network-runner-startup-timeout.patch
+          go-version: ${{ env.GO_VERSION }}
 
       - name: Cutover, halt, import, boot and verify
         env:

@@ -18,13 +18,28 @@ name: Compatibility and timing
 # Every verdict is shown to fail on canned regressions first (self-test job),
 # so a broken judge cannot call a real run a pass.
 #
+# When it runs (mirrors scale-faults.yml's `run-scale`):
+#   push, pull_request  self-test, build, previous-build and upgrade only, when
+#                       the paths below change. heartbeat, sidecar and expiry
+#                       (and the heartbeat table) are skipped.
+#   schedule            nightly, every job
+#   workflow_dispatch   every job
+#   pull_request label   `run-compat`: every job, on that pull request
+# The upgrade check is the one a pull request can break most directly (a data
+# dir from the previous build must start on the new one); heartbeat timing, the
+# sidecar damage matrix and the expiry race are slower, timing-dependent
+# behaviour that the nightly run and the label cover.
+#
 # Not covered: a real power cut (needs a recording block device; stays manual),
 # and an upgrade across a protocol version change (PREVIOUS_REF must speak the
 # same rpcchainvm protocol as METALGO_VERSION).
 
 on:
   push:
-    branches: [ main, feat/handover-rehearsal ]
+    # feat/handover-rehearsal used to be listed too. It has an open pull request
+    # against main, so every push ran this twice (push + pull_request) on the
+    # same code; the pull_request run is the one kept.
+    branches: [ main ]
     paths:
       - 'scripts/ci/**'
       - 'scripts/verify-five-node-replay.sh'
@@ -35,6 +50,8 @@ on:
       - '.github/workflows/compat-and-timing.yml'
   pull_request:
     branches: [ main ]
+    # `labeled` so adding `run-compat` starts the full run.
+    types: [ opened, synchronize, reopened, labeled ]
     paths:
       - 'scripts/ci/**'
       - 'scripts/verify-five-node-replay.sh'
@@ -71,6 +88,8 @@ env:
   METALGO_VERSION: v1.14.2-tahoe
   # Same pinned runner and startup-timeout patch as cutover-e2e.yml.
   RUNNER_COMMIT: 869d8a0cd62dac3a0fd1c503a36bdd6dfabda025
+  # Builds MetalGo and the runner on a cache miss, and is part of their cache key.
+  GO_VERSION: '1.26.10'
   # Inputs reach scripts only through the environment, never interpolated
   # into a run block; the ref is validated before use.
   PREVIOUS_REF: ${{ inputs.previous_ref || 'a552c519' }}
@@ -81,7 +100,18 @@ jobs:
     name: compat-self-test
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      # 'true' when the slow legs (heartbeat, sidecar, expiry) run; one place
+      # for the rule, read by each of them.
+      heavy: ${{ steps.scope.outputs.heavy }}
     steps:
+      - name: Decide which legs run
+        id: scope
+        env:
+          HEAVY: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'run-compat')) }}
+        run: |
+          echo "heartbeat, sidecar, expiry: $HEAVY"
+          echo "heavy=$HEAVY" >> "$GITHUB_OUTPUT"
       - name: Checkout source code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # bash -n, shellcheck (preinstalled on the hosted image), and every
@@ -95,11 +125,16 @@ jobs:
     timeout-minutes: 90
     env:
       LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
+      # Same values as every workflow sharing the rust-cache keys (they are part
+      # of the key); see test.yml.
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
-          df -h / | tail -1
+      # Needs room for one release build and the two Go binaries (a few GB);
+      # the image has far more, so the delete only runs if it ever does not.
+      - name: Free disk space if needed
+        run: bash .github/scripts/ensure-disk-space.sh 25
 
       - name: Configure LLVM APT repository
         run: wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key|sudo apt-key add - && sudo echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
@@ -120,43 +155,20 @@ jobs:
         with:
           version: '27.1'
 
-      - name: Cache cargo registry
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      # Registry and compiled dependencies, shared with the other release
+      # builds (shared-key "release"); see test.yml for what is not cached.
+      - name: Cache cargo registry and dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-amd64-compat-timing-${{ hashFiles('**/Cargo.lock') }}
+          shared-key: release
 
-      - name: Set up Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      - name: MetalGo and the patched metal-network-runner
+        uses: ./.github/actions/metal-binaries
         with:
-          go-version: '1.26.10'
-
-      - name: Check out metalgo
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          repository: MetalBlockchain/metalgo
-          ref: ${{ env.METALGO_VERSION }}
-          path: metalgo
-
-      - name: Build metalgo
-        working-directory: metalgo
-        run: ./scripts/build.sh
-
-      - name: Check out metal-network-runner
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          repository: MetalBlockchain/metal-network-runner
-          ref: ${{ env.RUNNER_COMMIT }}
-          path: metal-network-runner
-
-      - name: Patch and build metal-network-runner
-        working-directory: metal-network-runner
-        run: |
-          git apply "$GITHUB_WORKSPACE/docker/handover/patches/metal-network-runner-startup-timeout.patch"
-          ./scripts/build.sh
+          metalgo-version: ${{ env.METALGO_VERSION }}
+          runner-commit: ${{ env.RUNNER_COMMIT }}
+          runner-patches: docker/handover/patches/metal-network-runner-startup-timeout.patch
+          go-version: ${{ env.GO_VERSION }}
 
       - name: Build the current plugin and the transaction tool
         run: |
@@ -309,6 +321,7 @@ jobs:
   heartbeat:
     name: compat-heartbeat-${{ matrix.interval_ms }}ms
     needs: [ self-test, build ]
+    if: needs.self-test.outputs.heavy == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -361,8 +374,10 @@ jobs:
 
   heartbeat-table:
     name: compat-heartbeat-table
-    needs: [ heartbeat ]
-    if: always()
+    needs: [ self-test, heartbeat ]
+    # always(): the table is written even when a leg failed, but not when the
+    # heartbeat legs were not scheduled to run at all.
+    if: always() && needs.self-test.outputs.heavy == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -393,6 +408,7 @@ jobs:
   sidecar:
     name: compat-sidecar-damage
     needs: [ self-test, build ]
+    if: needs.self-test.outputs.heavy == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
@@ -431,6 +447,7 @@ jobs:
   expiry:
     name: compat-expired-never-included
     needs: [ self-test, build ]
+    if: needs.self-test.outputs.heavy == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:

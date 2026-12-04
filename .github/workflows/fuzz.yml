@@ -60,14 +60,18 @@ jobs:
         with:
           version: '27.1'
 
-      - name: Cache cargo registry
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      # Registry, cargo-fuzz itself (~/.cargo/bin) and the fuzz workspace's
+      # compiled registry dependencies; the path crates it fuzzes (arena,
+      # database, core) are rebuilt every run, as Cargo would after a checkout
+      # anyway. The compile was 9-13 of the 10-15 minutes per target with the
+      # old cache evicted (the repository's 10 GB budget was full). The four
+      # targets build the same crate, so only one saves.
+      - name: Cache cargo registry and dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            fuzz/target
-          key: ${{ runner.os }}-amd64-fuzz-cargo-${{ hashFiles('fuzz/Cargo.lock') }}
+          shared-key: fuzz
+          workspaces: fuzz -> target
+          save-if: ${{ matrix.target == 'wal_replay' }}
 
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked --version 0.13.2
