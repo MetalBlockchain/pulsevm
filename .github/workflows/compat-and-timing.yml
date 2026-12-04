@@ -131,10 +131,6 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
-      # Needs room for one release build and the two Go binaries (a few GB);
-      # the image has far more, so the delete only runs if it ever does not.
-      - name: Free disk space if needed
-        run: bash .github/scripts/ensure-disk-space.sh 25
 
       - name: Configure LLVM APT repository
         run: wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key|sudo apt-key add - && sudo echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
@@ -144,6 +140,11 @@ jobs:
 
       - name: Checkout source code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # Needs room for one release build and the two Go binaries (a few GB);
+      # the image has far more, so the delete only runs if it ever does not.
+      - name: Free disk space if needed
+        run: bash .github/scripts/ensure-disk-space.sh 25
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable

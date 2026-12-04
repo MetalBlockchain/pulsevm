@@ -112,10 +112,6 @@ jobs:
       HANDOVER_WORK_DIR: /tmp/pulsevm-handover
       CHAOS_KILL_NODE: '0'
     steps:
-      # Same rig as cutover-e2e.yml (run-handover.sh start, 12% floor); see the
-      # numbers there. Deletes the preinstalled toolchains only if needed.
-      - name: Free disk space if needed
-        run: bash .github/scripts/ensure-disk-space.sh 40
 
       - name: Configure LLVM APT repository
         run: wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key|sudo apt-key add - && sudo echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
@@ -125,6 +121,11 @@ jobs:
 
       - name: Checkout source code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # Same rig as cutover-e2e.yml (run-handover.sh start, 12% floor); see the
+      # numbers there. Deletes the preinstalled toolchains only if needed.
+      - name: Free disk space if needed
+        run: bash .github/scripts/ensure-disk-space.sh 40
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable

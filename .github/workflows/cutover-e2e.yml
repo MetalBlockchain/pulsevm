@@ -121,15 +121,6 @@ jobs:
       FAULTS_ALLOW_SHORT_SYNC: ${{ matrix.scenario == 'faults' && '1' || '' }}
 
     steps:
-      # The rehearsal refuses to run below 12% free disk (Leap and MetalGo both
-      # misbehave below 10%). Measured on this runner: / is 145 GB, the 12%
-      # floor is ~17 GB, and the whole scenario (release and debug builds, the
-      # Leap image, five nodes, three Leap containers) used ~5-10 GB. The image
-      # has far more than floor + job free, so the old unconditional delete of
-      # the preinstalled toolchains (2-4.5 min) is now done only if / has under
-      # 40 GB free, and then in parallel. The step prints df either way.
-      - name: Free disk space if needed
-        run: bash .github/scripts/ensure-disk-space.sh 40
 
       - name: Configure LLVM APT repository
         run: wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key|sudo apt-key add - && sudo echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
@@ -139,6 +130,16 @@ jobs:
 
       - name: Checkout source code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # The rehearsal refuses to run below 12% free disk (Leap and MetalGo both
+      # misbehave below 10%). Measured on this runner: / is 145 GB, the 12%
+      # floor is ~17 GB, and the whole scenario (release and debug builds, the
+      # Leap image, five nodes, three Leap containers) used ~5-10 GB. The image
+      # has far more than floor + job free, so the old unconditional delete of
+      # the preinstalled toolchains (2-4.5 min) is now done only if / has under
+      # 40 GB free, and then in parallel. The step prints df either way.
+      - name: Free disk space if needed
+        run: bash .github/scripts/ensure-disk-space.sh 40
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
