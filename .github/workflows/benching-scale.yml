@@ -15,13 +15,45 @@ name: Benching at scale
 #   restart  a validator that is killed and then replays or syncs
 #   kill     a dead validator; the easy case, and it alone proved little (a
 #            five-node kill also made 92 blocks in 180 s)
+#   silent3  three validators up but not answering: degraded, must not stall
+#   silent4  four: a known limit (the rehearsal box measured 2 of 8 windows
+#            empty); measured and held to an envelope, not to zero
+#   heavy    one validator with ~25% of the stake up but not answering (the
+#            `unequal` leg, booted with unequal subnet weights); reported, and
+#            the chain must come back once it resumes
+#   plugin   the plugin stopped instead of MetalGo: MetalGo must shut that chain
+#            down on the gRPC keepalive within 30-60 s, and the other 20 must
+#            keep every window
 # `restart` is implemented but not scheduled: see PULSEVM_BENCHING_SCENARIOS
 # below. It fails, rather than passing on nothing, when the catch-up ends before
-# one full window closes.
+# one full window closes. A validator that syncs or replays a large state is
+# measured on five validators in scale-faults.yml instead.
 #
-# 21 real node processes is a materially bigger ask than the 5-node cutover
-# rehearsal, so this does not run on every push/PR: schedule and
-# workflow_dispatch only.
+# Cost, estimated (none of these has run yet): each full leg builds the plugin,
+# MetalGo and the runner (25-35 min cold, less with the cargo cache) and boots
+# 21 nodes (5-10 min). The `equal` leg then runs five scenarios, about 15 min;
+# `unequal` runs one, about 5 min. Roughly 60-75 runner-minutes for `equal` and
+# 45-55 for `unequal`, so about two runner-hours a week. The memory 21 MetalGo
+# processes and their plugins need has not been measured here. GitHub's
+# published standard ubuntu-24.04 runner is 4 vCPU / 16 GB for a public
+# repository and 2 vCPU / 7 GB for a private one; the rehearsal measurement used
+# 8 vCPU and still saw a 6-12% failed-poll floor from oversubscription. Set the
+# repository variable SCALE_RUNNER_LABEL to a larger runner, or read every
+# number as "on an oversubscribed host".
+#
+# When it runs:
+#   schedule            weekly, both legs
+#   workflow_dispatch   both legs, scenarios overridable. GitHub only offers
+#                       dispatch (and only fires the schedule) for a workflow
+#                       file that is on the DEFAULT branch; until this file is
+#                       merged, `gh workflow run benching-scale.yml --ref
+#                       feat/handover-rehearsal` returns 404.
+#   pull_request        always the cheap self-test job (the verdict logic and
+#                       shellcheck); the full legs only when the pull request
+#                       carries the label `run-scale`. Pull-request workflows
+#                       run from the branch's own copy, so the label is the way
+#                       to run the 21-node legs before this file is merged.
+#   push                the self-test job only, when these files change.
 
 on:
   schedule:
@@ -29,6 +61,26 @@ on:
     # heavy jobs do not compete for the same runner pool.
     - cron: '23 7 * * 3'
   workflow_dispatch:
+    inputs:
+      equal_scenarios:
+        description: Scenarios for the equal-weight leg (plugin must be last)
+        default: stop,silent3,silent4,kill,plugin
+      legs:
+        description: Which legs to run
+        type: choice
+        options: [both, equal, unequal]
+        default: both
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - scripts/verify-benching-at-scale.sh
+      - scripts/ci/scale-runner-subnet-weights.patch
+      - .github/workflows/benching-scale.yml
+  push:
+    paths:
+      - scripts/verify-benching-at-scale.sh
+      - scripts/ci/scale-runner-subnet-weights.patch
+      - .github/workflows/benching-scale.yml
 
 env:
   METALGO_VERSION: v1.14.2-tahoe
@@ -38,10 +90,43 @@ permissions:
   contents: read
 
 jobs:
-  benching-scale:
-    name: benching-scale-linux-amd64
+  # Cheap, on every change to these files: the verdict logic still fails where
+  # it must, and the script and patch are well formed. Needs no cluster.
+  self-test:
+    name: benching-scale-self-test
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 10
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Check the window and envelope verdicts can fail
+        run: ./scripts/verify-benching-at-scale.sh --self-test
+
+      - name: shellcheck
+        run: shellcheck --severity=warning scripts/verify-benching-at-scale.sh
+
+      - name: Check the runner patch still applies to the pinned runner
+        run: |
+          git clone --quiet https://github.com/MetalBlockchain/metal-network-runner "$RUNNER_TEMP/mnr"
+          cd "$RUNNER_TEMP/mnr"
+          git checkout --quiet "$RUNNER_COMMIT"
+          git apply "$GITHUB_WORKSPACE/docker/handover/patches/metal-network-runner-startup-timeout.patch"
+          git apply --check "$GITHUB_WORKSPACE/scripts/ci/scale-runner-subnet-weights.patch"
+
+  benching-scale:
+    name: benching-scale-${{ matrix.leg }}-linux-amd64
+    needs: self-test
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'run-scale'))
+    runs-on: ${{ vars.SCALE_RUNNER_LABEL || 'ubuntu-24.04' }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: ${{ fromJSON((inputs.legs == 'equal' && '["equal"]') || (inputs.legs == 'unequal' && '["unequal"]') || '["equal","unequal"]') }}
     env:
       LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
       PULSEVM_NODE_COUNT: '21'
@@ -49,9 +134,14 @@ jobs:
       # `restart` is left out of the scheduled run on purpose: on a plain-genesis
       # chain a restarted node catches up in seconds, before one 10 s window
       # (after the grace period) can close, and the script then refuses to call
-      # that a pass. It needs state that takes longer than ~40 s to sync; run it
-      # with workflow_dispatch against such a chain, not here.
-      PULSEVM_BENCHING_SCENARIOS: 'stop,kill'
+      # that a pass. It needs state that takes longer than ~40 s to sync; that is
+      # scale-faults.yml's job, on five validators. `plugin` is last because it
+      # leaves node20's chain shut down for good; `kill` starts node21 again.
+      PULSEVM_BENCHING_SCENARIOS: ${{ matrix.leg == 'unequal' && 'heavy' || inputs.equal_scenarios || 'stop,silent3,silent4,kill,plugin' }}
+      # Read by the patched runner (scripts/ci/scale-runner-subnet-weights.patch):
+      # node21 gets 6667 against 20 x 1000, i.e. 25% of the subnet weight. Empty
+      # for the equal leg, where the patch changes nothing.
+      METAL_NETWORK_RUNNER_SUBNET_WEIGHTS: ${{ matrix.leg == 'unequal' && 'node21=6667' || '' }}
 
     steps:
       - name: Free disk space
@@ -59,6 +149,7 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
           sudo docker image prune -af >/dev/null 2>&1 || true
           df -h / | tail -1
+          nproc; free -g | head -2
 
       - name: Configure LLVM APT repository
         run: wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key|sudo apt-key add - && sudo echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
@@ -110,6 +201,7 @@ jobs:
         working-directory: metal-network-runner
         run: |
           git apply "$GITHUB_WORKSPACE/docker/handover/patches/metal-network-runner-startup-timeout.patch"
+          git apply "$GITHUB_WORKSPACE/scripts/ci/scale-runner-subnet-weights.patch"
           ./scripts/build.sh
 
       - name: Boot a 21-node PulseVM cluster
@@ -131,14 +223,12 @@ jobs:
           grep -q "live replay passed" "$RUNNER_TEMP/boot.log" || { echo "21-node cluster never converged"; cat "$RUNNER_TEMP/boot.log"; exit 1; }
           echo "$BOOT_PID" > "$RUNNER_TEMP/boot.pid"
 
-      - name: Check the window verdict logic can fail
-        run: ./scripts/verify-benching-at-scale.sh --self-test
-
-      - name: Fail one validator three ways and judge the other 20 per window
+      - name: Fail validators per scenario and judge the others per window
         env:
           METAL_NETWORK_RUNNER_PATH: ${{ github.workspace }}/metal-network-runner/bin/metal-network-runner
         run: |
           set -o pipefail
+          echo "scenarios: $PULSEVM_BENCHING_SCENARIOS"
           ./scripts/verify-benching-at-scale.sh 2>&1 | tee "$RUNNER_TEMP/benching.log"
 
       - name: Collect logs
@@ -152,7 +242,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: benching-scale-evidence
+          name: benching-scale-${{ matrix.leg }}-evidence
           path: ${{ runner.temp }}/evidence
           retention-days: 14
           if-no-files-found: warn
