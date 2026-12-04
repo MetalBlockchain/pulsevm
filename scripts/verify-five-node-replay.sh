@@ -99,4 +99,8 @@ if [[ -n "$REPORT" ]]; then
 fi
 
 echo "live replay passed: chain=$CHAIN_ID nodes=$EXPECTED_NODES head=$head_num/$head_id"
-[[ -n "$REPORT" ]] && echo "report=$REPORT"
+# An if, not `[[ ]] && echo`: with no report path the test fails and, as the last
+# command, would turn a passed check into exit status 1.
+if [[ -n "$REPORT" ]]; then
+  echo "report=$REPORT"
+fi

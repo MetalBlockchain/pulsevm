@@ -834,6 +834,9 @@ struct BlockInfoRequest {
 
 #[derive(serde::Deserialize)]
 struct TransactionStatusRequest {
+    // nodeos's trx_finality_status API names this `id`; PulseVM's own docs and
+    // responses say `tx_id`. Clients written for nodeos send `id`, so take both.
+    #[serde(alias = "id")]
     tx_id: Id,
 }
 
@@ -951,6 +954,17 @@ fn opt_bool_flex<'de, D: Deserializer<'de>>(de: D) -> Result<Option<bool>, D::Er
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn get_transaction_status_takes_nodeos_id_and_the_native_tx_id() {
+        let hex = "e1d1cb7e53b3d18e6407e01eae3ac3754f0c6c27994e13c5ebfadcad11fbbaba";
+        for field in ["id", "tx_id"] {
+            let body = format!(r#"{{"{field}":"{hex}"}}"#);
+            let parsed: Result<super::TransactionStatusRequest, _> = serde_json::from_str(&body);
+            assert!(parsed.is_ok(), "{field}: {:?}", parsed.err());
+        }
+        assert!(serde_json::from_str::<super::TransactionStatusRequest>("{}").is_err());
+    }
+
     #[test]
     fn query_routes_get_a_small_body_limit_and_submission_a_large_one() {
         use super::{

@@ -62,10 +62,17 @@ wait_included() { # $1=label $2=txid
     fail "$1: get_transaction_status is '$st' (want included)"
 }
 
-docker run -d --rm --name "$CONTAINER" --network host --entrypoint sleep "$IMAGE" 900 >/dev/null
+# keosd, which cleos starts for the wallet, writes under $HOME; the image's default
+# home may not be writable for the container user, so give it one that is.
+docker run -d --rm --name "$CONTAINER" --network host -e HOME=/tmp/cleos-home --entrypoint sleep "$IMAGE" 900 >/dev/null
+docker exec "$CONTAINER" mkdir -p /tmp/cleos-home
 trap 'docker rm -f "$CONTAINER" >/dev/null 2>&1 || true' EXIT
 cleos() { docker exec "$CONTAINER" cleos "$@"; }
-cleos wallet create -n smoke --to-console >/dev/null 2>&1 || { fail "wallet create"; exit 1; }
+if ! wallet_out="$(cleos wallet create -n smoke --to-console 2>&1)"; then
+    # Say why: this output used to be thrown away, which hid the cause.
+    fail "wallet create: $(sed -E 's/PW5[A-Za-z0-9]{40,}/<password>/g' <<<"$wallet_out" | tail -5)"
+    exit 1
+fi
 # The key goes in on stdin: on the command line it would show in the process list.
 printf '%s\n' "$SMOKE_WIF" | docker exec -i "$CONTAINER" cleos wallet import -n smoke >/dev/null 2>&1 \
     || { fail "wallet import"; exit 1; }

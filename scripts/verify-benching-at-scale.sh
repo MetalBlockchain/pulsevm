@@ -290,6 +290,8 @@ set_victims() { # node names
     for v in "${VICTIMS[@]}"; do [[ "${NODE_NAMES[$i]}" == "$v" ]] && skip=1; done
     [[ "$skip" == 1 ]] || SURVIVOR_RPCS+=("${RPCS[$i]}")
   done
+  # Read by the condition strings handed to measure_windows, which are evaluated later.
+  # shellcheck disable=SC2034
   VICTIM_RPC="$(rpc_of "$1")" || { echo "error: no RPC listed for $1" >&2; printf '%s\n' "$RPC_TEXT" >&2; exit 1; }
 }
 set_victims "$VICTIM_NODE"

@@ -134,6 +134,7 @@ cluster_boot() { # $1=plugin binary
         --global-node-config '{"db-type":"pebbledb"}' \
         --blockchain-specs "$specs" >>"$WORK/evidence/runner-start.log" 2>&1 \
         || fail "control start failed; see $WORK/evidence/runner-start.log"
+    PULSEVM_FIVE_NODE_REPORT="$WORK/evidence/five-node-report.json" \
     PULSEVM_EXPECTED_NODES="$NODE_COUNT" METAL_NETWORK_RUNNER_PATH="$RUNNER_BIN" \
         "$REPO_ROOT/scripts/verify-five-node-replay.sh" "$(runner_endpoint)" \
         | tee -a "$WORK/evidence/boot.log" || fail "the network did not converge at boot"
