@@ -361,7 +361,7 @@ send_newaccount() { # url name-prefix [expiry-secs]
     out="$(curl --silent --max-time 10 -w '\n%{http_code}' -X POST "$url" -H 'Content-Type: application/json' -d "$tx")" \
         || { echo "send_newaccount: no answer from $url within 10 s" >&2; return 1; }
     code="${out##*$'\n'}"; body="${out%$'\n'*}"
-    if [[ "$code" != 200 ]] || ! jq -er '.result.tx_id' <<<"$body" 2>/dev/null; then
+    if [[ "$code" != 200 ]] || ! jq -er '.result.txID // .result.tx_id' <<<"$body" 2>/dev/null; then
         echo "send_newaccount: $url answered HTTP $code: $(head -c 400 <<<"$body")" >&2
         return 1
     fi
