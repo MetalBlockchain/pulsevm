@@ -66,6 +66,9 @@ wait_included() { # $1=label $2=txid
 # home may not be writable for the container user, so give it one that is.
 docker run -d --rm --name "$CONTAINER" --network host -e HOME=/tmp/cleos-home --entrypoint sleep "$IMAGE" 900 >/dev/null
 docker exec "$CONTAINER" mkdir -p /tmp/cleos-home
+# The image is a bare ubuntu:22.04 with the Leap binaries; cleos needs libcurl at run time.
+docker exec -u root "$CONTAINER" sh -c 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libcurl4 >/dev/null' \
+    || { echo "FAIL [cleos] could not install libcurl4 into the container"; exit 1; }
 trap 'docker rm -f "$CONTAINER" >/dev/null 2>&1 || true' EXIT
 cleos() { docker exec "$CONTAINER" cleos "$@"; }
 if ! wallet_out="$(cleos wallet create -n smoke --to-console 2>&1)"; then

@@ -134,10 +134,21 @@ cluster_boot() { # $1=plugin binary
         --global-node-config '{"db-type":"pebbledb"}' \
         --blockchain-specs "$specs" >>"$WORK/evidence/runner-start.log" 2>&1 \
         || fail "control start failed; see $WORK/evidence/runner-start.log"
-    PULSEVM_FIVE_NODE_REPORT="$WORK/evidence/five-node-report.json" \
-    PULSEVM_EXPECTED_NODES="$NODE_COUNT" METAL_NETWORK_RUNNER_PATH="$RUNNER_BIN" \
-        "$REPO_ROOT/scripts/verify-five-node-replay.sh" "$(runner_endpoint)" \
-        | tee -a "$WORK/evidence/boot.log" || fail "the network did not converge at boot"
+    # verify-five-node-replay.sh reads the nodes one after another and wants identical
+    # heads at that instant, so a block landing between two reads fails it. Retry.
+    local attempt booted=0 boot_out
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        if boot_out="$(PULSEVM_FIVE_NODE_REPORT="$WORK/evidence/five-node-report.json" \
+            PULSEVM_EXPECTED_NODES="$NODE_COUNT" METAL_NETWORK_RUNNER_PATH="$RUNNER_BIN" \
+            "$REPO_ROOT/scripts/verify-five-node-replay.sh" "$(runner_endpoint)" 2>&1)"; then
+            booted=1
+        fi
+        printf '%s\n' "$boot_out" | tee -a "$WORK/evidence/boot.log"
+        [[ "$booted" == 1 ]] && break
+        say "boot check attempt $attempt did not agree; retrying"
+        sleep 4
+    done
+    [[ "$booted" == 1 ]] || fail "the network did not converge at boot"
     locate_network
     say "network up: $NETDIR, chain $CHAIN_BC_ID"
 }
@@ -229,7 +240,12 @@ node_data_dir() {
 }
 
 # Every line of every log the node and its restarts wrote.
-node_logs() { find "$NETDIR/node$1" -name '*.log' -print0 2>/dev/null | xargs -0 cat 2>/dev/null; cat "$WORK/node-$1-restart.log" 2>/dev/null; true; }
+# Plain ASCII only: a node log can hold raw bytes (a damaged file's content is quoted),
+# and grep then answers "binary file matches" instead of printing the line we asked for.
+node_logs() {
+    { find "$NETDIR/node$1" -name '*.log' -print0 2>/dev/null | xargs -0 cat 2>/dev/null; cat "$WORK/node-$1-restart.log" 2>/dev/null; true; } \
+        | LC_ALL=C tr -c '\11\12\15\40-\176' '?'
+}
 node_log_count() { node_logs "$1" | grep -cF -- "$2" || true; }
 expect_log_grew() { # node text before timeout-s what
     local deadline=$((SECONDS + $4))
@@ -335,14 +351,20 @@ random_name() { local s=""; for _ in 1 2 3 4 5 6 7 8; do s="$s$((RANDOM % 5 + 1)
 # Build and submit one newaccount to a node. Prints its tx id on admission;
 # returns 1 if it was refused. $3 = seconds until expiration (default 1800).
 send_newaccount() { # url name-prefix [expiry-secs]
-    local url="$1" info chain head head_id ref_num ref_prefix exp tx out
-    info="$(rpc "$url" pulsevm.getInfo)" || return 1
+    local url="$1" info chain head head_id ref_num ref_prefix exp tx out code body
+    info="$(rpc "$url" pulsevm.getInfo)" || { echo "send_newaccount: getInfo failed at $url" >&2; return 1; }
     read -r chain head head_id <<<"$(jq -r '.result | "\(.chain_id) \(.head_block_num) \(.head_block_id)"' <<<"$info")"
-    read -r ref_num ref_prefix <<<"$(judge tapos "$head" "$head_id")" || return 1
+    read -r ref_num ref_prefix <<<"$(judge tapos "$head" "$head_id")" || { echo "send_newaccount: could not compute TaPoS from head $head" >&2; return 1; }
     exp="$(($(date +%s) + ${3:-1800}))"
-    tx="$("$PROBE_BIN" newaccount "$chain" "$PRODUCER_WIF" "$ref_num" "$ref_prefix" "$exp" "$(random_name "$2")")" || return 1
-    out="$(curl --fail --silent --max-time 10 -X POST "$url" -H 'Content-Type: application/json' -d "$tx")" || return 1
-    jq -er '.result.tx_id' <<<"$out" 2>/dev/null || return 1
+    tx="$("$PROBE_BIN" newaccount "$chain" "$PRODUCER_WIF" "$ref_num" "$ref_prefix" "$exp" "$(random_name "$2")")" \
+        || { echo "send_newaccount: make_probe_tx failed" >&2; return 1; }
+    out="$(curl --silent --max-time 10 -w '\n%{http_code}' -X POST "$url" -H 'Content-Type: application/json' -d "$tx")" \
+        || { echo "send_newaccount: no answer from $url within 10 s" >&2; return 1; }
+    code="${out##*$'\n'}"; body="${out%$'\n'*}"
+    if [[ "$code" != 200 ]] || ! jq -er '.result.tx_id' <<<"$body" 2>/dev/null; then
+        echo "send_newaccount: $url answered HTTP $code: $(head -c 400 <<<"$body")" >&2
+        return 1
+    fi
 }
 
 # Background load: one newaccount every $2 s to whichever node $WORK/load.target
