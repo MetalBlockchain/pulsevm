@@ -1248,7 +1248,7 @@ PYEOF
         i=0
         for mname in $memo_names; do
             i="$((i + 1))"
-            (txid="$(leap_send "$("$PROBE_BIN" newaccount "$m_chain" "$halt_key" "$m_ref" "$m_prefix" "$m_exp" "$mname")")" \
+            (txid="$(leap_send "$("$PROBE_BIN" newaccount-ram "$m_chain" "$halt_key" "$m_ref" "$m_prefix" "$m_exp" "$mname")")" \
                 && echo "$i $mname $txid" >>"$WORK_DIR/memo-txids") &
         done
         wait

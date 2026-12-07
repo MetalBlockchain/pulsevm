@@ -13,19 +13,22 @@ log_dir="$netdir/node1/logs"
 port="$(python3 -I - "$log_dir" <<'PYEOF'
 import pathlib, re, sys
 directory = pathlib.Path(sys.argv[1])
-pattern = re.compile(r"WebSocket listening on \S+:(\d+)")
+pattern = re.compile(r"\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)(?:\.\d+)?\].*WebSocket listening on \S+:(\d+)")
 matches = []
-for path in sorted(directory.rglob("*.log")):
+for path in directory.rglob("*.log"):
     try:
         for line in path.read_text(errors="replace").splitlines():
             match = pattern.search(line)
             if match:
-                matches.append(match.group(1))
+                # Restart logs are copied into different files. Path ordering
+                # is unrelated to startup time, so select the most recent
+                # listener by its log timestamp rather than the last match.
+                matches.append((match.group(1), match.group(2)))
     except OSError:
         pass
 if not matches:
     raise SystemExit("SHiP follower: no WebSocket listening port found in node1 logs")
-print(matches[-1])
+print(max(matches)[1])
 PYEOF
 )"
 [[ "$port" =~ ^[0-9]+$ && "$port" -gt 0 ]] || {

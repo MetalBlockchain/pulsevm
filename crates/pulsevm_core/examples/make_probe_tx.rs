@@ -2,7 +2,9 @@
 //! signing paths, and print the `pulsevm.issueTx` JSON body.
 //! Usage:
 //!   make_probe_tx newaccount <chain-id> <wif> <ref-num> <ref-prefix> <exp> <name>
-//! [auth-pubkey-hex]   make_probe_tx updateauth <chain-id> <wif> <ref-num> <ref-prefix> <exp>
+//!   make_probe_tx newaccount-ram <chain-id> <wif> <ref-num> <ref-prefix> <exp> <name>
+//!     [auth-pubkey-hex]
+//!   make_probe_tx updateauth <chain-id> <wif> <ref-num> <ref-prefix> <exp>
 //!     <account> <permission> <parent> <auth-pubkey-compressed-hex>
 //!   make_probe_tx newkey
 //!   make_probe_tx pubkey <wif>
@@ -156,7 +158,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     assert!(
         args.len() >= 2,
-        "usage: make_probe_tx <newaccount|updateauth|newkey|pubkey|setcode|setabi|raw|cseed|cvote> ..."
+        "usage: make_probe_tx <newaccount|newaccount-ram|updateauth|newkey|pubkey|setcode|setabi|raw|cseed|cvote> ..."
     );
     match args[1].as_str() {
         "pubkey" => {
@@ -208,6 +210,62 @@ fn main() {
                     .expect("newaccount packs"),
                     vec![PermissionLevel::new(eosio.as_u64(), active.as_u64())],
                 )],
+            )
+            .sign(&key, &chain_id)
+            .expect("signing works");
+            println!("{}", issue_body(trx));
+        }
+        "newaccount-ram" => {
+            assert!(
+                args.len() == 8 || args.len() == 9,
+                "usage: make_probe_tx newaccount-ram <chain-id> <wif> <ref-num> <ref-prefix> <exp> <name> [auth-pubkey-hex]"
+            );
+            let chain_id = Id::from_str(&args[2]).expect("bad chain id");
+            let key = PrivateKey::from_str(&args[3]).expect("bad wif");
+            let header = header(
+                args[4].parse().expect("bad ref num"),
+                args[5].parse().expect("bad ref prefix"),
+                args[6].parse().expect("bad expiration"),
+            );
+            let new_account = Name::from_str(&args[7]).expect("bad account name");
+
+            let active = Name::from_str("active").expect("active is a valid name");
+            let eosio = Name::from_str("eosio").expect("eosio is a valid name");
+            let auth = match args.get(8) {
+                Some(hex) => authority_from_hex(hex),
+                None => key_authority(key.get_public_key()),
+            };
+            // With the real system contract installed, account creation needs
+            // a RAM quota before the transaction commits. Buy RAM in the same
+            // transaction so the newly created account is never left at zero.
+            let mut buy_ram_data = Vec::with_capacity(20);
+            buy_ram_data.extend_from_slice(&eosio.as_u64().to_le_bytes());
+            buy_ram_data.extend_from_slice(&new_account.as_u64().to_le_bytes());
+            buy_ram_data.extend_from_slice(&8192u32.to_le_bytes());
+            let trx = Transaction::new(
+                header,
+                vec![],
+                vec![
+                    Action::new(
+                        eosio,
+                        Name::from_str("newaccount").expect("newaccount is a valid name"),
+                        NewAccount {
+                            creator: eosio,
+                            name: new_account,
+                            owner: auth.clone(),
+                            active: auth,
+                        }
+                        .pack()
+                        .expect("newaccount packs"),
+                        vec![PermissionLevel::new(eosio.as_u64(), active.as_u64())],
+                    ),
+                    Action::new(
+                        eosio,
+                        Name::from_str("buyrambytes").expect("buyrambytes is a valid name"),
+                        buy_ram_data,
+                        vec![PermissionLevel::new(eosio.as_u64(), active.as_u64())],
+                    ),
+                ],
             )
             .sign(&key, &chain_id)
             .expect("signing works");
