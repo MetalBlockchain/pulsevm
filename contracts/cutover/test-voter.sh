@@ -793,8 +793,15 @@ genesis = json.load(open(sys.argv[1]))
 genesis["chain_id"] = sys.argv[3]
 json.dump(genesis, open(sys.argv[2], "w"))
 PYEOF
-[[ "$("$HALT_BIN" chain-id --genesis "$SOURCE_PIN_GENESIS")" == "$CHAIN_ID" ]] \
-    || fail "source-pin fixture did not derive exactly the source chain id"
+# The voter refuses on the runtime signing id (chain_id override) matching
+# the source. xpr_halt_ceremony chain-id prints the distinct ceremony digest,
+# which also commits to the checkpoint and schedule and therefore must not be
+# compared to this operator-supplied runtime id.
+python3 - "$SOURCE_PIN_GENESIS" "$CHAIN_ID" <<'PYEOF' || fail "source-pin fixture did not preserve the exact source chain id override"
+import json, sys
+genesis = json.load(open(sys.argv[1]))
+assert genesis.get("chain_id") == sys.argv[2], "genesis chain_id override differs from source"
+PYEOF
 SOURCE_PIN_COORD="$WORK/coord-source-pin.port"
 SOURCE_PIN_CONFIRMATIONS="$WORK/confirmations-source-pin.jsonl"
 python3 "$WORK/coordinator.py" "$API" good "$SOURCE_PIN_CONFIRMATIONS" "$H" "$SOURCE_PIN_COORD" "$PLATFORM" "$CHAIN_ID" >>"$WORK/coordinator-source-pin.log" 2>&1 &
