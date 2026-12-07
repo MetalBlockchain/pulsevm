@@ -614,6 +614,122 @@ async fn start_runtime_service(
         .await
 }
 
+/// Recent `block_accept` durations, reported at info level so the cost of
+/// accepting a block is visible under the default log config.
+///
+/// The debug start/end pair in `block_accept` cannot do this: debug also makes
+/// the controller hash the whole arena on every accept (see
+/// `Controller::accept_block`), which is the cost D24 measures the absence of
+/// (#128 section 1). This ring only records an `Instant` difference already
+/// bounded to the accept call; it never feeds back into execution, so it is
+/// consensus-neutral.
+///
+/// Cadence: one info line per 20 accepted blocks, i.e. about one line per
+/// 10 s at the usual 2 blocks/s, over the most recent 128 accepts.
+const ACCEPT_TIMING_RING_LEN: usize = 128;
+const ACCEPT_TIMING_REPORT_EVERY: u32 = 20;
+
+struct AcceptTimingReport {
+    count: usize,
+    p50_us: u64,
+    p99_us: u64,
+    max_us: u64,
+}
+
+#[derive(Default)]
+struct AcceptTimingRing {
+    samples_us: std::collections::VecDeque<u64>,
+    since_report: u32,
+}
+
+/// Nearest-rank percentile of an ascending slice: the smallest sample such
+/// that at least `percent` percent of samples are at or below it.
+fn accept_percentile_us(sorted_us: &[u64], percent: usize) -> u64 {
+    if sorted_us.is_empty() {
+        return 0;
+    }
+    let rank = percent.saturating_mul(sorted_us.len()).saturating_add(99) / 100;
+    sorted_us[rank.max(1).min(sorted_us.len()) - 1]
+}
+
+impl AcceptTimingRing {
+    /// Records one accept; returns a report every `ACCEPT_TIMING_REPORT_EVERY`
+    /// accepts and `None` otherwise.
+    fn record(&mut self, duration: Duration) -> Option<AcceptTimingReport> {
+        if self.samples_us.len() == ACCEPT_TIMING_RING_LEN {
+            self.samples_us.pop_front();
+        }
+        self.samples_us
+            .push_back(u64::try_from(duration.as_micros()).unwrap_or(u64::MAX));
+        self.since_report = self.since_report.saturating_add(1);
+        if self.since_report < ACCEPT_TIMING_REPORT_EVERY {
+            return None;
+        }
+        self.since_report = 0;
+        let mut sorted: Vec<u64> = self.samples_us.iter().copied().collect();
+        sorted.sort_unstable();
+        Some(AcceptTimingReport {
+            count: sorted.len(),
+            p50_us: accept_percentile_us(&sorted, 50),
+            p99_us: accept_percentile_us(&sorted, 99),
+            max_us: sorted.last().copied().unwrap_or(0),
+        })
+    }
+}
+
+#[cfg(test)]
+mod accept_timing_tests {
+    use super::{
+        ACCEPT_TIMING_REPORT_EVERY,
+        ACCEPT_TIMING_RING_LEN,
+        AcceptTimingRing,
+        accept_percentile_us,
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn percentiles_are_nearest_rank_on_exact_small_cases() {
+        assert_eq!(accept_percentile_us(&[], 99), 0);
+        assert_eq!(accept_percentile_us(&[7], 50), 7);
+        assert_eq!(accept_percentile_us(&[7], 99), 7);
+        let hundred: Vec<u64> = (1..=100).collect();
+        assert_eq!(accept_percentile_us(&hundred, 50), 50);
+        assert_eq!(accept_percentile_us(&hundred, 99), 99);
+        assert_eq!(accept_percentile_us(&[10, 20], 50), 10);
+        assert_eq!(accept_percentile_us(&[10, 20], 99), 20);
+    }
+
+    #[test]
+    fn reports_only_on_the_cadence_and_the_ring_stays_bounded() {
+        let mut ring = AcceptTimingRing::default();
+        for i in 1..ACCEPT_TIMING_REPORT_EVERY {
+            assert!(
+                ring.record(Duration::from_micros(u64::from(i))).is_none(),
+                "no report before accept {ACCEPT_TIMING_REPORT_EVERY}"
+            );
+        }
+        let report = ring
+            .record(Duration::from_micros(1_000))
+            .expect("the cadence accept reports");
+        assert_eq!(report.count, ACCEPT_TIMING_REPORT_EVERY as usize);
+        assert_eq!(report.max_us, 1_000);
+        assert!(report.p50_us <= report.p99_us && report.p99_us <= report.max_us);
+        // Far more accepts than the ring holds: the oldest are evicted, so a
+        // report never covers more than ACCEPT_TIMING_RING_LEN samples.
+        let mut last = None;
+        for _ in 0..(ACCEPT_TIMING_RING_LEN * 3) {
+            if let Some(report) = ring.record(Duration::from_micros(5)) {
+                last = Some(report);
+            }
+        }
+        let last = last.expect("later cadences keep reporting");
+        assert_eq!(last.count, ACCEPT_TIMING_RING_LEN);
+        assert_eq!(last.p50_us, 5);
+        assert_eq!(last.p99_us, 5);
+        assert_eq!(last.max_us, 5, "the 1 ms outlier was evicted");
+    }
+}
+
 #[derive(Clone)]
 pub struct VirtualMachine {
     server_addr: SocketAddr,
@@ -637,6 +753,8 @@ pub struct VirtualMachine {
     refused_blocks: Arc<std::sync::Mutex<chain::RefusedBlocks>>,
     // The state summaries this node offers, kept on disk (see chain::SummaryService).
     summaries: Arc<chain::SummaryService>,
+    // Recent block_accept durations for the periodic info-level timing line.
+    accept_timing: Arc<std::sync::Mutex<AcceptTimingRing>>,
 }
 
 /// What `wait_for_event` reports next.
@@ -716,6 +834,7 @@ impl VirtualMachine {
             started: std::time::Instant::now(),
             refused_blocks: Arc::new(std::sync::Mutex::new(chain::RefusedBlocks::default())),
             summaries: Arc::new(chain::SummaryService::new()),
+            accept_timing: Arc::new(std::sync::Mutex::new(AcceptTimingRing::default())),
         })
     }
 
@@ -1345,6 +1464,7 @@ impl Vm for VirtualMachine {
         request: Request<vm::BlockAcceptRequest>,
     ) -> Result<tonic::Response<()>, Status> {
         debug!("block_accept called, accepting block...");
+        let accept_started = Instant::now();
         let mut controller = self.controller.write().await;
         let mut mempool = self.mempool.write().await;
         let block_id: Id = request
@@ -1379,6 +1499,22 @@ impl Vm for VirtualMachine {
         };
         drop(mempool);
         drop(controller);
+        // Logging only, after both locks are released; a poisoned timing
+        // mutex drops the sample rather than failing the accept.
+        let timing = self
+            .accept_timing
+            .lock()
+            .map(|mut ring| ring.record(accept_started.elapsed()))
+            .unwrap_or(None);
+        if let Some(report) = timing {
+            info!(
+                "block_accept timing: count={} p50_ms={:.3} p99_ms={:.3} max_ms={:.3}",
+                report.count,
+                report.p50_us as f64 / 1_000.0,
+                report.p99_us as f64 / 1_000.0,
+                report.max_us as f64 / 1_000.0,
+            );
+        }
         debug!(
             "block accepted with id {}, returning from block_accept",
             block_id

@@ -36,6 +36,9 @@ default = []
 # Compile the unfinished protocol implementations exposed by pulsevm_core.
 # Runtime activation remains controlled by the chain upgrade schedule.
 nightly = ["pulsevm_core/nightly"]
+# Test-only fault injection for scripts/ci/fleet-faults.sh (src/chain/fault_hooks.rs). Never
+# enable it in a release, image or build workflow: it lets a file make a node stall its builds.
+ci-fault-hooks = []
 
 [dev-dependencies]
 criterion = { version = "0.8.2", features = ["async_tokio"] }

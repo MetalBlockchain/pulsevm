@@ -8,12 +8,20 @@ name: Compatibility and timing
 #               checksum sidecar aside, catch up, and the others must not stall.
 #               (A a552c519 data dir once refused to start on the next head.)
 #   heartbeat   idle block timing at empty_block_interval_ms 500, 2000, 5000,
+#               60000, judged against Paul's measured F02 envelopes,
 #               judged per gap; the combined table is in the run summary.
 #   sidecar     damage matrix on the chain-state checksum sidecar through the
 #               real binary (stray bytes, flipped byte, torn record, bad header,
 #               deleted), plus 20 kill -9 restarts under load.
 #   expiry      a transaction reported expired must never become included
 #               (a slow block stamped before its expiration landing late).
+#   powercut    kill -9 a validator mid-write, repeatedly: 0 transactions it
+#               had reported included are lost, 0 refusals to start, and it
+#               catches up every time (a simulation; recorded-write replay
+#               to cut points and a real power cut stay manual).
+#   removal     a real RemoveSubnetValidatorTx takes a validator out of the
+#               set, it catches up holding no stake with 0 empty 10 s
+#               windows on the survivors, and a real re-add restores it.
 # What each asserts, exactly, is in the header of its script in scripts/ci.
 # Every verdict is shown to fail on canned regressions first (self-test job),
 # so a broken judge cannot call a real run a pass.
@@ -30,8 +38,10 @@ name: Compatibility and timing
 # sidecar damage matrix and the expiry race are slower, timing-dependent
 # behaviour that the nightly run and the label cover.
 #
-# Not covered: a real power cut (needs a recording block device; stays manual),
-# and an upgrade across a protocol version change (PREVIOUS_REF must speak the
+# Not covered: replaying recorded block-device writes to every flush mark
+# (needs dm-log-writes or LazyFS on the runner; the powercut leg is the
+# kill -9 simulation and says so), a real power cut (stays manual), and an
+# upgrade across a protocol version change (PREVIOUS_REF must speak the
 # same rpcchainvm protocol as METALGO_VERSION).
 
 on:
@@ -118,6 +128,17 @@ jobs:
       # verdict against canned regressions.
       - name: Judging logic goes red on regressions
         run: bash scripts/ci/self-test.sh
+      # The PKG-6 durability legs' judges, against their own regressions
+      # (a lost acknowledged transaction, a removal that does not take
+      # effect, an idle heartbeat over Paul's F03 budget).
+      - name: Durability judging logic goes red on regressions
+        run: |
+          bash -n scripts/ci/powercut-replay.sh scripts/ci/validator-removal.sh scripts/ci/invalid-chain-config.sh
+          shellcheck -x -S warning scripts/ci/powercut-replay.sh scripts/ci/validator-removal.sh scripts/ci/invalid-chain-config.sh
+          python3 -I -m py_compile scripts/ci/lib/durability_judge.py scripts/ci/lib/timing_judge.py
+          scripts/ci/powercut-replay.sh --self-test
+          scripts/ci/validator-removal.sh --self-test
+          scripts/ci/invalid-chain-config.sh --self-test
 
   build:
     name: compat-build
@@ -328,7 +349,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        interval_ms: [ 500, 2000, 5000 ]
+        interval_ms: [ 500, 2000, 5000, 60000, mixed ]
     steps:
       - name: Checkout source code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -346,8 +367,10 @@ jobs:
           PULSEVM_PLUGIN_BIN: ${{ runner.temp }}/bin/pulsevm
           PULSEVM_PROBE_BIN: ${{ runner.temp }}/bin/make_probe_tx
           COMPAT_WORK_DIR: ${{ runner.temp }}/work
-          HEARTBEAT_INTERVAL_MS: ${{ matrix.interval_ms }}
-          HEARTBEAT_IDLE_SECS: '120'
+          HEARTBEAT_INTERVAL_MS: ${{ matrix.interval_ms == 'mixed' && '500' || matrix.interval_ms }}
+          HEARTBEAT_IDLE_SECS: '600'
+          HEARTBEAT_PROFILE: ${{ matrix.interval_ms == 'mixed' && 'mixed' || (matrix.interval_ms != 2000 && 'paul' || '') }}
+          COMPAT_MIXED_HEARTBEAT: ${{ matrix.interval_ms == 'mixed' && '1' || '0' }}
           HEARTBEAT_ROW_OUT: ${{ runner.temp }}/rows/heartbeat-${{ matrix.interval_ms }}.json
         run: |
           set -o pipefail
@@ -450,7 +473,7 @@ jobs:
     needs: [ self-test, build ]
     if: needs.self-test.outputs.heavy == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - name: Checkout source code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -472,6 +495,21 @@ jobs:
           set -o pipefail
           scripts/ci/expired-never-included.sh 2>&1 | tee "$RUNNER_TEMP/expiry.log"
           grep -q '^expiry: PASS' "$RUNNER_TEMP/expiry.log"
+      # C15 variant: the judged node is state-syncing and learns of the
+      # transaction by gossip from a peer; its status sequence must still
+      # never go expired -> included.
+      - name: Same rule on a state-syncing target fed by gossip (C15)
+        env:
+          METALGO_EXEC_PATH: ${{ runner.temp }}/bin/metalgo
+          METAL_NETWORK_RUNNER_PATH: ${{ runner.temp }}/bin/metal-network-runner
+          PULSEVM_PLUGIN_BIN: ${{ runner.temp }}/bin/pulsevm
+          PULSEVM_PROBE_BIN: ${{ runner.temp }}/bin/make_probe_tx
+          COMPAT_WORK_DIR: ${{ runner.temp }}/work-syncing
+          EXPIRY_VARIANT: syncing
+        run: |
+          set -o pipefail
+          scripts/ci/expired-never-included.sh 2>&1 | tee "$RUNNER_TEMP/expiry-syncing.log"
+          grep -q '^expiry: PASS' "$RUNNER_TEMP/expiry-syncing.log"
       - name: Upload the evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -479,6 +517,123 @@ jobs:
           name: compat-expiry-evidence
           path: |
             ${{ runner.temp }}/expiry.log
+            ${{ runner.temp }}/expiry-syncing.log
+            ${{ runner.temp }}/work/evidence
+            ${{ runner.temp }}/work-syncing/evidence
+          retention-days: 14
+          if-no-files-found: warn
+
+  powercut:
+    name: compat-powercut-replay
+    needs: [ self-test, build ]
+    if: needs.self-test.outputs.heavy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: compat-binaries
+          path: ${{ runner.temp }}/dl
+      - name: Unpack binaries
+        run: tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/dl/compat-binaries.tgz"
+      - name: Kill -9 a validator mid-write and judge every recovery
+        env:
+          METALGO_EXEC_PATH: ${{ runner.temp }}/bin/metalgo
+          METAL_NETWORK_RUNNER_PATH: ${{ runner.temp }}/bin/metal-network-runner
+          PULSEVM_PLUGIN_BIN: ${{ runner.temp }}/bin/pulsevm
+          PULSEVM_PROBE_BIN: ${{ runner.temp }}/bin/make_probe_tx
+          COMPAT_WORK_DIR: ${{ runner.temp }}/work
+          POWERCUT_CYCLES: '5'
+        run: |
+          set -o pipefail
+          scripts/ci/powercut-replay.sh 2>&1 | tee "$RUNNER_TEMP/powercut.log"
+          grep -q '^powercut: PASS' "$RUNNER_TEMP/powercut.log"
+      - name: Upload the evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: compat-powercut-evidence
+          path: |
+            ${{ runner.temp }}/powercut.log
+            ${{ runner.temp }}/work/evidence
+          retention-days: 14
+          if-no-files-found: warn
+
+  validator-removal:
+    name: compat-validator-removal
+    needs: [ self-test, build ]
+    if: needs.self-test.outputs.heavy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: compat-binaries
+          path: ${{ runner.temp }}/dl
+      - name: Unpack binaries
+        run: tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/dl/compat-binaries.tgz"
+      - name: Remove a validator for real, sync it with no stake, re-add it
+        env:
+          METALGO_EXEC_PATH: ${{ runner.temp }}/bin/metalgo
+          METAL_NETWORK_RUNNER_PATH: ${{ runner.temp }}/bin/metal-network-runner
+          PULSEVM_PLUGIN_BIN: ${{ runner.temp }}/bin/pulsevm
+          PULSEVM_PROBE_BIN: ${{ runner.temp }}/bin/make_probe_tx
+          COMPAT_WORK_DIR: ${{ runner.temp }}/work
+        run: |
+          set -o pipefail
+          scripts/ci/validator-removal.sh 2>&1 | tee "$RUNNER_TEMP/validator-removal.log"
+          grep -q '^validator-removal: PASS' "$RUNNER_TEMP/validator-removal.log"
+      - name: Upload the evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: compat-validator-removal-evidence
+          path: |
+            ${{ runner.temp }}/validator-removal.log
+            ${{ runner.temp }}/work/evidence
+          retention-days: 14
+          if-no-files-found: warn
+
+  invalid-config:
+    name: compat-invalid-chain-config
+    needs: [ self-test, build ]
+    if: needs.self-test.outputs.heavy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: compat-binaries
+          path: ${{ runner.temp }}/dl
+      - name: Unpack binaries
+        run: tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/dl/compat-binaries.tgz"
+      - name: Boot with a bogus chain config and judge the degradation
+        env:
+          METALGO_EXEC_PATH: ${{ runner.temp }}/bin/metalgo
+          METAL_NETWORK_RUNNER_PATH: ${{ runner.temp }}/bin/metal-network-runner
+          PULSEVM_PLUGIN_BIN: ${{ runner.temp }}/bin/pulsevm
+          PULSEVM_PROBE_BIN: ${{ runner.temp }}/bin/make_probe_tx
+          COMPAT_WORK_DIR: ${{ runner.temp }}/work
+        run: |
+          set -o pipefail
+          scripts/ci/invalid-chain-config.sh 2>&1 | tee "$RUNNER_TEMP/invalid-config.log"
+          grep -q '^invalid-config: PASS' "$RUNNER_TEMP/invalid-config.log"
+      - name: Upload the evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: compat-invalid-config-evidence
+          path: |
+            ${{ runner.temp }}/invalid-config.log
             ${{ runner.temp }}/work/evidence
           retention-days: 14
           if-no-files-found: warn

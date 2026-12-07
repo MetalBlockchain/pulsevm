@@ -56,6 +56,7 @@ struct TableReport {
 
 #[derive(Debug, serde::Serialize)]
 struct Report {
+    passed: bool,
     source_block_id: String,
     source_chain_id: String,
     tables: BTreeMap<String, TableReport>,
@@ -724,6 +725,7 @@ fn main() -> ExitCode {
     }
 
     let report = Report {
+        passed: !mismatch,
         source_block_id: hex::encode(entry.block_id),
         source_chain_id: hex::encode(chain_id),
         tables: report_tables,

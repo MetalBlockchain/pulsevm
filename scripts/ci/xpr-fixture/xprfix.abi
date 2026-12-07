@@ -1,0 +1,45 @@
+{
+  "version": "eosio::abi/1.2",
+  "types": [],
+  "structs": [
+    {"name":"regprod","base":"","fields":[{"name":"owner","type":"name"},{"name":"votes","type":"float64"},{"name":"producer_key","type":"public_key"},{"name":"url","type":"string"}]},
+    {"name":"setvotes","base":"","fields":[{"name":"owner","type":"name"},{"name":"votes","type":"float64"}]},
+    {"name":"vote","base":"","fields":[{"name":"voter","type":"name"},{"name":"producer","type":"name"},{"name":"weight","type":"float64"}]},
+    {"name":"setalimits","base":"","fields":[{"name":"account","type":"name"},{"name":"ram","type":"int64"},{"name":"net","type":"int64"},{"name":"cpu","type":"int64"}]},
+    {"name":"chain_config_v0","base":"","fields":[{"name":"max_block_net_usage","type":"uint64"},{"name":"target_block_net_usage_pct","type":"uint32"},{"name":"max_transaction_net_usage","type":"uint32"},{"name":"base_per_transaction_net_usage","type":"uint32"},{"name":"net_usage_leeway","type":"uint32"},{"name":"context_free_discount_net_usage_num","type":"uint32"},{"name":"context_free_discount_net_usage_den","type":"uint32"},{"name":"max_block_cpu_usage","type":"uint32"},{"name":"target_block_cpu_usage_pct","type":"uint32"},{"name":"max_transaction_cpu_usage","type":"uint32"},{"name":"min_transaction_cpu_usage","type":"uint32"},{"name":"max_transaction_lifetime","type":"uint32"},{"name":"deferred_trx_expiration_window","type":"uint32"},{"name":"max_transaction_delay","type":"uint32"},{"name":"max_inline_action_size","type":"uint32"},{"name":"max_inline_action_depth","type":"uint16"},{"name":"max_authority_depth","type":"uint16"}]},
+    {"name":"defer","base":"","fields":[{"name":"sender_id","type":"uint64"},{"name":"trx","type":"bytes"}]},
+    {"name":"mark","base":"","fields":[]},
+    {"name":"idxstore","base":"","fields":[{"name":"id","type":"uint64"},{"name":"d","type":"float64"},{"name":"ld","type":"float128"}]},
+    {"name":"issue","base":"","fields":[{"name":"owner","type":"name"},{"name":"amount","type":"int64"}]},
+    {"name":"transfer","base":"","fields":[{"name":"from","type":"name"},{"name":"to","type":"name"},{"name":"amount","type":"int64"},{"name":"memo","type":"string"}]},
+    {"name":"balance","base":"","fields":[{"name":"amount","type":"asset"}]},
+    {"name":"producer_info","base":"","fields":[{"name":"owner","type":"name"},{"name":"total_votes","type":"float64"},{"name":"producer_key","type":"public_key"},{"name":"is_active","type":"bool"},{"name":"url","type":"string"},{"name":"unpaid_blocks","type":"uint32"},{"name":"last_claim_time","type":"int64"},{"name":"location","type":"uint16"}]},
+    {"name":"voter_info","base":"","fields":[{"name":"owner","type":"name"},{"name":"proxy","type":"name"},{"name":"producers","type":"name[]"},{"name":"staked","type":"int64"},{"name":"last_vote_weight","type":"float64"},{"name":"proxied_vote_weight","type":"float64"},{"name":"is_proxy","type":"bool"},{"name":"flags1","type":"uint32"},{"name":"reserved2","type":"uint32"},{"name":"reserved3","type":"int64"}]},
+    {"name":"counter","base":"","fields":[{"name":"value","type":"uint64"}]},
+    {"name":"multi_row","base":"","fields":[{"name":"id","type":"uint64"},{"name":"d","type":"float64"},{"name":"ld","type":"float128"}]},
+    {"name":"activate","base":"","fields":[{"name":"feature_digest","type":"checksum256"}]}
+  ],
+  "actions": [
+    {"name":"regprod","type":"regprod","ricardian_contract":""},
+    {"name":"setvotes","type":"setvotes","ricardian_contract":""},
+    {"name":"vote","type":"vote","ricardian_contract":""},
+    {"name":"setalimits","type":"setalimits","ricardian_contract":""},
+    {"name":"setparams","type":"chain_config_v0","ricardian_contract":""},
+    {"name":"defer","type":"defer","ricardian_contract":""},
+    {"name":"mark","type":"mark","ricardian_contract":""},
+    {"name":"idxstore","type":"idxstore","ricardian_contract":""},
+    {"name":"issue","type":"issue","ricardian_contract":""},
+    {"name":"transfer","type":"transfer","ricardian_contract":""},
+    {"name":"activate","type":"activate","ricardian_contract":""}
+  ],
+  "tables": [
+    {"name":"accounts","index_type":"i64","key_names":["id"],"key_types":["uint64"],"type":"balance"},
+    {"name":"producers","index_type":"i64","key_names":["owner"],"key_types":["name"],"type":"producer_info"},
+    {"name":"voters","index_type":"i64","key_names":["voter"],"key_types":["name"],"type":"voter_info"},
+    {"name":"marks","index_type":"i64","key_names":["id"],"key_types":["uint64"],"type":"counter"},
+    {"name":"multi","index_type":"i64","key_names":["id"],"key_types":["uint64"],"type":"multi_row"}
+  ],
+  "ricardian_clauses": [],
+  "variants": [],
+  "action_results": []
+}

@@ -1,0 +1,42 @@
+name: XPR contract fixture reproducibility
+
+on:
+  pull_request:
+    paths:
+      - 'docker/handover/fixtures/xpr/system/**'
+      - 'scripts/ci/xpr-fixture/rebuild-system-contracts.sh'
+      - '.github/workflows/xpr-contract-fixture.yml'
+  push:
+    branches: [ main ]
+    paths:
+      - 'docker/handover/fixtures/xpr/system/**'
+      - 'scripts/ci/xpr-fixture/rebuild-system-contracts.sh'
+      - '.github/workflows/xpr-contract-fixture.yml'
+  schedule:
+    - cron: '23 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xpr-contract-fixture-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  rebuild:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout PulseVM
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Checkout pinned Proton contracts
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: XPRNetwork/proton.contracts
+          ref: 4315f5bf60b5aef1bbe0e550d4fece873e52250c
+          path: proton.contracts
+
+      - name: Rebuild and compare fixture artifacts
+        run: scripts/ci/xpr-fixture/rebuild-system-contracts.sh proton.contracts

@@ -24,6 +24,16 @@ Subcommands (all read files the shell wrote; exit 0 = pass, 1 = fail,
                                 FILE: "t_ms head head ..." (0 = no answer)
   sidecar-inspect FILE          JSON description of a checksum sidecar
   sidecar-damage FILE KIND      stray3 | flip-record | torn | bad-header
+  upgrade-summaries FILE        D18: "node <n> warnings=<n> old_present=<0|1> serving=<0|1>"
+                                per restarted process: exactly one PVMSUM02/03
+                                deleted-summary warning, old summary deleted
+  v4-refusal FILE               B19: a previous build's log on v4-activated
+                                data: must refuse (protocol version not
+                                supported) and never serve
+  failed-polls FILE [MAX_PCT]   E10: MetalGo /ext/metrics text; failed polls
+                                <= MAX_PCT percent of polls (default 2)
+  summary-rate FILE             E11: epoch-ms timestamps of summary log
+                                lines, one per line; <= 1 per 10 s window
   self-test
 """
 
@@ -193,12 +203,73 @@ def judge_heartbeat(interval_ms, rows, strict, jitter_ms, min_gaps=5):
     return row, failures, False
 
 
+def judge_heartbeat_profile(interval_ms, rows, min_gaps=5):
+    """Apply the F02 thresholds from Paul's measured matrix.
+
+    The strict generic budget is intentionally not used for 5 s: its 6.5 s
+    maximum would reject Paul's measured 9.5 s gap. The profile keeps his
+    count/rate bounds and uses only the 2x envelope he requested at 60 s.
+    """
+    rows = sorted(rows)
+    gaps = [t2 - t1 for (_, t1), (_, t2) in zip(rows, rows[1:])]
+    if interval_ms not in (500, 5000, 60000, "mixed"):
+        raise Usage("Paul heartbeat profile supports 500, 5000, 60000, or mixed")
+    for (a, _), (b, _) in zip(rows, rows[1:]):
+        if b != a + 1:
+            raise Usage(f"block {a + 1} was not read (got {a} then {b})")
+    span_ms = rows[-1][1] - rows[0][1] if len(rows) > 1 else 0
+    rate = (len(gaps) / (span_ms / 60000.0)) if span_ms > 0 else 0.0
+    row = {
+        "setting_ms": interval_ms,
+        "blocks": len(rows),
+        "gaps": len(gaps),
+        "span_s": round(span_ms / 1000.0, 1),
+        "blocks_per_min": round(rate, 2),
+        "min_gap_ms": min(gaps) if gaps else None,
+        "max_gap_ms": max(gaps) if gaps else None,
+        "limits": {
+            "profile": "paul-f02",
+            "min_gaps": min_gaps,
+            "max_gap_ms": {500: 1000, 5000: 9999, 60000: 122000, "mixed": 15000}[interval_ms],
+            "min_gap_ms": None,
+            "min_blocks_per_min": {500: 110.0, 5000: 9.0, 60000: None, "mixed": None}[interval_ms],
+            "max_blocks_per_min": None,
+            "strict": False,
+        },
+        "verdict": None,
+    }
+    failures = []
+    if len(gaps) < min_gaps:
+        failures.append(f"only {len(gaps)} gaps measured (need {min_gaps}): this proves nothing about the heartbeat")
+    if interval_ms == "mixed":
+        if gaps and max(gaps) > 15000:
+            failures.append(f"maximum mixed-profile gap {max(gaps)} ms exceeds the 15 s bound")
+    elif interval_ms == 500:
+        if rate < 110:
+            failures.append(f"{rate:.2f} blocks/min is below Paul's 110/min lower bound")
+        if gaps and max(gaps) > 1000:
+            failures.append(f"maximum gap {max(gaps)} ms exceeds Paul's 1.0 s bound")
+    elif interval_ms == 5000:
+        if rate < 9:
+            failures.append(f"{rate:.2f} blocks/min is below Paul's 9/min lower bound")
+        if gaps and max(gaps) >= 10000:
+            failures.append(f"maximum gap {max(gaps)} ms reaches Paul's strict 10 s ceiling")
+    else:
+        long_gaps = sum(gap > 90000 for gap in gaps)
+        if gaps and max(gaps) > 122000:
+            failures.append(f"maximum gap {max(gaps)} ms exceeds 2x the interval plus 2 s")
+        if long_gaps > 1:
+            failures.append(f"{long_gaps} gaps exceeded 1.5x the interval; at most one is allowed")
+    row["verdict"] = "FAIL" if failures else "ok"
+    return row, failures, len(gaps) < min_gaps
+
+
 def heartbeat_table(rows):
     lines = [
         "| setting (ms) | blocks/min | min gap (s) | max gap (s) | allowed max gap (s) | strict | verdict |",
         "|---:|---:|---:|---:|---:|:---:|:---|",
     ]
-    for r in sorted(rows, key=lambda r: r["setting_ms"]):
+    for r in sorted(rows, key=lambda r: str(r["setting_ms"])):
         def s(ms):
             return "-" if ms is None else f"{ms / 1000:.1f}"
         lines.append(
@@ -389,6 +460,124 @@ def damage_sidecar(data, kind):
     raise Usage(f"unknown damage {kind!r}")
 
 
+# ------------------------------------------------- upgrade / polls / logs
+
+
+def judge_upgrade_summaries(rows):
+    """Rows: ["node", n, "warnings=<n>", "old_present=<0|1>", "serving=<0|1>"].
+    D18: a restarted process that found an older-format (PVMSUM02) summary
+    says so exactly once (the summary_store deletion line names both
+    formats), deletes the old summary, and serves. Two warnings from one
+    process, a surviving old summary, or a node that does not serve all
+    fail. Returns (failures, inconclusive, notes)."""
+    failures, notes = [], []
+    seen = 0
+    for parts in rows:
+        if parts[:1] != ["node"] or len(parts) < 3:
+            raise Usage(f"bad upgrade-summaries row: {' '.join(parts)!r}")
+        fields = {}
+        for tok in parts[2:]:
+            if "=" not in tok:
+                raise Usage(f"bad upgrade-summaries field {tok!r}")
+            k, v = tok.split("=", 1)
+            fields[k] = int(v)
+        for key in ("warnings", "old_present", "serving"):
+            if key not in fields:
+                raise Usage(f"node {parts[1]} is missing {key}=")
+        seen += 1
+        if fields["warnings"] != 1:
+            failures.append(f"node {parts[1]}: {fields['warnings']} PVMSUM02/03 deleted-summary warning(s) in one process (bound: exactly 1)")
+        if fields["old_present"] != 0:
+            failures.append(f"node {parts[1]}: the older-format summary is still present after the restart (it must be deleted)")
+        if fields["serving"] != 1:
+            failures.append(f"node {parts[1]}: does not serve after deleting the older-format summary")
+    notes.append(f"restarted processes judged: {seen}")
+    if seen == 0:
+        failures.append("no restarted process was recorded: nothing was proved")
+    return failures, seen == 0, notes
+
+
+def judge_v4_refusal(text):
+    """B19: the previous build, started on data whose chain has activated a
+    protocol version it does not support (v4), must refuse -- a log line
+    tying the protocol version to not-supported/refusing -- and must never
+    serve. Serving markers are the RPC-ready / head-advancing lines the
+    harness records. Returns (failures, inconclusive, notes)."""
+    lower = text.lower()
+    refusal = ("protocol" in lower and ("not supported" in lower or "unsupported" in lower or "refus" in lower)) \
+        or "unsupported version" in lower
+    serving = "serving=1" in lower or "node serving" in lower
+    failures = []
+    if not refusal:
+        failures.append("the previous build logged no protocol-version refusal on v4-activated data")
+    if serving:
+        failures.append("the previous build SERVED on v4-activated data it does not support")
+    return failures, not text.strip(), [f"refusal line present: {bool(refusal)}; serving marker present: {bool(serving)}"]
+
+
+def judge_failed_polls(text, max_pct=2.0):
+    """E10: failed polls as a share of all polls, from MetalGo's Prometheus
+    metrics. Accepts the snowman poll counters in either naming the pinned
+    MetalGo emits (avalanche_/metal_ prefix, polls_successful /
+    polls_failed, or a single polls counter family). Paul measured 1.8%
+    while a non-validator synced during production; bound is <= max_pct
+    (default 2%). No poll counters at all is inconclusive, not a pass.
+    Returns (failures, inconclusive, notes)."""
+    import re
+    success = failed = None
+    for line in text.splitlines():
+        if line.startswith("#"):
+            continue
+        m = re.match(r"([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?\s+([0-9.eE+-]+)$", line.strip())
+        if not m:
+            continue
+        name, labels, value = m.group(1), m.group(2) or "", float(m.group(3))
+        if "poll" not in name:
+            continue
+        # Labelled single-counter form: {...,result="failed"} etc.
+        result = re.search(r'result="([^"]+)"', labels)
+        kind = result.group(1) if result else name
+        if "fail" in kind:
+            failed = (failed or 0) + value
+        elif "success" in kind or "successful" in kind:
+            success = (success or 0) + value
+    if success is None and failed is None:
+        return ["no poll counters found in the metrics scrape: nothing was proved"], True, []
+    total = (success or 0) + (failed or 0)
+    if total <= 0:
+        return ["poll counters are all zero: nothing was proved"], True, []
+    pct = 100.0 * (failed or 0) / total
+    failures = []
+    if pct > max_pct:
+        failures.append(f"failed polls are {pct:.2f}% of {int(total)} polls, over the {max_pct}% bound (Paul: 1.8% during a non-validator sync)")
+    return failures, False, [f"polls: {int(total)}, failed: {int(failed or 0)} ({pct:.2f}%, bound <= {max_pct}%)"]
+
+
+def judge_summary_rate(stamps_ms):
+    """E11: at most one summary log line per 10 s from a node behind its
+    peers (Paul counted ~1.3M warnings in 2 h). Judged on every closed
+    10 s window anchored at the first stamp: a window with 2+ lines fails.
+    Fewer than 2 stamps over less than 10 s is inconclusive.
+    Returns (failures, inconclusive, notes)."""
+    stamps = sorted(stamps_ms)
+    if len(stamps) < 2 or stamps[-1] - stamps[0] < 10_000:
+        return ["the sample spans less than one 10 s window: nothing was proved about the summary log rate"], True, []
+    failures = []
+    start, count, window = stamps[0], 1, 1
+    judged = 0
+    for t in stamps[1:]:
+        while t - start >= 10_000:
+            judged += 1
+            if count > 1:
+                failures.append(f"window {window}: {count} summary log lines in 10 s (bound: <= 1 per 10 s)")
+            start += 10_000
+            window += 1
+            count = 0
+        count += 1
+    notes = [f"summary log lines: {len(stamps)} over {(stamps[-1] - stamps[0]) / 1000:.0f} s; closed 10 s windows judged: {judged}"]
+    return failures, judged == 0, notes
+
+
 # ---------------------------------------------------------------- self-test
 
 
@@ -448,6 +637,25 @@ def self_test():
     check("blocks/min is computed from timestamps", abs(row["blocks_per_min"] - 30.0) < 0.01)
     table = heartbeat_table([row])
     check("the table names the setting and the rate", "| 2000 | 30.0 |" in table)
+
+    row, f, inc = judge_heartbeat_profile(500, chain([500] * 200))
+    check("Paul 500 ms profile passes 120/min with 500 ms gaps", not f and not inc)
+    _, f, _ = judge_heartbeat_profile(500, chain([500] * 20 + [5000] + [500] * 20))
+    check("Paul 500 ms profile rejects a gap over 1 s", bool(f))
+    row, f, inc = judge_heartbeat_profile(5000, chain([5000, 5500, 6500, 5500, 6500, 6000, 5000, 9500, 5000, 5000]))
+    check("Paul 5 s profile accepts a 9.5 s maximum at over 9/min", not f and not inc and row["max_gap_ms"] == 9500)
+    _, f, _ = judge_heartbeat_profile(5000, chain([5000] * 10 + [10000] + [5000] * 10))
+    check("Paul 5 s profile rejects a gap reaching 10 s", bool(f))
+    row, f, inc = judge_heartbeat_profile(60000, chain([60000, 60000, 121500, 60000, 60000, 60000]))
+    check("Paul 60 s profile allows one measured 121.5 s gap", not f and not inc)
+    _, f, _ = judge_heartbeat_profile(60000, chain([60000, 121500, 60000, 121500, 60000, 60000]))
+    check("Paul 60 s profile rejects two gaps above 1.5x", bool(f))
+    _, f, _ = judge_heartbeat_profile(60000, chain([60000, 122500, 60000, 60000, 60000, 60000]))
+    check("Paul 60 s profile rejects a gap above 122 s", bool(f))
+    row, f, inc = judge_heartbeat_profile("mixed", chain([5000, 14000, 12000, 13000, 14000, 12000]))
+    check("Paul mixed profile accepts a 14 s maximum gap", not f and not inc and row["max_gap_ms"] == 14000)
+    _, f, _ = judge_heartbeat_profile("mixed", chain([5000, 15001, 12000, 13000, 14000, 12000]))
+    check("Paul mixed profile rejects a gap above 15 s", bool(f))
 
     # Status sequences. E = 100 s.
     E = 100_000
@@ -515,6 +723,50 @@ def self_test():
     check("a current file with a hit header is not taken for the old format", inspect_sidecar(bytes(hit))["state"] == "bad-header")
     check("damaging an already damaged file is refused", raises(lambda: damage_sidecar(good + b"\x00", "stray3")))
 
+    # D18 upgrade summaries: exactly one PVMSUM02/03 warning per process,
+    # old summary deleted, node serving.
+    f, inc, _ = judge_upgrade_summaries([["node", "1", "warnings=1", "old_present=0", "serving=1"]])
+    check("upgrade-summaries: one warning, old deleted, serving passes", not f and not inc)
+    f, _, _ = judge_upgrade_summaries([["node", "1", "warnings=2", "old_present=0", "serving=1"]])
+    check("upgrade-summaries: two warnings from one process fails", any("exactly 1" in x for x in f))
+    f, _, _ = judge_upgrade_summaries([["node", "1", "warnings=0", "old_present=0", "serving=1"]])
+    check("upgrade-summaries: no warning fails (the deletion must be said)", bool(f))
+    f, _, _ = judge_upgrade_summaries([["node", "1", "warnings=1", "old_present=1", "serving=1"]])
+    check("upgrade-summaries: a surviving old summary fails", any("still present" in x for x in f))
+    f, _, _ = judge_upgrade_summaries([["node", "1", "warnings=1", "old_present=0", "serving=0"]])
+    check("upgrade-summaries: a node that does not serve fails", any("does not serve" in x for x in f))
+    f, inc, _ = judge_upgrade_summaries([])
+    check("upgrade-summaries: no restarted process is inconclusive", inc and bool(f))
+
+    # B19 previous build on v4-activated data must refuse, never serve.
+    f, _, _ = judge_v4_refusal("error: protocol version 4 is not supported by this build; refusing to start")
+    check("v4-refusal: an explicit refusal passes", not f)
+    f, _, _ = judge_v4_refusal("protocol version 4 is not supported; refusing\nserving=1")
+    check("v4-refusal: refusing and then serving fails", any("SERVED" in x for x in f))
+    f, _, _ = judge_v4_refusal("started fine, head advancing")
+    check("v4-refusal: no refusal line fails", any("no protocol-version refusal" in x for x in f))
+
+    # E10 failed polls <= 2% (Paul: 1.8% during a non-validator sync).
+    metrics = "# TYPE x counter\navalanche_C_snowman_polls_successful 982\navalanche_C_snowman_polls_failed 18\n"
+    f, inc, _ = judge_failed_polls(metrics)
+    check("failed-polls: Paul's 1.8% passes", not f and not inc)
+    f, _, _ = judge_failed_polls("avalanche_C_snowman_polls_successful 900\navalanche_C_snowman_polls_failed 100\n")
+    check("failed-polls: 10% failed polls fails", any("over the 2.0% bound" in x for x in f))
+    f, inc, _ = judge_failed_polls("some_other_metric 5\n")
+    check("failed-polls: no poll counters is inconclusive, not a pass", inc and bool(f))
+    f, _, _ = judge_failed_polls('metal_polls{result="successful"} 980\nmetal_polls{result="failed"} 20\n')
+    check("failed-polls: exactly 2% in labelled form passes (bound is <=)", not f)
+
+    # E11 at most one summary log line per 10 s.
+    f, inc, _ = judge_summary_rate([0, 11_000, 21_000, 31_000])
+    check("summary-rate: one line per 10 s window passes", not f and not inc)
+    f, _, _ = judge_summary_rate([0, 5_000, 11_000, 21_000])
+    check("summary-rate: two lines in one 10 s window fails", any("per 10 s" in x for x in f))
+    f, inc, _ = judge_summary_rate([0, 3_000])
+    check("summary-rate: under one window is inconclusive, not a pass", inc and bool(f))
+    f, _, _ = judge_summary_rate([i * 100 for i in range(300)])
+    check("summary-rate: a warning flood (Paul's 1.3M/2h shape) fails", bool(f))
+
     if failures:
         print(f"self-test: {len(failures)} failure(s)", file=sys.stderr)
         return 1
@@ -567,6 +819,17 @@ def main(argv):
         for f in failures:
             print(f"heartbeat: {f}", file=sys.stderr)
         return 3 if inconclusive else (1 if failures else 0)
+    if cmd == "heartbeat-profile" and len(args) in (2, 3):
+        interval = args[0] if args[0] == "mixed" else int(args[0])
+        rows = [(int(n), ts_ms(t)) for n, t in read_rows(args[1])]
+        row, failures, inconclusive = judge_heartbeat_profile(interval, rows)
+        if len(args) == 3:
+            with open(args[2], "w") as f:
+                json.dump(row, f)
+        print(heartbeat_table([row]))
+        for failure in failures:
+            print(f"heartbeat: {failure}", file=sys.stderr)
+        return 3 if inconclusive else (1 if failures else 0)
     if cmd == "heartbeat-table" and args:
         rows = []
         for path in args:
@@ -618,6 +881,37 @@ def main(argv):
             f.write(damaged)
         print(what)
         return 0
+    if cmd == "upgrade-summaries" and len(args) == 1:
+        failures, inconclusive, notes = judge_upgrade_summaries(read_rows(args[0]))
+        for n in notes:
+            print(f"upgrade-summaries: {n}")
+        for f in failures:
+            print(f"upgrade-summaries: FAIL: {f}", file=sys.stderr)
+        return 3 if inconclusive else (1 if failures else 0)
+    if cmd == "v4-refusal" and len(args) == 1:
+        with open(args[0]) as fh:
+            failures, inconclusive, notes = judge_v4_refusal(fh.read())
+        for n in notes:
+            print(f"v4-refusal: {n}")
+        for f in failures:
+            print(f"v4-refusal: FAIL: {f}", file=sys.stderr)
+        return 3 if inconclusive else (1 if failures else 0)
+    if cmd == "failed-polls" and len(args) in (1, 2):
+        with open(args[0]) as fh:
+            failures, inconclusive, notes = judge_failed_polls(fh.read(), float(args[1]) if len(args) == 2 else 2.0)
+        for n in notes:
+            print(f"failed-polls: {n}")
+        for f in failures:
+            print(f"failed-polls: FAIL: {f}", file=sys.stderr)
+        return 3 if inconclusive else (1 if failures else 0)
+    if cmd == "summary-rate" and len(args) == 1:
+        stamps = [int(p[0]) for p in read_rows(args[0])]
+        failures, inconclusive, notes = judge_summary_rate(stamps)
+        for n in notes:
+            print(f"summary-rate: {n}")
+        for f in failures:
+            print(f"summary-rate: FAIL: {f}", file=sys.stderr)
+        return 3 if inconclusive else (1 if failures else 0)
     raise Usage(f"bad arguments for {cmd!r}\n\n{__doc__}")
 
 

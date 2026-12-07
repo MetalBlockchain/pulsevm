@@ -622,6 +622,34 @@ grep -q "refusing: ceremony height" "$WORK/pausedry.log" \
     || fail "foreign ceremony was not refused: $(cat "$WORK/pausedry.log")"
 pass "a foreign finalized ceremony never arms the pause"
 
+echo "cutover-voter-test: a format-1 finalized marker is ignored and logged..."
+LEGACY_CFG="$(mk_config 5 true "" "" "http://127.0.0.1:9")"
+python3 - "$LEGACY_CFG.finalized" "$CHAIN_ID" <<'PYEOF'
+import json, sys
+json.dump({
+    "format": 1,
+    "digest": "00" * 32,
+    "source_chain_id": sys.argv[2],
+    "producer": "eosio",
+    "height": 5,
+    "pause_height": 25,
+    "schedule_version": 1,
+    "nodeos_url": "http://127.0.0.1:18994",
+    "host_header": "0.0.0.0:8888",
+    "producer_api_url": "http://127.0.0.1:9",
+    "contract": "cutover",
+}, open(sys.argv[1], "w"))
+PYEOF
+"$VOTER_BIN" --config "$LEGACY_CFG" --dry-run --max-polls 3 >"$WORK/legacy-format.log" 2>&1 \
+    || fail "voter did not tolerate a legacy finalized marker: $(cat "$WORK/legacy-format.log")"
+grep -q "event=cutover.voter_state_ignored" "$WORK/legacy-format.log" \
+    || fail "format-1 marker was not logged as ignored: $(cat "$WORK/legacy-format.log")"
+grep -q "(format 1, this build reads format 2)" "$WORK/legacy-format.log" \
+    || fail "format-1 marker log did not name format 1 vs 2: $(cat "$WORK/legacy-format.log")"
+! grep -q "would pause" "$WORK/legacy-format.log" \
+    || fail "format-1 marker armed a pause: $(cat "$WORK/legacy-format.log")"
+pass "format-1 finalized marker is ignored and logged without arming a pause"
+
 echo "cutover-voter-test: dry-run rehearses the producer pause for our own ceremony..."
 for _ in $(seq 1 120); do
     HEAD_NOW="$(rpc /v1/chain/get_info '{}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["head_block_num"])')"
@@ -733,6 +761,8 @@ rm -f "$FLOW_BASE.finalized"
 FLOW_PID=$!
 wait_for_log "$WORK/flow-1.log" "local producer paused at P=" "$FLOW_PID" 60 || fail "flow 1: no pause: $(tail -5 "$WORK/flow-1.log")"
 wait_for_log "$WORK/flow-1.log" "signing blocked" "$FLOW_PID" 15 || fail "flow 1: signing not reported blocked: $(tail -5 "$WORK/flow-1.log")"
+grep -q "not checked yet" "$WORK/flow-1.log" \
+    || fail "operator-fed preflight did not say the successor signing id was not checked yet"
 kill "$FLOW_PID" 2>/dev/null || true; wait "$FLOW_PID" 2>/dev/null || true
 [[ -s "$FLOW_BASE.finalized" ]] || fail "flow 1: finalization marker was not written next to the config"
 # 2. A bad checkpoint is fed after H: the voter must keep enforcing the pause
@@ -748,6 +778,76 @@ grep -q "ALARM event=cutover.signing_inputs_invalid" "$WORK/flow-2.log" || fail 
 grep -q "did not derive" "$WORK/flow-2.log" || fail "flow 2: the bad value was not named: $(head -5 "$WORK/flow-2.log")"
 ! grep -q "delivered to coordinator" "$WORK/flow-2.log" || fail "flow 2: the voter signed with a bad fed value"
 kill "$FLOW_PID" 2>/dev/null || true; wait "$FLOW_PID" 2>/dev/null || true
+
+# The operator-order regression from Paul's rehearsal: the voter starts with
+# no successor genesis, so preflight is explicitly inconclusive; after the
+# pause is armed, the operator feeds a genesis whose chain_id is the source
+# chain. The voter must record a durable refusal, send no confirmation, and
+# keep refusing after restart. The pin is a fixture value derived from this
+# disposable source node, never a committed key or production identifier.
+echo "cutover-voter-test: operator-fed genesis pinned to the source id is refused and stays refused after restart..."
+SOURCE_PIN_GENESIS="$WORK/genesis-source-pinned.json"
+python3 - "$GENESIS" "$SOURCE_PIN_GENESIS" "$CHAIN_ID" <<'PYEOF'
+import json, sys
+genesis = json.load(open(sys.argv[1]))
+genesis["chain_id"] = sys.argv[3]
+json.dump(genesis, open(sys.argv[2], "w"))
+PYEOF
+[[ "$("$HALT_BIN" chain-id --genesis "$SOURCE_PIN_GENESIS")" == "$CHAIN_ID" ]] \
+    || fail "source-pin fixture did not derive exactly the source chain id"
+SOURCE_PIN_COORD="$WORK/coord-source-pin.port"
+SOURCE_PIN_CONFIRMATIONS="$WORK/confirmations-source-pin.jsonl"
+python3 "$WORK/coordinator.py" "$API" good "$SOURCE_PIN_CONFIRMATIONS" "$H" "$SOURCE_PIN_COORD" "$PLATFORM" "$CHAIN_ID" >>"$WORK/coordinator-source-pin.log" 2>&1 &
+SOURCE_PIN_COORD_PID=$!
+for _ in $(seq 1 30); do
+    [[ -s "$SOURCE_PIN_COORD" ]] && break
+    kill -0 "$SOURCE_PIN_COORD_PID" 2>/dev/null || fail "source-pin coordinator died on startup"
+    sleep 1
+done
+[[ -s "$SOURCE_PIN_COORD" ]] || fail "source-pin coordinator did not publish its port"
+SOURCE_PIN_COORD_PORT="$(cat "$SOURCE_PIN_COORD")"
+SAVED_GENESIS="$GENESIS"
+GENESIS="$SOURCE_PIN_GENESIS"
+SOURCE_PIN_FLOW="$(feed_config "$FLOW_BASE" "$(python3 -c 'print("ab" * 32)')" "http://127.0.0.1:${SOURCE_PIN_COORD_PORT}")"
+GENESIS="$SAVED_GENESIS"
+cp "$FLOW_BASE.finalized" "$SOURCE_PIN_FLOW.finalized"
+SOURCE_PIN_OUT="$WORK/confirmation-source-pin.json"
+python3 - "$SOURCE_PIN_FLOW" "$SOURCE_PIN_OUT" <<'PYEOF'
+import json, sys
+path, output = sys.argv[1:]
+config = json.load(open(path))
+config["confirmation"]["out_file"] = output
+json.dump(config, open(path, "w"))
+PYEOF
+"$VOTER_BIN" --config "$SOURCE_PIN_FLOW" >"$WORK/source-pin-first.log" 2>&1 &
+FLOW_PID=$!
+wait_for_log "$WORK/source-pin-first.log" "ALARM event=cutover.signing_refused" "$FLOW_PID" 60 \
+    || fail "source-pinned genesis was not durably refused: $(tail -8 "$WORK/source-pin-first.log")"
+kill "$FLOW_PID" 2>/dev/null || true; wait "$FLOW_PID" 2>/dev/null || true
+grep -q "ALARM event=cutover.signing_domain_invalid" "$WORK/source-pin-first.log" \
+    || fail "source-pinned genesis lacked the signing-domain alarm"
+grep -q "must differ from the source chain id" "$WORK/source-pin-first.log" \
+    || fail "source-pinned refusal did not name the signing-domain error"
+compgen -G "$SOURCE_PIN_FLOW.finalized.signing-refused-*" >/dev/null \
+    || fail "source-pinned refusal marker was not persisted"
+[[ ! -s "$SOURCE_PIN_OUT" ]] \
+    || fail "source-pinned genesis wrote a confirmation"
+[[ ! -s "$SOURCE_PIN_CONFIRMATIONS" ]] \
+    || fail "source-pinned genesis delivered a confirmation to the coordinator"
+PIN_PRINT_STATUS=0
+"$VOTER_BIN" --config "$SOURCE_PIN_FLOW" --print-digest >"$WORK/source-pin-print.log" 2>&1 || PIN_PRINT_STATUS=$?
+[[ "$PIN_PRINT_STATUS" == 1 ]] || fail "--print-digest on the refused source pin exited $PIN_PRINT_STATUS, expected 1"
+grep -q "refused to sign" "$WORK/source-pin-print.log" \
+    || fail "--print-digest did not report the durable refusal"
+"$VOTER_BIN" --config "$SOURCE_PIN_FLOW" --max-polls 2 >"$WORK/source-pin-restart.log" 2>&1 \
+    || fail "restarted source-pin voter failed unexpectedly"
+grep -q "ALARM event=cutover.signing_refused" "$WORK/source-pin-restart.log" \
+    || fail "restart did not repeat the durable source-pin refusal"
+[[ ! -s "$SOURCE_PIN_CONFIRMATIONS" ]] \
+    || fail "restarted source-pin voter delivered a confirmation"
+kill "$SOURCE_PIN_COORD_PID" 2>/dev/null || true; wait "$SOURCE_PIN_COORD_PID" 2>/dev/null || true
+pass "operator-fed source pin raises both alarms, writes no confirmation, and survives restart"
+
 # 3. The good values land: the restarted voter signs and delivers. The marker
 # from run 1 restores finalization before any chain read.
 python3 "$WORK/coordinator.py" "$API" good "$WORK/confirmations-flow.jsonl" "$H" "$WORK/coord-flow.port" "$PLATFORM" "$NEW_CHAIN" >>"$WORK/coordinator-flow.log" 2>&1 &
@@ -1156,5 +1256,30 @@ wait "$ROUND2B_COORD_PID" 2>/dev/null || true
 kill "$STATEFUL_STUB_PID" 2>/dev/null || true
 wait "$STATEFUL_STUB_PID" 2>/dev/null || true
 pass "round 2 completed end to end after the sanctioned reset: voted, confirmed, paused"
+
+# B15 (PKG-5): scenario 23 against the REAL nodeos producer_api instead of
+# the stub. Runs last because it really pauses the fixture producer: pause
+# via the real API, the head must stop advancing; resume, it must advance.
+echo "cutover-voter-test: scenario 23: real producer_api pause/resume (B15)..."
+REAL_PAUSED="$(curl --silent --max-time 10 -X POST "$API/v1/producer/paused" -H 'Content-Type: application/json' -H 'Host: 0.0.0.0:8888' -d '{}')"
+[[ "$REAL_PAUSED" == "false" ]] || fail "B15: real producer already paused before scenario 23: $REAL_PAUSED"
+curl --fail --silent --max-time 10 -X POST "$API/v1/producer/pause" -H 'Content-Type: application/json' -H 'Host: 0.0.0.0:8888' -d '{}' >/dev/null \
+    || fail "B15: real producer_api pause call failed"
+REAL_PAUSED="$(curl --silent --max-time 10 -X POST "$API/v1/producer/paused" -H 'Content-Type: application/json' -H 'Host: 0.0.0.0:8888' -d '{}')"
+[[ "$REAL_PAUSED" == "true" ]] || fail "B15: real producer_api does not report paused=true after pause: $REAL_PAUSED"
+HEAD_PAUSED_1="$(head_num)"
+sleep 4
+HEAD_PAUSED_2="$(head_num)"
+[[ "$HEAD_PAUSED_2" == "$HEAD_PAUSED_1" ]] \
+    || fail "B15: head advanced while the real producer was paused ($HEAD_PAUSED_1 -> $HEAD_PAUSED_2)"
+curl --fail --silent --max-time 10 -X POST "$API/v1/producer/resume" -H 'Content-Type: application/json' -H 'Host: 0.0.0.0:8888' -d '{}' >/dev/null \
+    || fail "B15: real producer_api resume call failed"
+RESUMED=""
+for _ in $(seq 1 30); do
+    [[ "$(head_num)" -gt "$HEAD_PAUSED_2" ]] && { RESUMED=1; break; }
+    sleep 1
+done
+[[ -n "$RESUMED" ]] || fail "B15: head never advanced after real producer_api resume (stuck at $HEAD_PAUSED_2)"
+pass "scenario 23 (B15): real producer_api pause holds the head and resume advances it"
 
 echo "cutover-voter-test: PASS"

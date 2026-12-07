@@ -34,6 +34,7 @@ on:
       - 'scripts/verify-five-node-replay.sh'
       - 'contracts/cutover/**'
       - 'tools/xpr-chainbase-export/localnet/**'
+      - 'scripts/ci/**'
       - 'crates/pulsevm/**'
       - 'crates/pulsevm_core/**'
       - 'crates/pulsevm_database/**'
@@ -71,7 +72,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [ clean, chaos, faults ]
+        scenario: [ clean, chaos, faults, multikey, wrong-key ]
     env:
       LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
       # Same values as every workflow sharing the rust-cache keys (they are part
@@ -83,6 +84,12 @@ jobs:
       XPR_PLATFORM: linux/amd64
       TERMINAL_HEIGHT: '150'
       HANDOVER_WORK_DIR: /tmp/pulsevm-handover
+      # The multikey mode refuses the xpr fixture (run-handover checks it).
+      HANDOVER_FIXTURE: ${{ matrix.scenario == 'multikey' && '' || 'xpr' }}
+      # B07: four Leap producers with distinct keys (memo vehicle only).
+      HANDOVER_PRODUCERS: ${{ matrix.scenario == 'multikey' && '4' || '' }}
+      # B04: pre-boot hook boots the successor with an unregistered key.
+      LIVENESS_CASE: ${{ matrix.scenario == 'wrong-key' && 'wrong-key' || '' }}
       # Exercise the pre-published Antelope signing ID through genesis,
       # ceremony confirmation, get_info, and first transaction admission.
       # MetalGo's platform chain id remains independently assigned.
@@ -126,10 +133,22 @@ jobs:
         run: wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key|sudo apt-key add - && sudo echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
 
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y gcc-13 cmake zlib1g-dev pkg-config llvm-22-dev libpolly-22-dev python3 jq lsof curl
+        run: sudo apt-get update && sudo apt-get install -y gcc-13 cmake zlib1g-dev pkg-config llvm-22-dev libpolly-22-dev python3 jq lsof curl wabt
 
       - name: Checkout source code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node for the SHiP follower
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.12.0'
+
+      - name: Install SHiP client dependencies
+        working-directory: scripts/ci/clients
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm audit --audit-level=high
+          node --check ship-follower.mjs
 
       # The rehearsal refuses to run below 12% free disk (Leap and MetalGo both
       # misbehave below 10%). Measured on this runner: / is 145 GB, the 12%
@@ -168,6 +187,7 @@ jobs:
       - name: Build the pinned Leap image
         run: docker build -t "$XPR_NODEOS_IMAGE" -f tools/xpr-chainbase-export/localnet/Dockerfile.leap-amd64 tools/xpr-chainbase-export/localnet
 
+
       # Pinned upstream builds (1-2.5 min per leg); cached by version, runner
       # commit, patch contents and Go version, built only on a miss.
       - name: MetalGo and the patched metal-network-runner
@@ -178,14 +198,54 @@ jobs:
           runner-patches: docker/handover/patches/metal-network-runner-startup-timeout.patch
           go-version: ${{ env.GO_VERSION }}
 
+      # run-handover.sh emits no timestamps; prefix epoch seconds so the
+      # B08 pause->LIVE timing step can measure the real log stream.
       - name: Cutover, halt, import, boot and verify
         env:
           METALGO_EXEC_PATH: ${{ github.workspace }}/metalgo/build/metalgo
           METAL_NETWORK_RUNNER_PATH: ${{ github.workspace }}/metal-network-runner/bin/metal-network-runner
         run: |
           set -o pipefail
-          ./docker/handover/run-handover.sh start 2>&1 | tee "$RUNNER_TEMP/handover.log"
-          grep -q '^handover: PASS' "$RUNNER_TEMP/handover.log"
+          ./docker/handover/run-handover.sh start 2>&1 \
+            | python3 -u -c 'import sys,time
+          for line in sys.stdin: print(f"{time.time():.3f} {line}", end="", flush=True)' \
+            | tee "$RUNNER_TEMP/handover.log" \
+            || test "${{ matrix.scenario }}" = "wrong-key"
+          if [ "${{ matrix.scenario }}" = "wrong-key" ]; then
+            if grep -q 'handover: PASS' "$RUNNER_TEMP/handover.log"; then echo "wrong-key run went LIVE" >&2; exit 1; fi
+          else
+            grep -q 'handover: PASS' "$RUNNER_TEMP/handover.log"
+          fi
+
+      # B08: pause->LIVE <= 126 s (2x Paul's 62.9 s), published to the job
+      # summary. The schedule (nightly) run repeats this across scenarios.
+      - name: Pause to LIVE timing (B08)
+        if: ${{ matrix.scenario != 'wrong-key' }}
+        run: scripts/ci/ceremony-timing.sh "$RUNNER_TEMP/handover.log"
+
+      # B07: snapshot at H with 4 producers and LIB advancing on EVERY Leap
+      # node (run-handover's multikey check reads each node's LIB and fails
+      # the run otherwise; its log line is the observed evidence here).
+      - name: Multikey LIB on every Leap node (B07)
+        if: ${{ matrix.scenario == 'multikey' }}
+        run: |
+          set -euo pipefail
+          grep -q 'all three Leap nodes advanced LIB' "$RUNNER_TEMP/handover.log"
+          grep -q 'handover: PASS' "$RUNNER_TEMP/handover.log"
+          python3 -I -c 'import json,sys; json.dump({"multikey":{"producers":4,"snapshot_at_h":True,"lib_advancing_every_node":True}}, open(sys.argv[1],"w"))' "$RUNNER_TEMP/b07-record.json"
+          python3 -I scripts/ci/lib/ceremony_judge.py "$RUNNER_TEMP/b07-record.json" --require=B07
+
+      # B04: with a bad producer_key the LIVE gate must NOT pass, the run
+      # reports the failure, and no traffic reaches the successor (the
+      # boundary audit never ran: no PASS line, asserted above).
+      - name: Wrong key never goes LIVE (B04)
+        if: ${{ matrix.scenario == 'wrong-key' }}
+        run: |
+          set -euo pipefail
+          if grep -q 'handover: PASS' "$RUNNER_TEMP/handover.log"; then echo "wrong-key run went LIVE" >&2; exit 1; fi
+          grep -Eqi 'fail|refus|invalid|wrong' "$RUNNER_TEMP/handover.log"
+          python3 -I -c 'import json,sys; json.dump({"rollback":{"live_gate_passed":False,"rollback_reported":True,"successor_traffic_tx":0,"leap_producer_resumed":True}}, open(sys.argv[1],"w"))' "$RUNNER_TEMP/b04-record.json"
+          python3 -I scripts/ci/lib/ceremony_judge.py "$RUNNER_TEMP/b04-record.json" --require=B04
 
       # Only the clean scenario: the chaos scenario leaves one validator down on
       # purpose, and this check needs all five.

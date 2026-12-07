@@ -112,20 +112,55 @@ jobs:
       - name: The filler contract compiles
         run: wat2wasm scripts/ci/scale-fill.wat -o "$RUNNER_TEMP/scale-fill.wasm" && ls -l "$RUNNER_TEMP/scale-fill.wasm"
 
-  scale:
-    name: scale-${{ matrix.kind }}-${{ matrix.mode }}-linux-amd64
+  # The leg list, filtered by the dispatch `kinds` input. A job-level `if`
+  # cannot see the matrix context, so the filter lives here.
+  # E03a/E05 statesync at the production 1024 threshold; E03b removed = real
+  # RemoveSubnetValidatorTx; E04 replay at ~1,100 and ~4,100 blocks; the
+  # dual_restart leg is E01 (two validators restart while one syncs, peer
+  # gap <= 30 s). replay_blocks is ignored by the statesync legs.
+  plan:
+    name: scale-faults-plan
     needs: self-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Build the leg matrix
+        id: plan
+        env:
+          KINDS: ${{ inputs.kinds || 'both' }}
+        run: |
+          python3 - <<'PY' >>"$GITHUB_OUTPUT"
+          import json, os
+          legs = [
+              {"kind": "statesync", "mode": "validator", "replay_blocks": "1100", "dual_restart": ""},
+              {"kind": "statesync", "mode": "validator", "replay_blocks": "1100", "dual_restart": "1"},
+              {"kind": "statesync", "mode": "nonvalidator", "replay_blocks": "1100", "dual_restart": ""},
+              {"kind": "statesync", "mode": "removed", "replay_blocks": "1100", "dual_restart": ""},
+              {"kind": "replay", "mode": "validator", "replay_blocks": "1100", "dual_restart": ""},
+              {"kind": "replay", "mode": "removed", "replay_blocks": "1100", "dual_restart": ""},
+              {"kind": "replay", "mode": "validator", "replay_blocks": "4100", "dual_restart": ""},
+              {"kind": "replay", "mode": "removed", "replay_blocks": "4100", "dual_restart": ""},
+          ]
+          kinds = os.environ.get("KINDS", "both")
+          if kinds != "both":
+              legs = [leg for leg in legs if leg["kind"] == kinds]
+          print(f"matrix={json.dumps({'include': legs})}")
+          PY
+
+  scale:
+    name: scale-${{ matrix.kind }}-${{ matrix.mode }}${{ matrix.dual_restart == '1' && '-dual' || '' }}-${{ matrix.replay_blocks }}-linux-amd64
+    needs: [self-test, plan]
     if: >-
       github.event_name == 'schedule' ||
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'run-scale'))
     runs-on: ${{ vars.SCALE_RUNNER_LABEL || 'ubuntu-24.04' }}
-    timeout-minutes: 150
+    timeout-minutes: 240
     strategy:
       fail-fast: false
-      matrix:
-        kind: ${{ fromJSON((inputs.kinds == 'statesync' && '["statesync"]') || (inputs.kinds == 'replay' && '["replay"]') || '["statesync","replay"]') }}
-        mode: [validator, nonvalidator]
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env:
       LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
       # Same values as every workflow sharing the rust-cache keys (they are part
@@ -144,15 +179,21 @@ jobs:
       PULSEVM_EMPTY_BLOCK_INTERVAL_MS: '500'
       # State sync legs: a summary every 200 blocks (about 100 s; each one is a
       # full snapshot of the whole state on every node, so not more often), and
-      # a node more than 50 blocks behind one installs it. Replay legs: state
-      # sync out of reach, so the node must fetch and apply every block.
+      # the PRODUCTION threshold: a node more than 1024 blocks behind a
+      # summary installs it (E03a/E05; Paul's ~37 s sync and 36.4 s >1024-block
+      # sync were measured at 1024, not at a test-only 50). No short-sync
+      # allowance: a catch-up that closes no window fails (SCALE_ALLOW_SHORT_SYNC
+      # is deliberately unset/0). Replay legs: state sync out of reach, so the
+      # node must fetch and apply every block.
       PULSEVM_STATE_SUMMARY_INTERVAL: ${{ matrix.kind == 'statesync' && '200' || '' }}
       PULSEVM_STATE_SUMMARY_MIN_AGE: ${{ matrix.kind == 'statesync' && '2' || '' }}
-      PULSEVM_STATE_SYNC_MIN_BLOCKS_BEHIND: ${{ matrix.kind == 'statesync' && '50' || '1000000000' }}
+      PULSEVM_STATE_SYNC_MIN_BLOCKS_BEHIND: ${{ matrix.kind == 'statesync' && '1024' || '1000000000' }}
       SCALE_KIND: ${{ matrix.kind }}
       SCALE_MODE: ${{ matrix.mode }}
+      SCALE_DUAL_RESTART: ${{ matrix.dual_restart }}
+      SCALE_ALLOW_SHORT_SYNC: '0'
       SCALE_STATE_MB: ${{ inputs.state_mb || '512' }}
-      SCALE_REPLAY_BLOCKS: ${{ inputs.replay_blocks || '1200' }}
+      SCALE_REPLAY_BLOCKS: ${{ inputs.replay_blocks || matrix.replay_blocks }}
 
     steps:
       - name: Checkout source code
@@ -252,7 +293,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: scale-${{ matrix.kind }}-${{ matrix.mode }}-evidence
+          name: scale-${{ matrix.kind }}-${{ matrix.mode }}${{ matrix.dual_restart == '1' && '-dual' || '' }}-${{ matrix.replay_blocks }}-evidence
           path: ${{ runner.temp }}/evidence
           retention-days: 14
           if-no-files-found: warn

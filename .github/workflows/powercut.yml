@@ -1,0 +1,213 @@
+name: Power cut
+
+# D10 durability, in two legs (scripts/ci/powercut-replay.sh):
+#   kill9      SIGKILL a validator mid-write, repeatedly; 0 acknowledged
+#              transactions lost and 0 refusals to start. Always runs.
+#   cutpoint   the true cut-point replay Paul measured: record 200 accepted
+#              blocks on a dm-log-writes device (LazyFS fallback), replay
+#              every flush/FUA mark plus random cuts, 0 refusals across all
+#              images (Paul: 0 of 230 on pebbledb). The script probes for a
+#              backend FIRST; with neither dm-log-writes nor LazyFS usable
+#              it prints POWERCUT-CUTPOINT: BLOCKED with the missing
+#              prerequisites and exits 43 -- never a pass. Hosted
+#              ubuntu-24.04 runners provide neither backend today, so the
+#              cutpoint job is workflow_dispatch-only: dispatch it on a
+#              runner that has dm_log_writes + the xfstests log-writes
+#              binary, or LazyFS. A dispatched run without a backend fails
+#              loudly on BLOCKED. A real power cut stays a manual check
+#              (matrix G06).
+#
+# When it runs: weekly + workflow_dispatch for the live legs; pull requests
+# touching these files run only the self-test job. No new Actions-cache
+# entries: the build restores the shared "release" rust cache read-only.
+
+on:
+  schedule:
+    - cron: '17 5 * * 6'
+  workflow_dispatch:
+    inputs:
+      cutpoint_backend:
+        description: True cut-point backend to probe for
+        type: choice
+        options: [auto, dm, lazyfs]
+        default: auto
+      random_cuts:
+        description: Random cut points to replay per recording
+        default: '25'
+  pull_request:
+    paths:
+      - scripts/ci/powercut-replay.sh
+      - scripts/ci/lib/durability_judge.py
+      - .github/workflows/powercut.yml
+  push:
+    paths:
+      - scripts/ci/powercut-replay.sh
+      - scripts/ci/lib/durability_judge.py
+      - .github/workflows/powercut.yml
+
+env:
+  METALGO_VERSION: v1.14.2-tahoe
+  RUNNER_COMMIT: 869d8a0cd62dac3a0fd1c503a36bdd6dfabda025
+  GO_VERSION: '1.26.10'
+
+permissions:
+  contents: read
+
+jobs:
+  self-test:
+    name: powercut-self-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Judging logic goes red on regressions
+        run: |
+          bash -n scripts/ci/powercut-replay.sh
+          shellcheck -x -S warning scripts/ci/powercut-replay.sh
+          python3 -I -m py_compile scripts/ci/lib/durability_judge.py
+          scripts/ci/powercut-replay.sh --self-test
+
+  build:
+    name: powercut-build
+    needs: self-test
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - name: Configure LLVM APT repository
+        run: wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key|sudo apt-key add - && sudo echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y gcc-13 cmake zlib1g-dev pkg-config llvm-22-dev libpolly-22-dev python3 jq
+      - name: Checkout source code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Free disk space if needed
+        run: bash .github/scripts/ensure-disk-space.sh 25
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - name: Install Protobuf (protoc)
+        uses: ./.github/actions/setup-protoc
+        with:
+          version: '27.1'
+      - name: Cache cargo registry and dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release
+          save-if: false
+      - name: MetalGo and the patched metal-network-runner
+        uses: ./.github/actions/metal-binaries
+        with:
+          metalgo-version: ${{ env.METALGO_VERSION }}
+          runner-commit: ${{ env.RUNNER_COMMIT }}
+          runner-patches: docker/handover/patches/metal-network-runner-startup-timeout.patch
+          go-version: ${{ env.GO_VERSION }}
+      - name: Build the current plugin and the transaction tool
+        run: |
+          cargo build --locked --release -p pulsevm
+          cargo build --locked --release -p pulsevm_core --example make_probe_tx
+      - name: Package binaries
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          cp target/release/pulsevm target/release/examples/make_probe_tx \
+             metalgo/build/metalgo metal-network-runner/bin/metal-network-runner "$RUNNER_TEMP/bin/"
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/powercut-binaries.tgz" bin
+      - name: Upload binaries
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: powercut-binaries
+          path: ${{ runner.temp }}/powercut-binaries.tgz
+          retention-days: 3
+
+  kill9:
+    name: powercut-kill9
+    needs: [self-test, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: powercut-binaries
+          path: ${{ runner.temp }}/dl
+      - name: Unpack binaries
+        run: tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/dl/powercut-binaries.tgz"
+      - name: Kill -9 a validator mid-write and judge every recovery
+        env:
+          METALGO_EXEC_PATH: ${{ runner.temp }}/bin/metalgo
+          METAL_NETWORK_RUNNER_PATH: ${{ runner.temp }}/bin/metal-network-runner
+          PULSEVM_PLUGIN_BIN: ${{ runner.temp }}/bin/pulsevm
+          PULSEVM_PROBE_BIN: ${{ runner.temp }}/bin/make_probe_tx
+          COMPAT_WORK_DIR: ${{ runner.temp }}/work
+          POWERCUT_CYCLES: '5'
+        run: |
+          set -o pipefail
+          scripts/ci/powercut-replay.sh 2>&1 | tee "$RUNNER_TEMP/powercut.log"
+          grep -q '^powercut: PASS' "$RUNNER_TEMP/powercut.log"
+      - name: Upload the evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: powercut-kill9-evidence
+          path: |
+            ${{ runner.temp }}/powercut.log
+            ${{ runner.temp }}/work/evidence
+          retention-days: 14
+          if-no-files-found: warn
+
+  cutpoint:
+    name: powercut-cutpoint
+    if: github.event_name == 'workflow_dispatch'
+    needs: [self-test, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Download binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: powercut-binaries
+          path: ${{ runner.temp }}/dl
+      - name: Unpack binaries
+        run: tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/dl/powercut-binaries.tgz"
+      - name: Try to make a cut-point backend available
+        run: |
+          sudo modprobe dm_log_writes 2>/dev/null || true
+          dmsetup targets 2>/dev/null | grep -E '^log-writes' || echo "no dm log-writes target on this runner kernel"
+          command -v log-writes || echo "no xfstests log-writes binary on PATH (set POWERCUT_LOG_WRITES_BIN)"
+          command -v lazyfs || echo "no lazyfs binary on PATH (set POWERCUT_LAZYFS_BIN)"
+      - name: Record 200 accepted blocks and replay every cut point
+        env:
+          METALGO_EXEC_PATH: ${{ runner.temp }}/bin/metalgo
+          METAL_NETWORK_RUNNER_PATH: ${{ runner.temp }}/bin/metal-network-runner
+          PULSEVM_PLUGIN_BIN: ${{ runner.temp }}/bin/pulsevm
+          PULSEVM_PROBE_BIN: ${{ runner.temp }}/bin/make_probe_tx
+          COMPAT_WORK_DIR: ${{ runner.temp }}/work
+          POWERCUT_BACKEND: ${{ inputs.cutpoint_backend || 'auto' }}
+          POWERCUT_RANDOM_CUTS: ${{ inputs.random_cuts || '25' }}
+        run: |
+          set -o pipefail
+          backend_arg=""
+          [[ "$POWERCUT_BACKEND" == "auto" ]] || backend_arg="$POWERCUT_BACKEND"
+          # Word-splitting backend_arg is intended: empty means probe both.
+          # shellcheck disable=SC2086
+          scripts/ci/powercut-replay.sh --cutpoint $backend_arg 2>&1 | tee "$RUNNER_TEMP/cutpoint.log"
+      - name: Upload the evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: powercut-cutpoint-evidence
+          path: |
+            ${{ runner.temp }}/cutpoint.log
+            ${{ runner.temp }}/work/evidence
+          retention-days: 14
+          if-no-files-found: warn

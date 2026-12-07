@@ -112,8 +112,32 @@ cluster_boot() { # $1=plugin binary
     if [[ -n "${PULSEVM_LOG_LEVEL:-}" ]]; then
         chain_config="$(jq -c --arg l "$PULSEVM_LOG_LEVEL" '. + {log_level: $l}' <<<"$chain_config")"
     fi
-    specs="$(jq -cn --arg genesis "$WORK/genesis.json" --arg cc "$chain_config" \
-        '[{vm_name: "pulsevm", genesis: $genesis, chain_config: $cc}]')"
+    if [[ "${COMPAT_MIXED_HEARTBEAT:-0}" == 1 || "${COMPAT_HISTORY_NODE:-0}" == 1 ]]; then
+        # metal-network-runner expects per-node VM config objects keyed by its
+        # stable node names. The mixed heartbeat profile makes node1 fast; the
+        # history-provider profile keeps node5 on the default cadence but never
+        # gives it a producer key or permission to build.
+        local per_node="$WORK/per-node-chain-config.json" default_config history_config
+        default_config="$(jq -c 'del(.empty_block_interval_ms)' <<<"$chain_config")"
+        history_config="$(jq -c '. + {block_production_enabled:false, producer_key:null, state_sync_enabled:false, state_history_enabled:true, history_provider:true}' <<<"$default_config")"
+        if [[ "${COMPAT_MIXED_HEARTBEAT:-0}" == 1 ]]; then
+            if [[ "${COMPAT_HISTORY_NODE:-0}" == 1 ]]; then
+                jq -cn --argjson base "$default_config" --argjson fast "$chain_config" --argjson history "$history_config" \
+                    '{node1:$fast,node2:$base,node3:$base,node4:$base,node5:$history}' >"$per_node"
+            else
+                jq -cn --argjson base "$default_config" --argjson fast "$chain_config" \
+                    '{node1:$fast,node2:$base,node3:$base,node4:$base,node5:$base}' >"$per_node"
+            fi
+        elif [[ "${COMPAT_HISTORY_NODE:-0}" == 1 ]]; then
+            jq -cn --argjson base "$default_config" --argjson history "$history_config" \
+                '{node1:$base,node2:$base,node3:$base,node4:$base,node5:$history}' >"$per_node"
+        fi
+        specs="$(jq -cn --arg genesis "$WORK/genesis.json" --arg per_node "$per_node" \
+            '[{vm_name: "pulsevm", genesis: $genesis, per_node_chain_config: $per_node}]')"
+    else
+        specs="$(jq -cn --arg genesis "$WORK/genesis.json" --arg cc "$chain_config" \
+            '[{vm_name: "pulsevm", genesis: $genesis, chain_config: $cc}]')"
+    fi
 
     start_help="$("$RUNNER_BIN" control start --help 2>&1 || true)"
     if grep -q -- '--metalgo-path' <<<"$start_help"; then node_flag="--metalgo-path"

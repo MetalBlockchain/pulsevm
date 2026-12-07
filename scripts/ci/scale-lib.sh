@@ -115,7 +115,11 @@ scale_verdict() {
   local max_gap_s="$7" slack_s="$8" recovered="$9" allow_short="${10}"
   local ok=0 bound_ms bound_why
   case "$kind" in statesync|replay) ;; *) echo "verdict: unknown kind '$kind'"; return 1 ;; esac
-  case "$mode" in validator|nonvalidator) ;; *) echo "verdict: unknown mode '$mode'"; return 1 ;; esac
+  # `removed` is the real operator procedure (RemoveSubnetValidatorTx, then
+  # catch up holding no stake): judged exactly like `nonvalidator` (zero
+  # empty windows, Paul E03b: two syncs and a 233 s replay, 0 empty), but
+  # named separately so a table never confuses it with the emulation.
+  case "$mode" in validator|nonvalidator|removed) ;; *) echo "verdict: unknown mode '$mode'"; return 1 ;; esac
 
   if [[ "$judged" -lt 1 ]]; then
     echo "verdict: the catch-up closed NO window, so nothing was judged"
@@ -140,12 +144,12 @@ scale_verdict() {
     echo "verdict: longest peer gap ${gap_ms} ms, within ${bound_ms} ms ($bound_why)"
   fi
 
-  if [[ "$mode" == nonvalidator ]]; then
+  if [[ "$mode" == nonvalidator || "$mode" == removed ]]; then
     if [[ "$empty" -gt 0 ]]; then
-      echo "verdict: FAIL $empty of $judged window(s) empty while a NON-validator caught up; a node with no stake is never polled, so this must be zero"
+      echo "verdict: FAIL $empty of $judged window(s) empty while a stake-less node ($mode) caught up; a node with no stake is never polled, so this must be zero"
       ok=1
     else
-      echo "verdict: no empty window in $judged while a non-validator caught up"
+      echo "verdict: no empty window in $judged while a stake-less node ($mode) caught up"
     fi
   else
     if [[ "$empty" -gt 0 ]]; then
@@ -305,6 +309,10 @@ scale_self_test() {
   verdict "validator replay with an explicit 30 s cap fails"   1 replay    validator    7 7  77000 77000 30 30 1 0
   verdict "non-validator replay with no empty window passes"   0 replay    nonvalidator 23 0 600  233000 30 30 1 0
   verdict "non-validator replay with an empty window fails"    1 replay    nonvalidator 23 1 4000 233000 30 30 1 0
+  verdict "removed sync with no empty window passes (E03b)"    0 statesync removed      4 0  500   12000 30 30 1 0
+  verdict "removed sync with ONE empty window fails (E03b)"    1 statesync removed      4 1  3500  12000 30 30 1 0
+  verdict "removed ~4100-block replay, 0 empty, passes (E04)"  0 replay    removed      40 0 600  271000 30 30 1 0
+  verdict "dual-restart peer gap of 31 s fails E01's 30 s bound" 1 statesync validator  4 2 31000 12000 30 30 1 0
   verdict "an unknown mode is refused"                         1 replay    observer     3 0  0     9000  30 30 1 0
 
   same "state a 10 s window needs at the rehearsal's rate (2 GB in 37 s)" "$(scale_needed_mb 2147483648 37000 10)" 553

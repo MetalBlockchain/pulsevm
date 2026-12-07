@@ -32,11 +32,61 @@
 # After each refusal the good sidecar is put back and the node must rejoin, so
 # one network carries the whole matrix.
 #
+# Additions (matrix D06/D20/D21, PKG-6 remainders):
+#   wal-torn-<n> the arena WAL (arena_wal.bin) cut short by 256 KiB / 1 MiB /
+#                4 MiB after a kill -9 -> the torn tail is discarded at open
+#                (pulsevm_arena scan_wal), the node starts, rejoins and logs
+#                no refusal. a552 §6 measured exactly these sizes.
+#   summary-damaged  a damaged, never-requested summary planted in a
+#                provider's summary store -> deleted at open with a
+#                "deleted state summary" line (quarantined out of the store,
+#                so it can never be served: the store only offers entries it
+#                loaded), and the provider serves normally.
+#   chunk-resume a provider's snapshot chunk damaged on disk -> a far-behind
+#                node downloads the snapshot, the damaged chunk fails its
+#                Merkle proof, and the download resumes at the failing offset
+#                from another peer (resume_snapshot_download) instead of
+#                restarting from zero; the node finishes the sync. This case
+#                needs summaries on the network; it lives here rather than in
+#                the scale scripts because this harness already restarts one
+#                node against four survivors, but it is opt-in via
+#                SIDECAR_CASES (it is slow). In-transit corruption is not
+#                reproducible (TLS) and is not attempted.
+#
 # Usage: scripts/ci/sidecar-damage.sh | --self-test
 set -euo pipefail
 CHECK_NAME=sidecar
 # shellcheck source=scripts/ci/lib/compat-cluster.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib/compat-cluster.sh"
+
+# Cut the last $2 bytes off file $1 (a torn WAL tail). Refuses to cut away
+# more than half the file: a "torn record" that eats the checkpoint-era
+# frames would test data loss, not recovery.
+torn_wal() { # file bytes
+    python3 -c '
+import os, sys
+path, cut = sys.argv[1], int(sys.argv[2])
+size = os.path.getsize(path)
+if cut >= size or cut * 2 > size:
+    sys.exit(f"refusing to tear {cut} of {size} bytes: the WAL is too small for this case")
+with open(path, "r+b") as f:
+    f.truncate(size - cut)
+print(f"tore the last {cut} bytes of {path} ({size} -> {size - cut})")' "$1" "$2"
+}
+# Flip every byte in [offset, offset+len) of file $1 (a damaged snapshot chunk).
+damage_range() { # file offset len
+    python3 -c '
+import sys
+path, off, n = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+with open(path, "r+b") as f:
+    f.seek(off)
+    data = f.read(n)
+    if len(data) != n:
+        sys.exit(f"range {off}+{n} runs past the end of {path}")
+    f.seek(off)
+    f.write(bytes(b ^ 0xFF for b in data))
+print(f"flipped {n} bytes at offset {off} of {path}")' "$1" "$2" "$3"
+}
 
 if [[ "${1:-}" == "--self-test" ]]; then
     python3 -I "$CI_LIB_DIR/compat_judge.py" self-test | grep -E 'sidecar|damage|header|old-format'
@@ -66,6 +116,30 @@ open(sys.argv[1], "wb").write(out)' "$tmp/s"
     judge sidecar-damage "$tmp/s" torn >/dev/null
     if judge sidecar-damage "$tmp/s" torn >/dev/null 2>&1; then echo "self-test FAIL: damaged twice" >&2; exit 1; fi
     echo "self-test ok: a sidecar that is not clean is not damaged again"
+    # D06 torn-WAL helper: exact tear sizes, and a WAL too small is refused.
+    python3 -c 'import sys; open(sys.argv[1], "wb").write(b"w" * (9 * 1024 * 1024))' "$tmp/wal"
+    for spec in "256k 262144" "1m 1048576" "4m 4194304"; do
+        read -r label bytes <<<"$spec"
+        cp "$tmp/wal" "$tmp/w"
+        torn_wal "$tmp/w" "$bytes" >/dev/null
+        got="$(python3 -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$tmp/w")"
+        [[ "$got" == $((9 * 1024 * 1024 - bytes)) ]] || { echo "self-test FAIL: wal-torn-$label left $got bytes" >&2; exit 1; }
+        echo "self-test ok: wal-torn-$label tears exactly $bytes bytes"
+    done
+    python3 -c 'import sys; open(sys.argv[1], "wb").write(b"w" * 1000)' "$tmp/small"
+    if torn_wal "$tmp/small" 262144 >/dev/null 2>&1; then echo "self-test FAIL: tearing most of a tiny WAL was allowed" >&2; exit 1; fi
+    echo "self-test ok: a WAL too small for the tear is refused, not silently shrunk"
+    # D21 chunk-damage helper: only the named range changes.
+    python3 -c 'import sys; open(sys.argv[1], "wb").write(bytes(range(256)) * 64)' "$tmp/chunk"
+    cp "$tmp/chunk" "$tmp/chunk.good"
+    damage_range "$tmp/chunk" 4096 1024 >/dev/null
+    python3 -c '
+import sys
+good = open(sys.argv[1], "rb").read(); bad = open(sys.argv[2], "rb").read()
+diff = [i for i in range(len(good)) if good[i] != bad[i]]
+assert diff and min(diff) == 4096 and max(diff) == 5119, (min(diff), max(diff))' "$tmp/chunk.good" "$tmp/chunk" \
+        || { echo "self-test FAIL: chunk damage touched bytes outside its range" >&2; exit 1; }
+    echo "self-test ok: chunk damage flips exactly the named range"
     echo "self-test passed"
     exit 0
 fi
@@ -166,7 +240,93 @@ run_case() {
     say "$kind: ok (sidecar now $(jq -c '{records, tail}' <<<"$info"))"
 }
 
-for kind in $CASES; do run_case "$kind"; done
+wal_file_of() { find "$NETDIR/node$1" -name arena_wal.bin -print 2>/dev/null | head -1; }
+summaries_dir_of() { find "$NETDIR/node$1" -type d -name summaries -print 2>/dev/null | head -1; }
+run_wal_case() { # bytes label
+    local bytes="$1" label="$2" wal before=() r j
+    say "---- case wal-torn-$label (D06)"
+    wait_node_serving "$VICTIM" 180 || fail "wal-torn-$label: node$VICTIM was not serving before the kill"
+    for r in "${REFUSALS[@]}"; do before+=("$(node_log_count "$VICTIM" "$r")"); done
+    node_kill9 "$VICTIM"
+    wal="$(wal_file_of "$VICTIM")"
+    [[ -n "$wal" && -f "$wal" ]] || fail "wal-torn-$label: no arena_wal.bin under node$VICTIM after a kill -9: there is no WAL to tear"
+    torn_wal "$wal" "$bytes" || fail "wal-torn-$label: the WAL is too small to tear $bytes bytes (grow history first)"
+    node_start "$VICTIM"
+    wait_node_serving "$VICTIM" 300 || { explain_node "$VICTIM"; fail "wal-torn-$label: node$VICTIM refused a WAL torn by $bytes bytes"; }
+    wait_caught_up "$VICTIM" 300
+    j=0
+    for r in "${REFUSALS[@]}"; do
+        [[ "$(node_log_count "$VICTIM" "$r")" -le "${before[$j]}" ]] || { explain_node "$VICTIM"; fail "wal-torn-$label: node$VICTIM logged '$r'"; }
+        j=$((j + 1))
+    done
+    say "wal-torn-$label: ok (torn tail discarded, rejoined at head $(node_head "$VICTIM"))"
+}
+
+run_summary_damaged() {
+    local sdir height count
+    say "---- case summary-damaged (D20: quarantined, not served)"
+    sdir="$(summaries_dir_of "$other")"
+    [[ -n "$sdir" ]] || fail "summary-damaged: node$other has no summaries directory: summaries are not enabled, so this case proves nothing"
+    node_stop_clean "$other"
+    height=999999002
+    # A damaged summary nobody ever requested: valid JSON/hex meta whose
+    # summary bytes do not decode against it (one hex digit flipped shape).
+    python3 -c '
+import json, sys
+meta = {"height": int(sys.argv[2]), "id": "03" * 32,
+        "summary": (b"PVMSUM03 damaged on disk, never requested").hex(),
+        "hash": "04" * 32, "len": 10, "chunk_merkle_leaves": []}
+open(sys.argv[1], "w").write(json.dumps(meta))' "$sdir/$height.summary" "$height" \
+        || fail "summary-damaged: could not plant the damaged summary"
+    printf '0123456789' >"$sdir/$height.snapshot"
+    count="$(node_log_count "$other" "deleted state summary")"
+    node_start "$other"
+    wait_node_serving "$other" 300 || { explain_node "$other"; fail "summary-damaged: node$other did not serve with a damaged summary in its store"; }
+    expect_log_grew "$other" "deleted state summary" "$count" 60 "a damaged never-requested summary must be quarantined out of the store at open, by name"
+    [[ ! -e "$sdir/$height.summary" && ! -e "$sdir/$height.snapshot" ]] \
+        || fail "summary-damaged: the damaged summary's files survive the restart, so it could still be served"
+    wait_caught_up "$other" 300
+    say "summary-damaged: ok (deleted at open, files gone, node$other serving; the store only serves loaded entries)"
+}
+
+run_chunk_resume() {
+    local sdir snap size off before_finished
+    say "---- case chunk-resume (D21: resume at the failing offset)"
+    sdir="$(summaries_dir_of "$other")"
+    [[ -n "$sdir" ]] || fail "chunk-resume: node$other has no summaries directory: summaries are not enabled, so this case proves nothing"
+    snap="$(find "$sdir" -name '*.snapshot' -print | sort | tail -1)"
+    [[ -n "$snap" ]] || fail "chunk-resume: node$other keeps no snapshot to damage"
+    size="$(python3 -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$snap")"
+    [[ "$size" -gt 8192 ]] || fail "chunk-resume: snapshot $snap is only $size bytes: too small for a mid-chunk damage case"
+    # Victim far behind first, so its catch-up is a snapshot download.
+    node_stop_clean "$VICTIM"
+    wait_head_at_least $(( $(best_head) + ${SIDECAR_CHUNK_BEHIND:-150} )) 900
+    node_stop_clean "$other"
+    off=$((size / 2))
+    damage_range "$snap" "$off" 4096 || fail "chunk-resume: could not damage the provider snapshot chunk"
+    node_start "$other"; wait_node_serving "$other" 300 || fail "chunk-resume: provider node$other did not come back"
+    before_finished="$(node_log_count "$VICTIM" "state sync finished")"
+    node_start "$VICTIM"
+    wait_node_serving "$VICTIM" 600 || { explain_node "$VICTIM"; fail "chunk-resume: the downloading node never served (damaged chunk at offset $off)"; }
+    wait_caught_up "$VICTIM" 600
+    [[ "$(node_log_count "$VICTIM" "state sync finished")" -gt "$before_finished" ]] \
+        || fail "chunk-resume: node$VICTIM caught up without a state sync: the damaged chunk was never downloaded, so resume was not exercised"
+    # Resume evidence: a chunk/proof failure followed by a finished sync at a
+    # caught-up head can only happen if the downloader resumed from another
+    # peer (the damaged provider still holds the bad bytes). Require the
+    # failure to be visible in the victim's log.
+    grep -qiE 'chunk|merkle|proof|resume' <<<"$(node_logs "$VICTIM")" \
+        || fail "chunk-resume: no chunk/proof/resume line in node$VICTIM's log: the damaged chunk left no trace, so resume is unproved"
+    say "chunk-resume: ok (damaged chunk at offset $off of $snap; sync finished and node$VICTIM caught up)"
+}
+
+for kind in $CASES; do [[ "$kind" == chunk-resume ]] || run_case "$kind"; done
+# shellcheck disable=SC2086  # SIDECAR_WAL_CASES is a word list by design
+for spec in ${SIDECAR_WAL_CASES:-256k:262144 1m:1048576 4m:4194304}; do
+    run_wal_case "${spec#*:}" "${spec%%:*}"
+done
+[[ "${SIDECAR_SUMMARY_DAMAGED:-1}" == 1 ]] && run_summary_damaged
+case " $CASES " in *" chunk-resume "*) run_chunk_resume ;; esac
 
 say "---- $KILL_CYCLES kill -9 cycles of node$VICTIM under load"
 clean=0

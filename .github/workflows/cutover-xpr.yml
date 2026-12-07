@@ -1,0 +1,198 @@
+name: Cutover XPR fixture
+
+# The cutover rehearsal against the XPR-shaped fixture: the Leap chain
+# carries the real pinned system/token/msig/proton contracts, real stake
+# and votes, float64/long-double index rows, a pending deferred
+# transaction, R1/WebAuthn permissions and a pre-cut multisig
+# (scripts/ci/xpr-fixture/populate.sh), and the export runs through the
+# sidecar-capable Leap image so the SHiP-omitted state is carried and the
+# post-checkpoint 19-table gate can judge it. The deferred transaction
+# expires on every leg; a nightly-only second leg executes it instead.
+#
+# The sidecar image is published by leap-sidecar-image.yml, keyed by the
+# plugin source sha; this workflow computes the same key and pulls it. If
+# the plugin source changed without a publish, the pull fails loudly.
+
+on:
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'docker/handover/**'
+      - 'scripts/run-local.sh'
+      - 'scripts/verify-five-node-replay.sh'
+      - 'contracts/cutover/**'
+      - 'tools/xpr-chainbase-export/localnet/**'
+      - 'scripts/ci/**'
+      - 'crates/pulsevm/**'
+      - 'crates/pulsevm_core/**'
+      - 'crates/pulsevm_database/**'
+      - 'crates/pulsevm_chaindb/**'
+      - 'crates/pulsevm_arena/**'
+      - 'crates/pulsevm_chain_types/**'
+      - 'Cargo.lock'
+      - '.github/workflows/cutover-xpr.yml'
+  schedule:
+    - cron: '23 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: cutover-xpr-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  METALGO_VERSION: v1.14.2-tahoe
+  # Same pins as cutover-e2e.yml; see its comments.
+  RUNNER_COMMIT: 869d8a0cd62dac3a0fd1c503a36bdd6dfabda025
+  GO_VERSION: '1.26.10'
+  # The pinned Leap revision export.sh and the sidecar installer demand.
+  LEAP_REVISION: d133c6413ce8ce2e96096a0513ec25b4a8dbe837
+
+jobs:
+  cutover-xpr:
+    name: cutover-xpr-${{ matrix.deferred_mode }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        deferred_mode: ${{ fromJSON(github.event_name == 'schedule' && '["expire","execute"]' || '["expire"]') }}
+    env:
+      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
+      # Same values as every workflow sharing the rust-cache keys.
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      XPR_NODEOS_IMAGE: pulsevm-leap:5.0.3-amd64
+      XPR_PLATFORM: linux/amd64
+      TERMINAL_HEIGHT: '150'
+      HANDOVER_WORK_DIR: /tmp/pulsevm-handover
+      HANDOVER_FIXTURE: xpr
+      HANDOVER_SIDECAR: '1'
+      PULSEVM_DEFERRED_MODE: ${{ matrix.deferred_mode }}
+      PULSEVM_SIGNING_CHAIN_ID: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+      PULSEVM_LOG_LEVEL: debug
+      PULSEVM_STATE_ROOT_LOG_EVERY: '1'
+
+    steps:
+
+      - name: Configure LLVM APT repository
+        run: wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key|sudo apt-key add - && sudo echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y gcc-13 cmake zlib1g-dev pkg-config llvm-22-dev libpolly-22-dev python3 jq lsof curl wabt
+
+      - name: Checkout source code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # export.sh's preflight validates the Leap checkout the sidecar image
+      # was built from (pinned revision, plugin installed). No build here:
+      # the checkout is evidence for the preflight, the image does the work.
+      - name: Checkout the pinned Leap source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: AntelopeIO/leap
+          ref: ${{ env.LEAP_REVISION }}
+          path: antelope-leap
+
+      - name: Install the sidecar plugin source
+        run: tools/xpr-chainbase-export/install-deferred-sidecar-plugin.sh --xpr-core antelope-leap
+
+      - name: Set up Node for the SHiP follower
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.12.0'
+
+      - name: Install SHiP client dependencies
+        working-directory: scripts/ci/clients
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm audit --audit-level=high
+          node --check ship-follower.mjs
+
+      - name: Free disk space if needed
+        run: bash .github/scripts/ensure-disk-space.sh 40
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - name: Install Protobuf (protoc)
+        uses: ./.github/actions/setup-protoc
+        with:
+          version: '27.1'
+
+      - name: Cache cargo registry and dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release
+          save-if: ${{ matrix.deferred_mode == 'expire' }}
+
+      - name: Build the pinned Leap image
+        run: docker build -t "$XPR_NODEOS_IMAGE" -f tools/xpr-chainbase-export/localnet/Dockerfile.leap-amd64 tools/xpr-chainbase-export/localnet
+
+      - name: Pull the sidecar-capable Leap image
+        id: sidecar
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          key="$(find tools/xpr-chainbase-export/deferred-sidecar-plugin -type f -print0 \
+            | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/pulsevm-leap-sidecar:$key"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker pull "$image"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+      # The hook gates judge with release examples; build them up front so
+      # the hooks never fall back to a missing binary.
+      - name: Build the gate tools
+        run: |
+          cargo build --locked --release -p pulsevm_database \
+            --example xpr_19_table_compare --example xpr_state_fingerprint
+          cargo build --locked --release -p pulsevm_snapshot --example dump
+
+      - name: MetalGo and the patched metal-network-runner
+        uses: ./.github/actions/metal-binaries
+        with:
+          metalgo-version: ${{ env.METALGO_VERSION }}
+          runner-commit: ${{ env.RUNNER_COMMIT }}
+          runner-patches: docker/handover/patches/metal-network-runner-startup-timeout.patch
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Cutover, halt, import, boot and verify
+        env:
+          METALGO_EXEC_PATH: ${{ github.workspace }}/metalgo/build/metalgo
+          METAL_NETWORK_RUNNER_PATH: ${{ github.workspace }}/metal-network-runner/bin/metal-network-runner
+          XPR_SIDECAR_NODEOS_IMAGE: ${{ steps.sidecar.outputs.image }}
+          XPR_CORE_DIR: ${{ github.workspace }}/antelope-leap
+        run: |
+          set -o pipefail
+          ./docker/handover/run-handover.sh start 2>&1 | tee "$RUNNER_TEMP/handover.log"
+          grep -q '^handover: PASS' "$RUNNER_TEMP/handover.log"
+
+      - name: Collect logs
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/evidence"
+          cp "$RUNNER_TEMP"/*.log "$RUNNER_TEMP/evidence/" 2>/dev/null || true
+          find "$HANDOVER_WORK_DIR" -maxdepth 2 -name '*.log' -exec cp {} "$RUNNER_TEMP/evidence/" \; 2>/dev/null || true
+          find /tmp -maxdepth 4 -path '*node[1-5]/logs/*.log' -exec sh -c 'cp "$1" "$2/$(echo "$1" | tr / _)"' _ {} "$RUNNER_TEMP/evidence" \; 2>/dev/null || true
+          cp "$HANDOVER_WORK_DIR"/*.json "$RUNNER_TEMP/evidence/" 2>/dev/null || true
+          docker ps -a > "$RUNNER_TEMP/evidence/docker-ps.txt" 2>&1 || true
+
+      - name: Upload the evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cutover-xpr-${{ matrix.deferred_mode }}-evidence
+          path: ${{ runner.temp }}/evidence
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Stop the networks
+        if: always()
+        run: ./docker/handover/run-handover.sh stop || true

@@ -14,8 +14,11 @@ The result is a ratchet against expected_differences.json, not a pass/fail on pa
 a request fails the run when its class is worse than the one recorded there (a request
 that is not listed must be identical). Requests that got better are printed, and the
 run writes a proposed baseline so the file is tightened by a deliberate commit.
-Entries marked "provisional" were seeded from another chain than the one under test;
-they only warn until a baseline from a real run replaces them.
+Rig-scope entries gate (C28): a rig request moving to a worse class fails the run even
+while its entry is still marked "provisional" from the archived-report seed, and the
+total rig results in a failing class must stay within the committed baseline count
+(COMMITTED_RIG_UNEXPECTED below, cross-checked against the baseline file by
+self-test). Only non-rig provisional entries warn.
 
 Chain-specific values in the corpus are {{PLACEHOLDERS}} filled from the Leap node at
 run time (blocks, block ids, eosio's key). Failed-transaction bodies are packed at run
@@ -60,6 +63,10 @@ FAILING = {"error-shape-diff", "DIFF", "transport-error"}
 RANK = {"identical": 0, "equal-after-normalization": 1, "equal-on-retry": 1, "B-501-expected": 2,
         "B-partial-expected": 2, "allowed": 2, "unstable": 3, "error-shape-diff": 4, "DIFF": 5,
         "transport-error": 6}
+# C28 budget: rig-scope baseline entries in a failing class, as committed.
+# Update in the same commit that installs a regenerated baseline
+# (scripts/ci/regen-conformance-corpus.sh prints the new count).
+COMMITTED_RIG_UNEXPECTED = 147
 KNOWN_FIELDS = {"id", "method", "path", "headers", "body", "tags", "volatile", "live", "ignore", "unordered", "mask",
                 "note", "expect_b", "dynamic", "tx_template", "cors", "scope"}
 PLACEHOLDERS = {"A_HEAD", "BLOCK_RECENT", "BLOCK_RECENT_ID", "BLOCK_RECENT_ID_UPPER", "BLOCK_DEEP", "BLOCK_DEEP_ID",
@@ -684,7 +691,7 @@ def load_baseline(path):
     return doc
 
 
-def ratchet(results, baseline_requests, corpus_ids):
+def ratchet(results, baseline_requests, corpus_ids, budgets=None):
     out = {"regressed": [], "provisional": [], "improved": [], "moved": [],
            "stale": sorted(i for i in baseline_requests if i not in corpus_ids)}
     for r in results:
@@ -692,11 +699,23 @@ def ratchet(results, baseline_requests, corpus_ids):
         want = e["class"] if e else "identical"
         item = dict(r, baseline=want, reason=(e or {}).get("reason", ""))
         if RANK[r["cls"]] > RANK[want]:
-            out["provisional" if e and e.get("provisional") else "regressed"].append(item)
+            # Rig scope gates (C28): worse than recorded fails even while the
+            # entry still carries its archived-seed provisional mark. The
+            # warn-only path remains for provisional entries of other scopes.
+            gating = bool(e) and e.get("scope") == "rig"
+            out["provisional" if e and e.get("provisional") and not gating else "regressed"].append(item)
         elif RANK[r["cls"]] < RANK[want]:
             out["improved"].append(item)
         elif e and "a_status" in e and (e["a_status"], e.get("b_status")) != (r["a"].get("status"), r["b"].get("status")):
             out["moved"].append(item)
+    if budgets:
+        # Total unexpected differences per scope must not exceed the committed
+        # baseline count for that scope, independent of per-request movement.
+        out["over_budget"] = [
+            {"scope": scope, "got": got, "budget": budget}
+            for scope, budget in sorted(budgets.items())
+            for got in [sum(1 for r in results if r.get("scope", "rig") == scope and r["cls"] in FAILING)]
+            if got > budget]
     return out
 
 
@@ -727,8 +746,9 @@ BASELINE_ABOUT = (
     "Known differences between Leap 5.0.3 and PulseVM's native /v1, per corpus request id. A request not "
     "listed here must be identical. scripts/ci/api-conformance.py fails when a request gets a worse class than "
     "recorded here and prints the ones that got better; tighten this file by committing the proposed baseline the "
-    "CI job uploads. Entries marked provisional were seeded from a different chain than the CI rig and only warn "
-    "until they are reseeded from a CI run.")
+    "CI job uploads. Rig-scope entries gate even when marked provisional, and the rig failing-class total is "
+    "budgeted by COMMITTED_RIG_UNEXPECTED in api-conformance.py; regenerate with "
+    "scripts/ci/regen-conformance-corpus.sh on the fixture chain.")
 
 
 def run_corpus(corpus, a, b, cov, values, state):
@@ -766,6 +786,10 @@ def report(results, verdict, out=sys.stdout):
     for item in verdict["provisional"]:
         if gh:
             print("::warning title=API conformance (provisional baseline)::%s went from %s to %s" % (item["id"], item["baseline"], item["cls"]), file=out)
+    for over in verdict.get("over_budget") or []:
+        if gh:
+            print("::error title=API conformance budget::%s scope has %d unexpected differences, budget %d" % (over["scope"], over["got"], over["budget"]), file=out)
+        print("OVER BUDGET: %s scope has %d unexpected (failing-class) results; the committed baseline allows %d" % (over["scope"], over["got"], over["budget"]), file=out)
     for title, key in (("REGRESSED (fails the run)", "regressed"),
                        ("worse than a provisional entry (warning until the baseline is reseeded from a CI run)", "provisional"),
                        ("improved: tighten expected_differences.json with the proposed baseline", "improved"),
@@ -817,11 +841,17 @@ def cmd_run(args):
     results = run_corpus(corpus, a, b, cov, values, state)
     subset = {r["id"] for r in corpus}
     base_reqs = {k: v for k, v in baseline["requests"].items() if k in subset or k not in ids}
-    verdict = ratchet(results, base_reqs, ids)
+    # Budgets only mean something on a whole-scope run; --only subsets skip them.
+    budgets = None
+    if not args.only:
+        budgeted = {args.scope} if args.scope else {"rig", "stateless"}
+        budgets = {s: sum(1 for e in baseline["requests"].values()
+                           if e.get("scope") == s and e["class"] in FAILING) for s in budgeted}
+    verdict = ratchet(results, base_reqs, ids, budgets=budgets)
     report(results, verdict)
     if args.report:
         write_json(args.report, {"corpus": meta, "state": state, "values": values, "results": results,
-                                 "verdict": {k: [i["id"] if isinstance(i, dict) else i for i in v] for k, v in verdict.items()}})
+                                 "verdict": {k: [i.get("id", i) if isinstance(i, dict) else i for i in v] for k, v in verdict.items()}})
     if args.write_baseline:
         if args.only or args.scope:
             print("[conformance] not writing a baseline from a partial run", file=sys.stderr)
@@ -831,7 +861,7 @@ def cmd_run(args):
                 meta.get("recorded_server_version", "?"), state["a_chain_id"], state["b_chain_id"],
                 datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))}
             write_json(args.write_baseline, make_baseline(results, scopes, baseline["requests"], seeded))
-    return 1 if verdict["regressed"] or verdict["stale"] else 0
+    return 1 if verdict["regressed"] or verdict["stale"] or verdict.get("over_budget") else 0
 
 
 def cmd_seed(args):
@@ -914,6 +944,22 @@ def cmd_self_test(args):
     v = ratchet([dict(r, a={"status": r["a"]}, b={"status": r["b"]}) for r in rt["results"]], rt["baseline"], set(rt["corpus_ids"]))
     check("ratchet", {k: sorted(i["id"] if isinstance(i, dict) else i for i in v[k]) for k in v}, rt["want"])
 
+    # C28: rig scope gates. A rig entry still marked provisional from the
+    # archived seed must regress (fail), not warn; and the rig unexpected
+    # total is budgeted by the committed baseline count.
+    rig_worse = ratchet([{"id": "rig1", "cls": "DIFF", "scope": "rig", "a": {"status": 200}, "b": {"status": 500}}],
+                        {"rig1": {"class": "equal-after-normalization", "scope": "rig", "provisional": True}}, {"rig1"})
+    check("rig worse-than-baseline regresses while provisional", [i["id"] for i in rig_worse["regressed"]], ["rig1"])
+    check("rig worse-than-baseline does not warn as provisional", rig_worse["provisional"], [])
+    nonrig_worse = ratchet([{"id": "s1", "cls": "DIFF", "scope": "stateless", "a": {"status": 200}, "b": {"status": 500}}],
+                           {"s1": {"class": "identical", "scope": "stateless", "provisional": True}}, {"s1"})
+    check("non-rig provisional still warns", [i["id"] for i in nonrig_worse["provisional"]], ["s1"])
+    flood = [{"id": "r%d" % n, "cls": "DIFF", "scope": "rig", "a": {"status": 200}, "b": {"status": 500}} for n in range(3)]
+    over = ratchet(flood, {}, {r["id"] for r in flood}, budgets={"rig": 2})
+    check("rig unexpected total over budget is caught", over["over_budget"], [{"scope": "rig", "got": 3, "budget": 2}])
+    under = ratchet(flood[:2], {}, {r["id"] for r in flood}, budgets={"rig": 2})
+    check("rig unexpected total at budget passes", under["over_budget"], [])
+
     # The committed fixtures: consistent ids, known fields and placeholders, nothing that looks like a private key.
     meta, corpus = load_corpus(args.corpus)
     baseline = load_baseline(args.baseline)
@@ -926,8 +972,11 @@ def cmd_self_test(args):
     check("corpus placeholders are known", sorted(set(re.findall(r"\{\{([A-Z0-9_]+)\}\}", blob)) - PLACEHOLDERS - {"PLACEHOLDERS"}), [])
     check("corpus carries no private key", re.findall(r"PVT_K1_\w+|\b5[HJK][1-9A-HJ-NP-Za-km-z]{49}\b", blob), [])
     check("baseline ids exist in the corpus", sorted(set(baseline["requests"]) - set(ids)), [])
-    check("rig entries are provisional", sorted(i for i, e in baseline["requests"].items()
-                                                  if e["scope"] == "rig" and not e.get("provisional")), [])
+    # The rig budget and the committed baseline must agree; update both in
+    # the commit that installs a regenerated baseline.
+    check("rig unexpected budget matches the committed baseline",
+          sum(1 for e in baseline["requests"].values() if e["scope"] == "rig" and e["class"] in FAILING),
+          COMMITTED_RIG_UNEXPECTED)
 
     failures += _self_test_http(corpus)
     print("\nself-test: %s" % ("PASS" if not failures else "FAIL (%d): %s" % (len(failures), ", ".join(failures))))

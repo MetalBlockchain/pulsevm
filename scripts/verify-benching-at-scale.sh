@@ -161,6 +161,26 @@ envelope_verdict() { # class min_blocks max_pct max_run recovered window...
   return "$ok"
 }
 
+# #129 block-count envelopes, per 90 s, by how many validators are silent:
+# baseline 60-70; 1 silent 67-71; 2 silent 47-48; 4 silent >= 11 (with 2 of
+# 8 empty windows tolerated, which envelope_verdict's bounded class already
+# holds). Measured on Paul's 8-vCPU host; on a smaller runner these counts
+# are REPORTED, not gated (PULSEVM_BENCHING_COUNT_ENVELOPE=gate to enforce).
+# Echoes "in"/"out"/"n/a" and returns 0 only for "in".
+block_count_envelope() { # silent_count blocks_per_90s
+  local silent="$1" blocks="$2"
+  [[ "$blocks" =~ ^[0-9]+$ ]] || { echo n/a; return 1; }
+  case "$silent" in
+    0) [[ "$blocks" -ge 60 && "$blocks" -le 70 ]] && { echo in; return 0; } ;;
+    1) [[ "$blocks" -ge 67 && "$blocks" -le 71 ]] && { echo in; return 0; } ;;
+    2) [[ "$blocks" -ge 47 && "$blocks" -le 48 ]] && { echo in; return 0; } ;;
+    4) [[ "$blocks" -ge 11 ]] && { echo in; return 0; } ;;
+    *) echo n/a; return 1 ;;
+  esac
+  echo out
+  return 1
+}
+
 # 0 when the plugin-shutdown line appeared inside the window ("lo-hi" seconds
 # after the stop). An empty first argument means it never appeared.
 plugin_fatal_ok() { # seconds_or_empty "lo-hi"
@@ -225,6 +245,19 @@ self_test() {
   check "heavy: 6667 of 26667 is a 25% share" 0 share_ok 6667 26667 20-30
   check "heavy: 1000 of 21000 (equal weights) is refused" 1 share_ok 1000 21000 20-30
   check "heavy: an empty validator set is refused" 1 share_ok 0 0 20-30
+  # #129 block-count envelopes per 90 s.
+  check "counts: baseline 65/90s is inside 60-70" 0 block_count_envelope 0 65
+  check "counts: baseline 55/90s is outside 60-70" 1 block_count_envelope 0 55
+  check "counts: 1 silent at 69/90s is inside 67-71" 0 block_count_envelope 1 69
+  check "counts: 1 silent at 60/90s is outside 67-71" 1 block_count_envelope 1 60
+  check "counts: 2 silent at 48/90s is inside 47-48" 0 block_count_envelope 2 48
+  check "counts: 2 silent at 40/90s is outside 47-48" 1 block_count_envelope 2 40
+  check "counts: 4 silent at 11/90s is inside >=11" 0 block_count_envelope 4 11
+  check "counts: 4 silent at 5/90s is outside >=11" 1 block_count_envelope 4 5
+  check "counts: 3 silent has no #129 envelope (n/a, not a pass)" 1 block_count_envelope 3 50
+  # E10/E11 judges live in compat_judge.py; their reds run here too.
+  python3 -I "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ci/lib/compat_judge.py" self-test | grep -E 'failed-polls|summary-rate' \
+    || { echo "self-test FAIL: compat_judge failed-polls/summary-rate self-tests did not run green" >&2; failures=$((failures + 1)); }
   [[ "$failures" == 0 ]] || { echo "self-test: $failures failure(s)" >&2; exit 1; }
   echo "self-test passed"
 }
@@ -371,6 +404,15 @@ measure_windows() {
     [[ "$ended" == 1 ]] && break
   done
   WINDOWS_JUDGED="$judged"
+  # Fewest blocks any survivor made over the judged span, scaled to 90 s for
+  # the #129 count envelopes (sum of the judged window minima is a lower
+  # bound of that delta, and that is what is reported as such).
+  MEASURE_BLOCKS_PER_90=""
+  if [[ "$judged" -ge 1 ]]; then
+    local sum=0 c
+    for c in "${WINDOW_SERIES[@]}"; do [[ "$c" -gt 0 ]] && sum=$((sum + c)); done
+    MEASURE_BLOCKS_PER_90=$((sum * 90 / (judged * WINDOW_SECS)))
+  fi
 }
 
 BASELINE_SERIES=()
@@ -535,7 +577,54 @@ silent_n() { # label count class
   echo "==> [$label] SIGCONT sent"
   await_recovery
   judge_envelope "$label" "$class"
+  report_count_envelope "$label" "$count"
   for name in "${names[@]}"; do wait_node_caught_up "$name" 300; done
+}
+
+# Print (and, with PULSEVM_BENCHING_COUNT_ENVELOPE=gate, enforce) the #129
+# per-90 s block-count envelope for the last measurement. Default is
+# report-only: the envelopes are Paul's 8-vCPU numbers and a 4-vCPU runner
+# is expected to sit below them (benching-scale.yml sets SCALE_RUNNER_LABEL
+# for a big enough runner; gate only there).
+report_count_envelope() { # label silent_count
+  local verdict
+  verdict="$(block_count_envelope "$2" "${MEASURE_BLOCKS_PER_90:-}")" || true
+  echo "==> [$1] blocks per 90 s (worst survivor, lower bound): ${MEASURE_BLOCKS_PER_90:-n/a}; #129 envelope for $2 silent: $verdict"
+  if [[ "${PULSEVM_BENCHING_COUNT_ENVELOPE:-report}" == gate && "$verdict" == out ]]; then
+    echo "error: [$1] outside the #129 block-count envelope" >&2; exit 1
+  fi
+}
+
+# E10/E11, scraped after the scenarios from every node's MetalGo metrics and
+# logs: failed polls <= 2% while a non-validator syncs during production
+# (Paul: 1.8%), and <= 1 summary log line per 10 s from a node behind its
+# peers (Paul: ~1.3M warnings in 2 h). Report-only by default for the same
+# reason as the count envelopes; PULSEVM_BENCHING_POLLS_GATE=1 enforces.
+scrape_polls_and_summary_rate() {
+  local judge_py="$REPO_ROOT/scripts/ci/lib/compat_judge.py"
+  local metrics="${TMPDIR:-/tmp}/benching-metrics.txt" stamps="${TMPDIR:-/tmp}/benching-summary-stamps.txt"
+  : >"$metrics"; : >"$stamps"
+  local i base
+  for i in "${!RPCS[@]}"; do
+    base="$(sed -E 's#(https?://[^/]+)/.*#\1#' <<<"${RPCS[$i]}")"
+    curl --fail --silent --max-time 10 "$base/ext/metrics" >>"$metrics" 2>/dev/null \
+      || echo "==> metrics scrape failed for ${NODE_NAMES[$i]} ($base/ext/metrics)"
+    local dir; dir="$(node_dir_of "${NODE_NAMES[$i]}" || true)"
+    [[ -n "$dir" ]] || continue
+    grep -rh 'summary' "$dir" --include='*.log' 2>/dev/null \
+      | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?' \
+      | while IFS= read -r ts; do python3 -I "$judge_py" ts-ms "$ts" 2>/dev/null || true; done >>"$stamps" || true
+  done
+  echo "==> E10 failed polls (all nodes, bound <= 2%):"
+  python3 -I "$judge_py" failed-polls "$metrics" 2 || {
+    if [[ "${PULSEVM_BENCHING_POLLS_GATE:-0}" == 1 ]]; then echo "error: failed-poll bound violated or unproved (gated)" >&2; exit 1; fi
+    echo "::warning::E10 failed-poll scrape is over bound or inconclusive (report-only without PULSEVM_BENCHING_POLLS_GATE=1)"
+  }
+  echo "==> E11 summary log rate (all nodes, bound <= 1 per 10 s):"
+  python3 -I "$judge_py" summary-rate "$stamps" || {
+    if [[ "${PULSEVM_BENCHING_POLLS_GATE:-0}" == 1 ]]; then echo "error: summary log-rate bound violated or unproved (gated)" >&2; exit 1; fi
+    echo "::warning::E11 summary log rate is over bound or inconclusive (report-only without PULSEVM_BENCHING_POLLS_GATE=1)"
+  }
 }
 
 scenario_heavy() {
@@ -615,6 +704,7 @@ scenario_plugin() {
 
 require_survivors_answering
 baseline
+report_count_envelope baseline 0
 for scenario in "${SCENARIO_LIST[@]}"; do
   case "$scenario" in
     stop) scenario_stop ;;
@@ -628,4 +718,5 @@ for scenario in "${SCENARIO_LIST[@]}"; do
   esac
   echo "==> [$scenario] passed"
 done
+scrape_polls_and_summary_rate
 echo "benching-at-scale passed: scenarios $SCENARIOS (strict ones kept every ${WINDOW_SECS}s window at >= $MIN_BLOCKS block(s); silent4/heavy inside their envelopes)"

@@ -1,0 +1,39 @@
+# Tests that reproduce a bug that is still open.
+#
+# Format: one entry per line, whitespace separated:
+#   <test-id>  <issue>  <reason ...>
+# <issue> is required and must look like #123 or #123§2 (a GitHub issue,
+# optionally with a section). Blank lines and lines starting with # are ignored.
+#
+# Semantics (scripts/ci/known-failing.sh):
+#   - a listed test that FAILS passes the job, with a ::warning annotation;
+#   - a listed test that PASSES fails the job with an ::error telling you to
+#     delete its line here. The list cannot go stale: the gate switches on the
+#     day the fix lands.
+#   - an unlisted test is judged on its own exit status.
+#
+# Test ids:
+#   hook:<phase>/<script-name>   a script in scripts/ci/hooks/<phase>.d/
+#                                (run-handover.sh records these itself)
+#   <suite>:<case>               anything a script runs through
+#                                `known-failing.sh run <id> -- <cmd>`
+# Packages that own a test add its line here in the same change that adds the
+# test, with the issue it reproduces.
+
+# PKG-1 (xpr-import-gate). The importer applies the sidecar counters without
+# checking that the receivers' recv_sequence values add up to the global action
+# sequence (crates/pulsevm_database/src/xpr_import.rs, the sidecar block of
+# hydrate_full_state: it writes global_action_sequence and each account's
+# counters, and compares nothing). A sidecar with one counter raised by one is
+# therefore accepted. Paul measured the invariant holding on mainnet
+# (1,983,236,481, #101 c5940532540).
+xpr-import-gate:a06-corrupt-counter-refused  #101  importer does not check sum(recv_sequence) == global_action_sequence
+
+# Ids reserved for the other packages, from backlog.md. They do nothing until a
+# test reports a result under exactly this id; rename here if the owning
+# package picks another id.
+post-cut-liveness:election-halt   #122    election that removes every validator halts the chain
+post-cut-liveness:wrong-key       #107    node with unregistered producer key stalls silently instead of refusing loudly
+fleet-faults:d25-build-delay      #128§2  a >40 s build on a tokio worker trips MetalGo's keepalive
+fleet-faults:d26-cold-start       #128§3  first block_verify after restart exceeds the 5 s budget until the artifact cache is default-on
+ceremony-faults:b06-partition     #113    partitioned voter: user transactions accepted on the old chain after H

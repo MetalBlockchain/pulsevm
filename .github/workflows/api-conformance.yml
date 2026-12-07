@@ -36,6 +36,7 @@ on:
       - 'scripts/ci/api-*'
       - 'scripts/ci/clients/**'
       - 'crates/pulsevm/src/api/**'
+      - 'crates/pulsevm/**'
       - 'crates/pulsevm/tests/fixtures/conformance/**'
       - 'docs/http-api-compatibility.md'
       - '.github/workflows/api-conformance.yml'
@@ -44,6 +45,7 @@ on:
       - 'scripts/ci/api-*'
       - 'scripts/ci/clients/**'
       - 'crates/pulsevm/src/api/**'
+      - 'crates/pulsevm/**'
       - 'crates/pulsevm/tests/fixtures/conformance/**'
       - 'docs/http-api-compatibility.md'
       - '.github/workflows/api-conformance.yml'
@@ -94,6 +96,35 @@ jobs:
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
           node --check api-client-smoke.mjs
+          node --check ship-follower.mjs
+          node --check exchange-poller.mjs
+          node --check idle-expiry.mjs
+          node --check client-matrix.mjs
+          node --check required-keys.mjs
+          node --check status-ageing.mjs
+          node --check idle-capture.mjs
+          node ship-follower.mjs --self-test
+          node exchange-poller.mjs --self-test
+          node idle-expiry.mjs --self-test
+          node client-matrix.mjs --self-test
+          node required-keys.mjs --self-test
+          node status-ageing.mjs --self-test
+          node idle-capture.mjs --self-test
+          npm audit --audit-level=high
+
+      - name: Post-live client hook judging plumbing goes red on regressions
+        run: |
+          bash -n scripts/ci/hooks/post-live.d/40-clients.sh scripts/ci/regen-conformance-corpus.sh
+          shellcheck -S warning scripts/ci/hooks/post-live.d/40-clients.sh scripts/ci/regen-conformance-corpus.sh
+          scripts/ci/hooks/post-live.d/40-clients.sh --self-test
+
+      - name: Install the pinned WharfKit and Proton CLI clients
+        working-directory: scripts/ci/clients/parity
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node --check wharfkit-smoke.mjs
+          npx --no-install proton --version
+          npm audit --audit-level=high
 
   conformance:
     needs: self-test
@@ -121,6 +152,15 @@ jobs:
 
       - name: Checkout source code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node for the SHiP follower
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.12.0'
+
+      - name: Install SHiP client dependencies
+        working-directory: scripts/ci/clients
+        run: npm ci --ignore-scripts --no-audit --no-fund
 
       # Same rig as cutover-e2e.yml (run-handover.sh start, 12% floor); see the
       # numbers there. Deletes the preinstalled toolchains only if needed.
@@ -164,6 +204,12 @@ jobs:
 
       - name: Halt Leap at H and boot PulseVM from its state
         env:
+          # The nightly leg runs the XPR-shaped fixture (PKG-1 populate +
+          # post-live delta/client hooks); PR legs keep the faster default.
+          HANDOVER_FIXTURE: ${{ github.event_name == 'schedule' && 'xpr' || '' }}
+          # Nightly also exercises one forced SHiP reconnect in the post-live
+          # follower hook (C36/C37 resume at last+1).
+          SHIP_FORCE_RECONNECT: ${{ github.event_name == 'schedule' && '1' || '0' }}
           METALGO_EXEC_PATH: ${{ github.workspace }}/metalgo/build/metalgo
           METAL_NETWORK_RUNNER_PATH: ${{ github.workspace }}/metal-network-runner/bin/metal-network-runner
         run: |
@@ -186,16 +232,21 @@ jobs:
             --report "$RUNNER_TEMP/evidence/conformance-report.json" \
             --write-baseline "$RUNNER_TEMP/evidence/expected_differences.proposed.json"
 
-      # After the differential test on purpose: these transactions change PulseVM's state.
-      - name: Install the client libraries
-        if: ${{ !cancelled() && steps.rig.outcome == 'success' }}
-        working-directory: scripts/ci/clients
-        run: npm ci --ignore-scripts --no-audit --no-fund
-
       - name: Client smoke (eosjs, @proton/js, cleos)
         if: ${{ !cancelled() && steps.rig.outcome == 'success' }}
         run: ./scripts/ci/api-client-smoke.sh 2>&1 | tee "$RUNNER_TEMP/evidence/client-smoke.log"
         shell: bash -o pipefail {0}
+
+      - name: WharfKit native API smoke
+        if: ${{ !cancelled() && steps.rig.outcome == 'success' }}
+        working-directory: scripts/ci/clients/parity
+        env:
+          PARITY_API_URL: ${{ env.API_B_URL }}
+          PARITY_ACCOUNT: eosio
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          chain_id="$(curl --fail --silent --max-time 10 -X POST "$PARITY_API_URL/v1/chain/get_info" -H 'Content-Type: application/json' -d '{}' | jq -er '.chain_id')"
+          PARITY_CHAIN_ID="$chain_id" node wharfkit-smoke.mjs 2>&1 | tee "$RUNNER_TEMP/evidence/wharfkit-smoke.log"
 
       - name: Collect logs
         if: always()

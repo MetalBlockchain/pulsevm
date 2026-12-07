@@ -47,6 +47,13 @@ runner_endpoint() {
 
 # Set early so every compose invocation (including stop) interpolates.
 export HANDOVER_WORK_DIR="$WORK_DIR"
+# Under amd64 emulation (Apple silicon) Leap's eos-vm-jit hits an access
+# violation on every wasm apply (compose.yaml notes the same). Native amd64
+# CI keeps the compose default; an emulated run must use the interpreter.
+if [[ -z "${XPR_WASM_RUNTIME:-}" && "$(uname -m)" == "arm64" \
+      && "${XPR_PLATFORM:-linux/amd64}" == "linux/amd64" ]]; then
+    export XPR_WASM_RUNTIME=eos-vm
+fi
 export PULSEVM_REPLAY_BIN="${PULSEVM_REPLAY_BIN:-$REPO_ROOT/target/release/examples/xpr_blocklog_replay}"
 # Host Rust toolchain for the checkpoint importer and the replay build.
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -273,17 +280,36 @@ PYEOF
         sleep 2
     done
     [[ "$active_n" == "4" ]] || fail "the four-producer schedule never activated"
-    # Every XPR node must follow the new producers: equal head and an
-    # advancing LIB on the genesis relay and both validators.
-    local lib1 lib2
-    lib1="$(leap_head_lib "$LEAP_API" | cut -d' ' -f2)"
+    # Every XPR node must follow the new producers: equal heads and an
+    # advancing LIB on the genesis relay and both validators. Checking only
+    # the producer API can miss a validator that did not follow the schedule.
+    local -a leap_nodes=("$LEAP_API" "$LEAP_V1_API" "$LEAP_V2_API")
+    local -a baseline_lib=() current=()
+    local endpoint row head lib ready i
+    for endpoint in "${leap_nodes[@]}"; do
+        row="$(leap_head_lib "$endpoint")"
+        read -r head lib <<<"$row"
+        [[ "${head:-0}" -gt 0 && "${lib:-0}" -gt 0 ]] || fail "could not read head/LIB from $endpoint before the four-producer schedule check"
+        baseline_lib+=("$lib")
+    done
+    ready=0
     for _ in $(seq 1 60); do
         sleep 2
-        lib2="$(leap_head_lib "$LEAP_API" | cut -d' ' -f2)"
-        [[ "${lib2:-0}" -gt "${lib1:-0}" ]] && break
+        current=()
+        local low=0 high=0 all_advanced=1
+        for i in 0 1 2; do
+            endpoint="${leap_nodes[$i]}"
+            row="$(leap_head_lib "$endpoint")"
+            read -r head lib <<<"$row"
+            [[ "${head:-0}" -gt 0 && "${lib:-0}" -gt "${baseline_lib[$i]}" ]] || all_advanced=0
+            current+=("${head:-0} ${lib:-0}")
+            if ((i == 0)) || ((head < low)); then low="$head"; fi
+            if ((i == 0)) || ((head > high)); then high="$head"; fi
+        done
+        if ((all_advanced == 1 && high - low <= 2)); then ready=1; break; fi
     done
-    [[ "${lib2:-0}" -gt "${lib1:-0}" ]] || fail "LIB stalled under the four-producer schedule"
-    echo "handover: four producers active (schedule v1), LIB advancing ($lib1 -> $lib2)"
+    ((ready == 1)) || fail "not every Leap node advanced LIB under the four-producer schedule (node head/LIB: ${current[*]})"
+    echo "handover: four producers active (schedule v1), all three Leap nodes advanced LIB (node head/LIB: ${current[*]})"
 }
 # Seed the fixture producers table with the four members (and no genesis
 # producer row): the gate requires the declared set to equal the checkpoint's
@@ -486,6 +512,177 @@ chain_rpc_url() {
 rpc_call() {
     curl --fail --silent --max-time 15 -X POST "$1" \
         -H 'Content-Type: application/json' -d "$2"
+}
+
+# ---- Hook points and switches (contract: scripts/ci/hooks/README.md) --------
+# Four phases run every executable in scripts/ci/hooks/<phase>.d/ in lexical
+# order (HANDOVER_HOOKS_DIR overrides the root). An absent or empty directory is
+# a no-op. Each hook's verdict goes through scripts/ci/known-failing.sh, so a
+# listed hook that fails is a warning and a listed hook that passes fails the
+# run. Logs land in $WORK_DIR/hooks/<phase>--<name>.log and every verdict in
+# $WORK_DIR/hooks/results.tsv and $WORK_DIR/hook-results.json, which the
+# evidence collection already picks up (depth 2 *.log, top-level *.json).
+case "${HANDOVER_FIXTURE:-}" in
+    ""|xpr) ;;
+    *) echo "handover: FATAL: HANDOVER_FIXTURE must be empty or xpr (got ${HANDOVER_FIXTURE})" >&2; exit 1 ;;
+esac
+case "${HANDOVER_SIDECAR:-0}" in
+    0|1) ;;
+    *) echo "handover: FATAL: HANDOVER_SIDECAR must be 0 or 1" >&2; exit 1 ;;
+esac
+xpr_fixture_enabled() { [[ "${HANDOVER_FIXTURE:-}" == "xpr" ]]; }
+sidecar_enabled() { [[ "${HANDOVER_SIDECAR:-0}" == "1" ]]; }
+# Values the later phases learn; hooks receive them through run_hooks.
+HOOK_RPC_URL=""
+HOOK_PULSEVM_CHAIN_ID=""
+HOOK_EXPORT_DIR=""
+HOOK_CHECKPOINT=""
+# Only these names may be handed from a hook to the phases after it.
+HOOK_ENV_NAME_RE='^(PULSEVM_[A-Z0-9_]+|HANDOVER_HOOK_[A-Z0-9_]+)$'
+hook_import_env() { # $1=env file written by a hook
+    local file="$1" line name value
+    [[ -s "$file" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        name="${line%%=*}"
+        value="${line#*=}"
+        [[ "$line" == *=* && "$name" =~ $HOOK_ENV_NAME_RE && "$value" != *[[:space:]]* ]] \
+            || fail "hook env file $file: refusing line for '$name' (allowed: PULSEVM_* or HANDOVER_HOOK_* without whitespace)"
+        export "$name=$value"
+        # Names only: a value may be a per-run key.
+        echo "handover: hook exported $name for the later phases"
+    done <"$file"
+}
+# Every successor node's /v1 base URL, space-separated, PULSEVM_V1_URL
+# first. Discovery mirrors direct_chain_rpc_url (each node's platform API),
+# because the runner's control API can wedge while the nodes serve. A node
+# that does not answer simply does not appear; before the boot (no
+# HOOK_RPC_URL) the result is empty.
+hook_v1_urls() {
+    local netdir node cfg port chains id url body out=""
+    [[ -n "$HOOK_RPC_URL" ]] || return 0
+    out="${HOOK_RPC_URL%/rpc}"
+    netdir="$(newest_netdir)"
+    [[ -n "$netdir" ]] || { printf '%s' "$out"; return 0; }
+    for node in 1 2 3 4 5; do
+        cfg="$netdir/node$node/configs/config.json"
+        [[ -f "$cfg" ]] || continue
+        port="$(jq -er '.["http-port"]' "$cfg" 2>/dev/null || true)"
+        [[ -n "$port" ]] || continue
+        chains="$(curl --fail --silent --max-time 3 -X POST "http://127.0.0.1:$port/ext/P" \
+            -H 'Content-Type: application/json' \
+            -d '{"jsonrpc":"2.0","id":1,"method":"platform.getBlockchains"}' 2>/dev/null \
+            | jq -r '.result.blockchains[]?.id // empty' 2>/dev/null || true)"
+        [[ -n "$chains" ]] || continue
+        while IFS= read -r id; do
+            [[ -n "$id" ]] || continue
+            url="http://127.0.0.1:$port/ext/bc/$id/rpc"
+            [[ "${url%/rpc}" == "$out" || " $out " == *" ${url%/rpc} "* ]] && continue
+            body="$(curl --fail --silent --max-time 3 -X POST "$url" \
+                -H 'Content-Type: application/json' \
+                -d '{"jsonrpc":"2.0","id":1,"method":"pulsevm.getInfo","params":{}}' 2>/dev/null || true)"
+            [[ -n "$body" ]] || continue
+            if printf '%s' "$body" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("result") else 1)' 2>/dev/null; then
+                out="$out ${url%/rpc}"
+                break
+            fi
+        done <<<"$chains"
+    done
+    printf '%s' "$out"
+}
+hook_record_json() {
+    python3 -I - "$WORK_DIR/hooks/results.tsv" "$WORK_DIR/hook-results.json" <<'PYEOF'
+import json, sys
+rows = []
+for line in open(sys.argv[1]):
+    parts = line.rstrip("\n").split("\t")
+    if len(parts) >= 4:
+        rows.append({"id": parts[0], "exit": int(parts[1]), "verdict": int(parts[2]), "seconds": int(parts[3])})
+json.dump(rows, open(sys.argv[2], "w"), indent=1)
+PYEOF
+}
+run_hook_script() { # $1=phase $2=name $3=path
+    local phase="$1" name="$2" path="$3" id log envout started status verdict_rc
+    id="hook:$phase/$name"
+    log="$WORK_DIR/hooks/$phase--$name.log"
+    envout="$WORK_DIR/hooks/$phase--$name.env"
+    : >"$envout"
+    echo "handover: hook $id: running (log $log)"
+    started="$(date +%s)"
+    status=0
+    (
+        cd "$REPO_ROOT" && env \
+            HOOK_PHASE="$phase" HOOK_NAME="$name" HOOK_LOG="$log" HOOK_ENV_OUT="$envout" \
+            HOOK_EVIDENCE_DIR="$WORK_DIR/hooks" HOOK_EVIDENCE_PREFIX="$WORK_DIR/hooks/$phase--$name" \
+            HANDOVER_WORK_DIR="$WORK_DIR" REPO_ROOT="$REPO_ROOT" \
+            H="$(cat "$WORK_DIR/H" 2>/dev/null || true)" \
+            H_ID="$(cat "$WORK_DIR/H_ID" 2>/dev/null || true)" \
+            P="$(cat "$WORK_DIR/P" 2>/dev/null || true)" \
+            LEAP_API="$LEAP_API" LEAP_V1_API="$LEAP_V1_API" LEAP_V2_API="$LEAP_V2_API" \
+            SHADOW_RPC="$SHADOW_RPC" \
+            PULSEVM_RPC_URL="$HOOK_RPC_URL" PULSEVM_V1_URL="${HOOK_RPC_URL%/rpc}" \
+            PULSEVM_V1_URLS="$(hook_v1_urls)" \
+            PULSEVM_CHAIN_ID="$HOOK_PULSEVM_CHAIN_ID" PULSEVM_NETDIR="$(newest_netdir)" \
+            TRAFFIC_KEY_FILE="$WORK_DIR/traffic-key" LEAP_EOSIO_KEY_FILE="$WORK_DIR/hooks/.leap-eosio-key" \
+            PROBE_BIN="${PROBE_BIN:-$REPO_ROOT/target/release/examples/make_probe_tx}" \
+            EXPORT_DIR="$HOOK_EXPORT_DIR" CHECKPOINT="$HOOK_CHECKPOINT" \
+            MANIFEST="${HOOK_CHECKPOINT:+$HOOK_CHECKPOINT.manifest.json}" \
+            STATE_HISTORY_LOG="${HOOK_EXPORT_DIR:+$HOOK_EXPORT_DIR/state-history/chain_state_history.log}" \
+            SIDECAR_JSON="$( [[ -n "$HOOK_EXPORT_DIR" && -f "$HOOK_EXPORT_DIR/deferred-transactions.json" ]] && echo "$HOOK_EXPORT_DIR/deferred-transactions.json" || true)" \
+            LEAP_SNAPSHOT="$(cat "$WORK_DIR/snapshot" 2>/dev/null || true)" \
+            PULSEVM_DEFERRED_MODE="${PULSEVM_DEFERRED_MODE:-expire}" \
+            HANDOVER_FIXTURE="${HANDOVER_FIXTURE:-}" HANDOVER_SIDECAR="${HANDOVER_SIDECAR:-0}" \
+            XPR_FIXTURE_DIR="$WORK_DIR/xpr-fixture" \
+            KNOWN_FAILING="$REPO_ROOT/scripts/ci/known-failing.sh" \
+            "$path" </dev/null
+    ) >"$log" 2>&1 || status=$?
+    verdict_rc=0
+    "$REPO_ROOT/scripts/ci/known-failing.sh" run "$id" -- test "$status" = 0 || verdict_rc=$?
+    printf '%s\t%s\t%s\t%s\n' "$id" "$status" "$verdict_rc" "$(( $(date +%s) - started ))" >>"$WORK_DIR/hooks/results.tsv"
+    hook_record_json || true
+    if [[ "$verdict_rc" != 0 ]]; then
+        echo "handover: hook $id: last lines of its log:" >&2
+        tail -40 "$log" >&2 || true
+        fail "hook $id failed (exit $status, verdict $verdict_rc); see $log"
+    fi
+    hook_import_env "$envout"
+    echo "handover: hook $id: done (exit $status)"
+}
+run_hooks() { # $1=phase
+    local phase="$1" dir f
+    mkdir -p "$WORK_DIR/hooks"
+    touch "$WORK_DIR/hooks/results.tsv"
+    if [[ "$phase" == "pre-halt" ]] && xpr_fixture_enabled; then
+        run_hook_script pre-halt 00-xpr-fixture-populate "$REPO_ROOT/scripts/ci/xpr-fixture/populate.sh"
+    fi
+    dir="${HANDOVER_HOOKS_DIR:-$REPO_ROOT/scripts/ci/hooks}/$phase.d"
+    [[ -d "$dir" ]] || return 0
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        if [[ ! -f "$f" || ! -x "$f" ]]; then
+            echo "handover: hook phase $phase: skipping non-executable $(basename "$f")"
+            continue
+        fi
+        run_hook_script "$phase" "$(basename "$f")" "$f"
+    done < <(find "$dir" -mindepth 1 -maxdepth 1 ! -name '.*' | LC_ALL=C sort)
+}
+# Fixture mode only: keep submitting cheap transactions while the Leap head
+# approaches H, so the cut block itself carries receipts (B05; Paul's H had 6,
+# #112). Runs in the background and stops by itself once the head reaches H.
+xpr_fixture_burst() { # $1=H $2=eosio wif
+    local target="$1" wif="$2" head chain head_id prefix nonce=0
+    for _ in $(seq 1 1200); do
+        read -r chain head head_id <<<"$(leap_chain_head "$LEAP_API" 2>/dev/null || echo "x 0 0")"
+        [[ "$head" -ge "$target" ]] && return 0
+        if [[ "$head" -ge $((target - 4)) && "${#head_id}" == 64 ]]; then
+            prefix="$(python3 -c "print(int.from_bytes(bytes.fromhex('$head_id')[8:12], 'little'))")"
+            nonce=$((nonce + 1))
+            leap_send "$("$PROBE_BIN" raw "$chain" "$wif" "$((head & 0xffff))" "$prefix" "$(($(date +%s) + 1800))" \
+                xprfixtest note eosio "$(printf '%08x%08x' "$(date +%s)" "$(( (RANDOM << 15 | RANDOM) + nonce ))")")" >/dev/null 2>&1 || true
+        else
+            sleep 0.1
+        fi
+    done
 }
 
 # Both Leap's disk monitor and MetalGo's node health gate refuse below
@@ -828,7 +1025,14 @@ two_step_ceremony_and_freeze() {
     # producer_info layout, fixture producer active under the roster key.
     # The snapshot export then carries it and the boot cross-check runs.
     if multikey_enabled; then
+        xpr_fixture_enabled && fail "HANDOVER_FIXTURE=xpr does not support HANDOVER_PRODUCERS=4"
         multikey_plant_producers_table "$halt_key"
+    elif xpr_fixture_enabled && [[ -f "$WORK_DIR/xpr-fixture/producers-planted" ]]; then
+        # The XPR-shaped fixture owns eosio's code and wrote the producers
+        # table itself (the roster member plus 21 synthetic producers, exact
+        # producer_info layout, float64 total_votes index). Deploying the seed
+        # helper over it would replace the imported system contract.
+        echo "handover: producers table planted by the XPR fixture ($(cat "$WORK_DIR/xpr-fixture/producers-planted") rows); seed helper not deployed"
     else
         plant_fixture_producers_table "$halt_key" "$roster_key"
     fi
@@ -1146,6 +1350,11 @@ PYEOF
         # is the only reliable capture. The state is bound to the snapshotted
         # head id below; a foreign state fails there, not at the gate.
         echo "handover: round $round snapshotting the running producer at H=$H..."
+        if xpr_fixture_enabled; then
+            # B05: transactions in the cut block itself. Stops on its own at H.
+            xpr_fixture_burst "$H" "$halt_key" &
+            echo "handover: fixture burst toward H=$H started (pid $!)"
+        fi
         local snap_info snap_code
         snap_code=0
         rm -f "$WORK_DIR/snap-result-$H.json"
@@ -1485,6 +1694,10 @@ cmd_halt() {
     # H is the snapshot height, not the live head: blocks produced between
     # the snapshot and the stop are stragglers past the declared cutoff and
     # are ignored, exactly as post-H XPR blocks are ignored by the A-Chain.
+    # pre-halt hooks: Leap is in consensus with the pre-halt traffic in state
+    # and the shadow following; nothing of the ceremony has happened yet.
+    mkdir -p "$WORK_DIR/hooks"
+    ( umask 077; printf '%s\n' "$DEV_KEY" >"$WORK_DIR/hooks/.leap-eosio-key" )
     echo "handover: snapshotting, then halting the producer (models the BP halt commitment)..."
     # Boundary traffic, phase 1: customer transactions that must land on the
     # OLD network (at or below H). They are submitted now and driven to
@@ -1558,6 +1771,12 @@ json.dump(rec, open(sys.argv[1], "w"), indent=1)
 print(f"  phase 1 confirmed in old chain blocks [{lo},{hi}]")
 PYEOF
     echo "handover: boundary phase 1 sealed at LIB (submit head $b_leap_head)"
+    # Run pre-halt hooks only after the built-in boundary accounts have been
+    # created and confirmed on the source chain. The XPR-shaped fixture can
+    # now install its synthetic eosio code without intercepting native
+    # eosio::newaccount actions used by the boundary audit. There is still a
+    # full declaration/freeze window before H is chosen below.
+    run_hooks pre-halt
     if [[ "${TWO_STEP_CUTOVER:-1}" == "1" ]]; then
         # Two-step cutover: declare H in advance, memo it on-chain, snapshot
         # the running producer at H, then freeze the network. (The snapshot
@@ -1949,13 +2168,36 @@ cmd_checkpoint() {
     export_dir="$(mktemp -du /tmp/pulsevm-handover-export.XXXXXX)"
     echo "$export_dir" >"$WORK_DIR/export-dir"
     require_disk_headroom
+    # HANDOVER_SIDECAR=1: export through the sidecar-capable nodeos image (the
+    # deferred_transaction_sidecar_plugin linked in) so the SHiP-omitted state
+    # (global action sequence, per-account sequences, the unexpired-transaction
+    # set) is carried, and import WITH it instead of --no-deferred-sidecar.
+    # export.sh then needs the matching Leap checkout for its preflight
+    # (XPR_CORE_DIR, at the pinned revision, plugin installed), and the
+    # revision defaults to export.sh's pinned SHA.
+    local export_image export_args sidecar_arg import_sidecar_args
+    export_image="${XPR_NODEOS_IMAGE:-pulsevm-leap:5.0.3-amd64}"
+    export_args=(--source-revision leap-5.0.3)
+    import_sidecar_args=(--no-deferred-sidecar)
+    sidecar_arg=()
+    if sidecar_enabled; then
+        export_image="${XPR_SIDECAR_NODEOS_IMAGE:?HANDOVER_SIDECAR=1 needs XPR_SIDECAR_NODEOS_IMAGE (the sidecar-capable Leap image)}"
+        [[ -d "$XPR_CORE_DIR/.git" ]] || fail "HANDOVER_SIDECAR=1 needs XPR_CORE_DIR=$XPR_CORE_DIR to be the Leap checkout the image was built from"
+        export_args=(--xpr-core "$XPR_CORE_DIR" --deferred-sidecar "$export_dir/deferred-transactions.json")
+        sidecar_arg=("$export_dir/deferred-transactions.json")
+        import_sidecar_args=()
+        echo "handover: sidecar mode: exporting with $export_image"
+    fi
     (cd "$REPO_ROOT" && \
-        XPR_NODEOS_IMAGE="${XPR_NODEOS_IMAGE:-pulsevm-leap:5.0.3-amd64}" \
+        XPR_NODEOS_IMAGE="$export_image" \
         tools/xpr-chainbase-export/export.sh \
         --nodeos "$SCRIPT_DIR/nodeos-docker-handover" \
         --snapshot "$(cat "$WORK_DIR/snapshot")" \
         --work-dir "$export_dir" \
-        --source-revision leap-5.0.3) || fail "export failed"
+        "${export_args[@]}") || fail "export failed"
+    if sidecar_enabled; then
+        [[ -s "$export_dir/deferred-transactions.json" ]] || fail "sidecar mode: export wrote no deferred-transactions.json"
+    fi
     # The published source schedule hash. Production reads it from the
     # published value (anyone can derive it from a current XPR snapshot with
     # xpr_snapshot_schedule); the rehearsal derives it from the very snapshot
@@ -1968,8 +2210,8 @@ cmd_checkpoint() {
     (cd "$REPO_ROOT" && cargo run --locked -p pulsevm_database --example xpr_import_check -- \
         "$export_dir/state-history/chain_state_history.log" \
         "$export_dir/arena" \
-        "$export_dir/migration.snapshot" \
-        --leap-snapshot "$(cat "$WORK_DIR/snapshot")" --schedule-sha256 "$SCHEDULE_SHA256" --no-deferred-sidecar \
+        "$export_dir/migration.snapshot" ${sidecar_arg[@]+"${sidecar_arg[@]}"} \
+        --leap-snapshot "$(cat "$WORK_DIR/snapshot")" --schedule-sha256 "$SCHEDULE_SHA256" ${import_sidecar_args[@]+"${import_sidecar_args[@]}"} \
         $DEFERRED_FLAG) || fail "checkpoint import failed"
     # Determinism on a REAL export: every BP converts its own export and the
     # fleet has to land on one checkpoint hash. Convert the same export a
@@ -1984,8 +2226,8 @@ cmd_checkpoint() {
         "$REPO_ROOT/target/debug/examples/xpr_import_check" \
         "$export_dir/state-history/chain_state_history.log" \
         "$det_dir/arena" \
-        "$det_dir/migration.snapshot" \
-        --leap-snapshot "$(cat "$WORK_DIR/snapshot")" --schedule-sha256 "$SCHEDULE_SHA256" --no-deferred-sidecar \
+        "$det_dir/migration.snapshot" ${sidecar_arg[@]+"${sidecar_arg[@]}"} \
+        --leap-snapshot "$(cat "$WORK_DIR/snapshot")" --schedule-sha256 "$SCHEDULE_SHA256" ${import_sidecar_args[@]+"${import_sidecar_args[@]}"} \
         $DEFERRED_FLAG >"$det_dir/convert.log" 2>&1) \
         || fail "second conversion failed (see $det_dir/convert.log)"
     first_sum="$(shasum -a 256 "$export_dir/migration.snapshot" | cut -d' ' -f1)"
@@ -2089,6 +2331,11 @@ cmd_checkpoint() {
         mv "$manifest.attached" "$manifest"
         echo "handover: halt commitment signed over H=$H"
     fi
+    # post-checkpoint hooks: the export, the checkpoint and its verified,
+    # attached manifest exist; nothing has booted.
+    HOOK_EXPORT_DIR="$export_dir"
+    HOOK_CHECKPOINT="$export_dir/migration.snapshot"
+    run_hooks post-checkpoint
     echo "$export_dir/migration.snapshot" >"$WORK_DIR/checkpoint"
     echo "handover: checkpoint ready: $export_dir/migration.snapshot"
     cmd_boot "$export_dir/migration.snapshot"
@@ -2199,6 +2446,12 @@ cmd_boot() {
     export PULSEVM_PLUGIN_DIR="$WORK_DIR/plugins"
     export PULSEVM_EC2_RUN_DIR="$WORK_DIR/five-node"
     export PULSEVM_VERIFY_FIVE_NODE=false
+    # pre-boot hooks: every input of the boot is written (env above,
+    # $PULSEVM_UPGRADE_PATH); run-local.sh has not started. A hook changes the
+    # boot by editing those files or by writing PULSEVM_* lines to $HOOK_ENV_OUT.
+    HOOK_EXPORT_DIR="${HOOK_EXPORT_DIR:-$(cat "$WORK_DIR/export-dir" 2>/dev/null || true)}"
+    HOOK_CHECKPOINT="$checkpoint"
+    run_hooks pre-boot
     (cd "$REPO_ROOT" && python3 - "$WORK_DIR/five-node.pid" "$WORK_DIR/five-node.log" <<'EOF'
 import os, sys
 pidfile, logfile = sys.argv[1], sys.argv[2]
@@ -2470,6 +2723,11 @@ if phase3 & old_ids:
 print(f"boundary: {len(phase1) + len(phase3) - bad}/{len(phase1) + len(phase3)} txs exactly-once")
 sys.exit(1 if bad else 0)
 PYEOF
+    # post-live hooks: the boundary audit passed and the five-node network is
+    # still up (they run before the PASS line, so a failing hook fails the run).
+    HOOK_RPC_URL="$rpc_url"
+    HOOK_PULSEVM_CHAIN_ID="$new_chain"
+    run_hooks post-live
     if [[ "${TWO_STEP_CUTOVER:-1}" == "1" ]]; then
         MEMO_BLOCK="$(cat "$WORK_DIR/memo-block" 2>/dev/null || echo ?)"
         CUTOVER_K="$(cat "$WORK_DIR/cutover-K" 2>/dev/null || echo ?)"

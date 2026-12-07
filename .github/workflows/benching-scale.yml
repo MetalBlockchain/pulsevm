@@ -145,6 +145,14 @@ jobs:
       # scale-faults.yml's job, on five validators. `plugin` is last because it
       # leaves node20's chain shut down for good; `kill` starts node21 again.
       PULSEVM_BENCHING_SCENARIOS: ${{ matrix.leg == 'unequal' && 'heavy' || inputs.equal_scenarios || 'stop,silent3,silent4,kill,plugin' }}
+      # E10/E11 (failed polls <= 2%, summary log lines <= 1/10 s) and the
+      # #129 per-90 s block-count envelopes are Paul's 8-vCPU numbers. They
+      # are scraped and REPORTED on every leg; they only gate when a repo
+      # variable opts in, which must only happen together with a
+      # SCALE_RUNNER_LABEL of >= 8 vCPU (a 4-vCPU runner's failed-poll floor
+      # is already 6-12% at baseline on Paul's host).
+      PULSEVM_BENCHING_POLLS_GATE: ${{ vars.BENCH_POLLS_GATE || '0' }}
+      PULSEVM_BENCHING_COUNT_ENVELOPE: ${{ vars.BENCH_COUNT_ENVELOPE || 'report' }}
       # Read by the patched runner (scripts/ci/scale-runner-subnet-weights.patch):
       # node21 gets 6667 against 20 x 1000, i.e. 25% of the subnet weight. Empty
       # for the equal leg, where the patch changes nothing.

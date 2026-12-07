@@ -10,6 +10,7 @@
 //!   make_probe_tx setabi <chain-id> <wif> <ref-num> <ref-prefix> <exp> <account> <abi-json-file>
 //!   make_probe_tx raw <chain-id> <wif> <ref-num> <ref-prefix> <exp> <code>
 //!     <action> <auth-account> <hexdata>
+//!     [max_cpu_usage_ms] [max_net_usage_words] [delay_sec]
 //!   make_probe_tx cseed <chain-id> <wif> <ref-num> <ref-prefix> <exp> <contract>
 //!     <auth-account> <producer> <votes-f64-hex> <key33-hex> <active-0/1>
 //!   make_probe_tx cvote <chain-id> <relay-wif> <ref-num> <ref-prefix> <exp>
@@ -82,14 +83,72 @@ fn issue_body(trx: pulsevm_core::transaction::SignedTransaction) -> serde_json::
     })
 }
 
+/// Optional `raw`-mode transaction-header overrides (B18). Defaults keep
+/// the historical zero header limits, so existing callers are unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct HeaderOverrides {
+    max_cpu_usage_ms: u8,
+    max_net_usage_words: u32,
+    delay_sec: u32,
+}
+
+fn parse_bounded_u64(raw: &str, field: &str, max: u64) -> Result<u64, String> {
+    let value: u64 = raw
+        .parse()
+        .map_err(|_| format!("{field} must be an unsigned integer, got {raw:?}"))?;
+    if value > max {
+        return Err(format!("{field} {value} exceeds the maximum {max}"));
+    }
+    Ok(value)
+}
+
+/// Parse the optional trailing `raw` arguments in order:
+/// `[max_cpu_usage_ms] [max_net_usage_words] [delay_sec]`.
+fn parse_header_overrides(trailing: &[String]) -> Result<HeaderOverrides, String> {
+    if trailing.len() > 3 {
+        return Err(format!(
+            "expected at most 3 header overrides, got {}",
+            trailing.len()
+        ));
+    }
+    let mut overrides = HeaderOverrides::default();
+    if let Some(raw) = trailing.first() {
+        overrides.max_cpu_usage_ms =
+            parse_bounded_u64(raw, "max_cpu_usage_ms", u64::from(u8::MAX))?
+                .try_into()
+                .map_err(|_| "max_cpu_usage_ms out of range".to_string())?;
+    }
+    if let Some(raw) = trailing.get(1) {
+        overrides.max_net_usage_words =
+            parse_bounded_u64(raw, "max_net_usage_words", u64::from(u32::MAX))?
+                .try_into()
+                .map_err(|_| "max_net_usage_words out of range".to_string())?;
+    }
+    if let Some(raw) = trailing.get(2) {
+        overrides.delay_sec = parse_bounded_u64(raw, "delay_sec", u64::from(u32::MAX))?
+            .try_into()
+            .map_err(|_| "delay_sec out of range".to_string())?;
+    }
+    Ok(overrides)
+}
+
 fn header(ref_num: u16, ref_prefix: u32, expiration: u32) -> TransactionHeader {
+    header_with(ref_num, ref_prefix, expiration, HeaderOverrides::default())
+}
+
+fn header_with(
+    ref_num: u16,
+    ref_prefix: u32,
+    expiration: u32,
+    overrides: HeaderOverrides,
+) -> TransactionHeader {
     TransactionHeader::new(
         TimePointSec::new(expiration),
         ref_num,
         ref_prefix,
-        0u32.into(),
-        0,
-        0u32.into(),
+        overrides.max_net_usage_words.into(),
+        overrides.max_cpu_usage_ms,
+        overrides.delay_sec.into(),
     )
 }
 
@@ -231,15 +290,15 @@ fn main() {
         }
         "raw" => {
             let args: Vec<String> = std::env::args().collect();
-            assert_eq!(
-                args.len(),
-                11,
-                "usage: make_probe_tx raw <chain-id> <wif> <ref-num> <ref-prefix> <exp> <code> <action> <auth-account> <hexdata>"
+            assert!(
+                (11..=14).contains(&args.len()),
+                "usage: make_probe_tx raw <chain-id> <wif> <ref-num> <ref-prefix> <exp> <code> <action> <auth-account> <hexdata> [max_cpu_usage_ms] [max_net_usage_words] [delay_sec]"
             );
             let chain_id = Id::from_str(&args[2]).expect("bad chain id");
             let key = PrivateKey::from_str(&args[3]).expect("bad wif");
             let data = hex::decode(&args[10]).expect("bad hexdata");
-            build_action(
+            let overrides = parse_header_overrides(&args[11..]).expect("bad header override");
+            build_action_with_overrides(
                 &chain_id,
                 &key,
                 args[4].parse().expect("bad ref num"),
@@ -249,6 +308,7 @@ fn main() {
                 &args[8],
                 &args[9],
                 data,
+                overrides,
             );
         }
         "cseed" => {
@@ -369,7 +429,33 @@ fn build_action(
     auth_account: &str,
     data: Vec<u8>,
 ) {
-    let header = header(ref_num, ref_prefix, exp);
+    build_action_with_overrides(
+        chain_id,
+        key,
+        ref_num,
+        ref_prefix,
+        exp,
+        code,
+        action,
+        auth_account,
+        data,
+        HeaderOverrides::default(),
+    )
+}
+
+fn build_action_with_overrides(
+    chain_id: &Id,
+    key: &PrivateKey,
+    ref_num: u16,
+    ref_prefix: u32,
+    exp: u32,
+    code: &str,
+    action: &str,
+    auth_account: &str,
+    data: Vec<u8>,
+    overrides: HeaderOverrides,
+) {
+    let header = header_with(ref_num, ref_prefix, exp, overrides);
     let active = Name::from_str("active").expect("active is a valid name");
     let trx = Transaction::new(
         header,
@@ -407,4 +493,56 @@ fn setcode_args() -> (Id, PrivateKey, u16, u32, u32, String, Vec<u8>) {
         args[7].clone(),
         std::fs::read(&args[8]).expect("read file"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        HeaderOverrides,
+        header,
+        header_with,
+        parse_header_overrides,
+    };
+
+    fn trailing(values: &[&str]) -> Vec<String> {
+        values.iter().map(|v| v.to_string()).collect()
+    }
+
+    #[test]
+    fn no_overrides_keep_zero_header_limits() {
+        let parsed = parse_header_overrides(&[]).expect("empty overrides parse");
+        assert_eq!(parsed, HeaderOverrides::default());
+        assert_eq!(header(1, 2, 3), header_with(1, 2, 3, parsed));
+    }
+
+    #[test]
+    fn cpu_only_override_leaves_other_limits_zero() {
+        let parsed = parse_header_overrides(&trailing(&["1"])).expect("cpu parses");
+        assert_eq!(parsed.max_cpu_usage_ms, 1);
+        assert_eq!(parsed.max_net_usage_words, 0);
+        assert_eq!(parsed.delay_sec, 0);
+        let built = header_with(1, 2, 3, parsed);
+        assert_eq!(built.max_cpu_usage(), 1);
+        assert_eq!(built.max_net_usage_words().0, 0);
+        assert_eq!(built.delay_sec().0, 0);
+    }
+
+    #[test]
+    fn all_three_overrides_are_applied() {
+        let parsed =
+            parse_header_overrides(&trailing(&["255", "4294967295", "60"])).expect("all parse");
+        let built = header_with(1, 2, 3, parsed);
+        assert_eq!(built.max_cpu_usage(), 255);
+        assert_eq!(built.max_net_usage_words().0, u32::MAX);
+        assert_eq!(built.delay_sec().0, 60);
+    }
+
+    #[test]
+    fn out_of_range_and_malformed_overrides_are_rejected() {
+        assert!(parse_header_overrides(&trailing(&["256"])).is_err());
+        assert!(parse_header_overrides(&trailing(&["1", "4294967296"])).is_err());
+        assert!(parse_header_overrides(&trailing(&["1", "0", "-1"])).is_err());
+        assert!(parse_header_overrides(&trailing(&["abc"])).is_err());
+        assert!(parse_header_overrides(&trailing(&["1", "2", "3", "4"])).is_err());
+    }
 }

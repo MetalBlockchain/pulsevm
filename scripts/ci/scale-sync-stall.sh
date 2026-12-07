@@ -61,6 +61,28 @@
 # Usage: scripts/ci/scale-sync-stall.sh            (against a running cluster)
 #        scripts/ci/scale-sync-stall.sh --self-test (no cluster: judging only)
 #
+#   SCALE_MODE=removed       E03b, the real procedure: node5 is removed from
+#                            the subnet validator set with a real
+#                            RemoveSubnetValidatorTx (runner
+#                            `control remove-subnet-validator`, as in
+#                            validator-removal.sh), falls behind, re-tracks
+#                            the subnet and catches up holding NO stake.
+#                            ZERO empty windows (Paul: two syncs and a 233 s
+#                            replay, 0 empty). This replaces the
+#                            block_production_enabled:false emulation for
+#                            the removal claim; nonvalidator remains the
+#                            cheaper emulation of the same sampling shape.
+#   SCALE_DUAL_RESTART=1     E01 (validator statesync only): two surviving
+#                            validators are kill -9'd and relaunched together
+#                            while the victim syncs; the peer no-block gap
+#                            must stay <= 30 s (the verdict's gap bound) and
+#                            both must finish without a manual restart.
+# Replay legs run at ~1,100 and ~4,100 blocks (E04; SCALE_REPLAY_BLOCKS):
+# stall <= replay duration + SCALE_RECOVERY_SECS for a validator (Paul:
+# 77 s / 1,115 and 271 s / 4,156), 0 empty windows for removed/nonvalidator.
+# State-sync legs run at the production state_sync_min_blocks_behind=1024
+# (E03a/E05) in scale-faults.yml, with no short-sync allowance.
+#
 # SCALE_KIND / SCALE_MODE        as above (required)
 # SCALE_STATE_MB                 state to create for statesync (default 512)
 # SCALE_FILL_ROWS / _ROW_BYTES   rows per fill action and their size (64 x 65536,
@@ -99,7 +121,7 @@ fi
 KIND="${SCALE_KIND:?set SCALE_KIND to statesync or replay}"
 MODE="${SCALE_MODE:?set SCALE_MODE to validator or nonvalidator}"
 case "$KIND" in statesync|replay) ;; *) echo "error: SCALE_KIND must be statesync or replay" >&2; exit 2 ;; esac
-case "$MODE" in validator|nonvalidator) ;; *) echo "error: SCALE_MODE must be validator or nonvalidator" >&2; exit 2 ;; esac
+case "$MODE" in validator|nonvalidator|removed) ;; *) echo "error: SCALE_MODE must be validator, nonvalidator or removed" >&2; exit 2 ;; esac
 
 STATE_MB="${SCALE_STATE_MB:-512}"
 FILL_ROWS="${SCALE_FILL_ROWS:-64}"
@@ -151,7 +173,7 @@ rpc_of() { local i; for i in "${!NAMES[@]}"; do [[ "${NAMES[$i]}" == "$1" ]] && 
 # mode, the one that is catching up.
 declare -a PEER_RPCS=() PEER_NAMES=()
 for i in "${!NAMES[@]}"; do
-  [[ "$MODE" == validator && "${NAMES[$i]}" == "$VICTIM" ]] && continue
+  [[ ( "$MODE" == validator || "$MODE" == removed ) && "${NAMES[$i]}" == "$VICTIM" ]] && continue
   [[ "${NAMES[$i]}" == "$OBSERVER" ]] && continue
   PEER_RPCS+=("${RPCS[$i]}"); PEER_NAMES+=("${NAMES[$i]}")
 done
@@ -312,6 +334,94 @@ launch_validator() {
   bash -c "$(cat "$EVIDENCE/victim-cmd.txt")" >>"$EVIDENCE/victim-relaunch.log" 2>&1 &
 }
 
+# E03b: the real operator procedure. Remove the victim from the subnet
+# validator set with a real RemoveSubnetValidatorTx (the runner's
+# `control remove-subnet-validator`, the proven path in
+# scripts/ci/validator-removal.sh), let it fall behind exactly as in
+# validator mode, then re-track the subnet in its node config -- the runner
+# drops track-subnets on removal, which an operator restores by hand -- and
+# relaunch it holding no stake. This replaces the nonvalidator mode's
+# block_production_enabled:false emulation for the removal claim; the
+# sampling and judging (ZERO empty windows) are scale_verdict's `removed`.
+prepare_removed_catchup() {
+  [[ -x "${METAL_NETWORK_RUNNER_PATH:-}" ]] || die "METAL_NETWORK_RUNNER_PATH must point at the runner for remove-subnet-validator"
+  CATCHER_DIR="$(dir_of "$VICTIM")"; CATCHER_RPC="$(rpc_of "$VICTIM")"
+  [[ -n "$CATCHER_DIR" ]] || die "no node named $VICTIM"
+  printf '%s' "$(scale_node_cmd "$VICTIM")" >"$EVIDENCE/victim-cmd.txt"
+  [[ -s "$EVIDENCE/victim-cmd.txt" ]] || die "could not save $VICTIM's command line for the relaunch"
+  log "issuing RemoveSubnetValidatorTx for $VICTIM on subnet $SUBNET_ID via the runner"
+  "$METAL_NETWORK_RUNNER_PATH" control remove-subnet-validator \
+    "[{\"subnet_id\":\"$SUBNET_ID\",\"node_names\":[\"$VICTIM\"]}]" \
+    --endpoint="${METAL_NETWORK_RUNNER_ENDPOINT:-localhost:8080}" >>"$EVIDENCE/remove-validator.log" 2>&1 \
+    || { cat "$EVIDENCE/remove-validator.log" >&2; die "control remove-subnet-validator failed"; }
+  # The removal must be visible on a surviving peer's P-chain view before
+  # the fall-behind starts, or the node may still be polled while it syncs.
+  local port victim_id seen=0
+  port="$(scale_http_port "$(dir_of "${PEER_NAMES[0]}")")"
+  victim_id="$(scale_rpc "http://127.0.0.1:$(scale_http_port "$CATCHER_DIR")" '{"jsonrpc":"2.0","id":1,"method":"info.getNodeID","params":{}}' 2>/dev/null | jq -r '.result.nodeID // empty' || true)"
+  # The victim may already be restarted by the runner; its node id is also in
+  # its staking files, but the P-chain check below only needs absence: poll
+  # getCurrentValidators until the set shrinks by one. Count-only is enough
+  # here because validator-removal.sh already pins identity precisely.
+  local want=$(( ${#NAMES[@]} - 1 )) count=""
+  for _ in $(seq 1 120); do
+    count="$(scale_rpc "http://127.0.0.1:$port/ext/P" "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"platform.getCurrentValidators\",\"params\":{\"subnetID\":\"$SUBNET_ID\"}}" 2>/dev/null | jq -r '.result.validators | length' 2>/dev/null || echo "")"
+    if [[ "$count" == "$want" ]]; then seen=1; break; fi
+    sleep 1
+  done
+  [[ "$seen" == 1 ]] || die "the removal was not seen on ${PEER_NAMES[0]} within 120 s (validators=$count, want $want${victim_id:+; victim $victim_id})"
+  log "removal seen: $count validators remain; $VICTIM now falls behind with no stake"
+  # Fall behind exactly as a validator would, then re-track for relaunch.
+  local pid; pid="$(scale_node_pid "$VICTIM" || true)"
+  if [[ -n "$pid" ]]; then pkill -9 -P "$pid" 2>/dev/null || true; kill -9 "$pid" 2>/dev/null || true; fi
+  local behind_from target min_behind
+  behind_from="$(scale_head_of "$CATCHER_RPC")"
+  if [[ "$KIND" == statesync ]]; then
+    min_behind="$(jq -r '.state_sync_min_blocks_behind // 1024' "$(find "$CATCHER_DIR/configs/chains/$CHAIN_ID" -name config.json | head -1)" 2>/dev/null || echo 1024)"
+    target=$((behind_from + min_behind + 1))
+    log "waiting for a summary past height $target on ${PEER_NAMES[0]} (state_sync_min_blocks_behind $min_behind; production legs pin 1024)"
+    local have=0
+    for _ in $(seq 1 600); do
+      have="$(newest_summary_height "$(dir_of "${PEER_NAMES[0]}")")"
+      [[ "${have:-0}" -ge "$target" ]] && break
+      sleep 2
+    done
+    [[ "${have:-0}" -ge "$target" ]] || die "no state summary past $target appeared within 20 minutes (newest ${have:-none})"
+    sleep 5
+  else
+    target=$((behind_from + REPLAY_BLOCKS))
+    log "peers produce $REPLAY_BLOCKS heavy blocks while removed $VICTIM is down (to $target)"
+    start_rewriter
+    for _ in $(seq 1 2400); do [[ "$(best_peer_head)" -ge "$target" ]] && break; sleep 1; done
+    [[ "$(best_peer_head)" -ge "$target" ]] || die "the peers did not reach $target within 40 minutes"
+  fi
+  local cfg="$CATCHER_DIR/configs/config.json"
+  [[ -f "$cfg" ]] || die "no config.json for $VICTIM at $cfg; cannot re-track the subnet"
+  jq --arg s "$SUBNET_ID" '.["track-subnets"] = $s' "$cfg" >"$cfg.retrack" && mv "$cfg.retrack" "$cfg" \
+    || die "could not restore track-subnets in $cfg"
+  log "$VICTIM re-tracks subnet $SUBNET_ID with no stake, $(( $(best_peer_head) - behind_from )) blocks behind"
+}
+
+# E01: restart two surviving validators together while the catcher syncs.
+# Saved command lines only; a peer that does not come back fails the run.
+dual_restart_peers() {
+  local n
+  for n in $SCALE_DUAL_RESTART_NODES; do
+    printf '%s' "$(scale_node_cmd "$n")" >"$EVIDENCE/dual-cmd-$n.txt"
+    [[ -s "$EVIDENCE/dual-cmd-$n.txt" ]] || die "dual-restart: $n is not running"
+  done
+  for n in $SCALE_DUAL_RESTART_NODES; do
+    local pid; pid="$(scale_node_pid "$n")"
+    log "dual-restart (E01): kill -9 $n (pid $pid) while the catcher syncs"
+    pkill -9 -P "$pid" 2>/dev/null || true
+    kill -9 "$pid"
+  done
+  for n in $SCALE_DUAL_RESTART_NODES; do
+    bash -c "$(cat "$EVIDENCE/dual-cmd-$n.txt")" >>"$EVIDENCE/dual-relaunch-$n.log" 2>&1 &
+    log "dual-restart (E01): relaunched $n"
+  done
+}
+
 observer_flag() { # the runner's node-binary flag for add-node
   local help
   help="$("$METAL_NETWORK_RUNNER_PATH" control add-node --help 2>&1)"
@@ -358,6 +468,8 @@ main() {
 
   if [[ "$MODE" == validator ]]; then
     prepare_validator_catchup
+  elif [[ "$MODE" == removed ]]; then
+    prepare_removed_catchup
   elif [[ "$KIND" == replay ]]; then
     # A fresh observer replays the whole chain; at least REPLAY_BLOCKS of it
     # are heavy blocks made from here on.
@@ -378,7 +490,19 @@ main() {
   echo "# peers: ${PEER_NAMES[*]}" >"$TRACE.header"
 
   t_launch="$(scale_now_ms)"
-  if [[ "$MODE" == validator ]]; then launch_validator; else launch_observer; fi
+  if [[ "$MODE" == validator || "$MODE" == removed ]]; then launch_validator; else launch_observer; fi
+  # E01: two more validators restart together while this one syncs. The
+  # assertion is the peer no-block gap (<= 30 s, Paul D37): scale_verdict's
+  # gap bound for a statesync validator leg is exactly that, and both
+  # restarted peers must be answering again by the time the catcher is up
+  # (the trace records 0 for a peer that never returns, which can never
+  # pass a window). Restricted to validator statesync: in stake-less modes
+  # a deliberately killed peer would empty windows by construction.
+  if [[ "${SCALE_DUAL_RESTART:-0}" == 1 ]]; then
+    [[ "$MODE" == validator && "$KIND" == statesync ]] || die "SCALE_DUAL_RESTART=1 is only defined for SCALE_MODE=validator SCALE_KIND=statesync (E01)"
+    SCALE_DUAL_RESTART_NODES="${SCALE_DUAL_RESTART_NODES:-${PEER_NAMES[0]} ${PEER_NAMES[1]:-}}"
+    dual_restart_peers
+  fi
   log "catch-up started; sampling ${#PEER_RPCS[@]} validators"
   while true; do
     sample_t="$(scale_now_ms)"

@@ -22,9 +22,15 @@ on:
       - 'crates/pulsevm_core/examples/xpr_halt_ceremony.rs'
       - 'crates/pulsevm_chain_types/src/genesis.rs'
       - 'crates/pulsevm_database/src/source_schedule.rs'
+      - 'crates/pulsevm_database/src/xpr_import.rs'
+      - 'crates/pulsevm_database/examples/xpr_19_table_compare.rs'
+      - 'scripts/ci/**'
+      - 'Cargo.lock'
       - 'tools/xpr-chainbase-export/localnet/**'
       - '.github/workflows/cutover-fixtures.yml'
   workflow_dispatch:
+  schedule:
+    - cron: '41 5 * * 2'
 
 permissions:
   contents: read
@@ -71,9 +77,18 @@ jobs:
           shared-key: debug
           save-if: false
 
+      - name: Check known-failing gate and run the sidecar regression
+        run: |
+          scripts/ci/check-known-failing.sh
+          scripts/ci/known-failing.sh --self-test
+          python3 -I scripts/ci/lib/state_gate.py --self-test
+          python3 -I scripts/ci/lib/post_cut_judge.py --self-test
+          scripts/ci/xpr-import-gate.sh
+
       # The Leap binary is the checksum-pinned official 5.0.3 release.
       - name: Build the pinned Leap image
         run: docker build -t "$XPR_NODEOS_IMAGE" -f tools/xpr-chainbase-export/localnet/Dockerfile.leap-amd64 tools/xpr-chainbase-export/localnet
+
 
       - name: Contract fixture (4-member count quorum)
         run: bash contracts/cutover/test-local.sh
@@ -83,3 +98,40 @@ jobs:
 
       - name: Voter fixture (unattended vote, coordinator, agreed-P pause)
         run: bash contracts/cutover/test-voter.sh
+
+      # eosio.bios for the multikey/ceremony legs: pinned proton.contracts
+      # commit + checksum-pinned CDT 1.7.0, same pattern as
+      # scripts/ci/xpr-fixture/rebuild-system-contracts.sh. boot.wasm in
+      # contracts/cutover is only the feature activator, not the bios.
+      - name: Build pinned eosio.bios (multikey and ceremony legs)
+        if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+        run: |
+          set -euo pipefail
+          git clone --quiet https://github.com/XPRNetwork/proton.contracts "$RUNNER_TEMP/proton.contracts"
+          git -C "$RUNNER_TEMP/proton.contracts" checkout --quiet 4315f5bf60b5aef1bbe0e550d4fece873e52250c
+          test "$(git -C "$RUNNER_TEMP/proton.contracts" rev-parse HEAD)" = "4315f5bf60b5aef1bbe0e550d4fece873e52250c"
+          curl --fail --location --silent --show-error https://github.com/EOSIO/eosio.cdt/releases/download/v1.7.0/eosio.cdt_1.7.0-1-ubuntu-18.04_amd64.deb --output "$RUNNER_TEMP/eosio.cdt.deb"
+          echo "f3784dacbc4e0b7ffd144edaa8bc10bb02c86e5b912c015bd505a0b55305db90  $RUNNER_TEMP/eosio.cdt.deb" | sha256sum --check -
+          mkdir -p "$RUNNER_TEMP/bios-out"
+          docker run --rm --platform linux/amd64 -v "$RUNNER_TEMP/proton.contracts:/src:ro" -v "$RUNNER_TEMP/bios-out:/out" -v "$RUNNER_TEMP/eosio.cdt.deb:/tmp/eosio.cdt.deb:ro" ubuntu:18.04 bash -euo pipefail -c '
+            dpkg -i /tmp/eosio.cdt.deb
+            bios=/src/contracts/eosio.bios
+            /usr/opt/eosio.cdt/1.7.0/bin/eosio-cpp --contract=eosio.bios --abigen --abigen_output=/out/eosio.bios.abi -R"$bios/ricardian" -I"$bios/include" -o=/out/eosio.bios.wasm "$bios/src/eosio.bios.cpp"'
+          test -s "$RUNNER_TEMP/bios-out/eosio.bios.wasm" && test -s "$RUNNER_TEMP/bios-out/eosio.bios.abi"
+
+      - name: Multikey schedule fixture (4 producers, distinct keys)
+        if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+        env:
+          BIOS_WASM: ${{ runner.temp }}/bios-out/eosio.bios.wasm
+          BIOS_ABI: ${{ runner.temp }}/bios-out/eosio.bios.abi
+        run: bash contracts/cutover/test-multikey-schedule.sh
+
+      - name: Ceremony faults (5 producers, partition, abort/return)
+        if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+        env:
+          BIOS_WASM: ${{ runner.temp }}/bios-out/eosio.bios.wasm
+          BIOS_ABI: ${{ runner.temp }}/bios-out/eosio.bios.abi
+        run: |
+          scripts/ci/ceremony-faults.sh --self-test
+          scripts/ci/ceremony-timing.sh --self-test
+          scripts/ci/ceremony-faults.sh --live

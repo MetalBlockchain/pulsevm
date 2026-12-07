@@ -55,3 +55,6 @@ plugins/build/
 !/fuzz/corpus/history_log/trace_log-zerolast581-inplace.log
 !/fuzz/corpus/history_log/trace_log-zeros581-then-data.log
 !/fuzz/corpus/history_log/trace_log-zerotail581.log
+
+# Python bytecode from CI judge scripts
+__pycache__/

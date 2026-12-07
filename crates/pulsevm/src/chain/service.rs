@@ -776,6 +776,8 @@ impl RpcService {
         let result = async {
             self.wait_for_block_slot().await?;
             let mut controller = self.controller.write().await;
+            // Empty unless built with the test-only `ci-fault-hooks` feature (fleet-faults D25).
+            super::fault_hooks::build_delay();
             controller
                 .build_block_with_outcomes(batch.transactions_mut())
                 .await

@@ -1,0 +1,226 @@
+name: Post-cut liveness
+
+# PKG-2: Paul's post-cut halts, reproduced on the imported fixture chain.
+# Each case boots the full handover with HANDOVER_FIXTURE=xpr and a
+# LIVENESS_CASE the hooks key off:
+#   normal         B02 schedule advance over >= 3 min, B18 protocol v3,
+#                  C01 200-transfer CPU burst, C07 exhausted payer,
+#                  C13 claimrewards/voterclaim, C21 msig across the cut,
+#                  A14 frozen msig point totals, G01 admitted == executed.
+#   wrong-key      B02 #107: the successor boots with a producer key that
+#                  does not match the registered key (pre-boot hook). The
+#                  run must refuse loudly (ERROR naming the producer),
+#                  never stall silently.
+#   election-halt  B03 #122: unregprod after LIVE must not halt the chain.
+#                  Listed in scripts/ci/known-failing.txt until #122 lands:
+#                  a reproduced halt passes with a warning, a pass fails
+#                  the job so the stale line gets deleted.
+# Heavy (a full rehearsal per case), so: path-filtered pull requests and
+# nightly only, never every push.
+
+on:
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'docker/handover/**'
+      - 'scripts/run-local.sh'
+      - 'scripts/verify-five-node-replay.sh'
+      - 'contracts/cutover/**'
+      - 'tools/xpr-chainbase-export/localnet/**'
+      - 'scripts/ci/**'
+      - 'crates/pulsevm/**'
+      - 'crates/pulsevm_core/**'
+      - 'crates/pulsevm_database/**'
+      - 'crates/pulsevm_chaindb/**'
+      - 'crates/pulsevm_arena/**'
+      - 'crates/pulsevm_chain_types/**'
+      - 'Cargo.lock'
+      - '.github/workflows/cutover-e2e.yml'
+      - '.github/workflows/postcut-liveness.yml'
+  schedule:
+    - cron: '41 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: postcut-liveness-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  METALGO_VERSION: v1.14.2-tahoe
+  RUNNER_COMMIT: 869d8a0cd62dac3a0fd1c503a36bdd6dfabda025
+  GO_VERSION: '1.26.10'
+
+jobs:
+  liveness:
+    name: liveness-${{ matrix.case }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        # populate now deploys the real pinned system contracts
+        # (docker/handover/fixtures/xpr/system, proton.contracts
+        # 4315f5bf), so election-halt runs on PRs too; a reproduced halt
+        # is judged through the #122 known-failing path below.
+        case: [normal, wrong-key, election-halt]
+    env:
+      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      XPR_NODEOS_IMAGE: pulsevm-leap:5.0.3-amd64
+      XPR_PLATFORM: linux/amd64
+      TERMINAL_HEIGHT: '150'
+      HANDOVER_WORK_DIR: /tmp/pulsevm-handover
+      HANDOVER_FIXTURE: xpr
+      LIVENESS_CASE: ${{ matrix.case }}
+      PULSEVM_SIGNING_CHAIN_ID: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+      PULSEVM_LOG_LEVEL: debug
+      PULSEVM_STATE_ROOT_LOG_EVERY: '1'
+
+    steps:
+
+      - name: Configure LLVM APT repository
+        run: wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key|sudo apt-key add - && sudo echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y gcc-13 cmake zlib1g-dev pkg-config llvm-22-dev libpolly-22-dev python3 jq lsof curl wabt
+
+      - name: Checkout source code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Judge self-tests (offline, fail fast)
+        run: |
+          python3 scripts/ci/lib/post_cut_judge.py --self-test
+          python3 scripts/ci/ledger-crosscheck.py --self-test
+          bash scripts/ci/known-failing.sh check-list
+          bash -n scripts/ci/hooks/pre-boot.d/20-wrong-key.sh
+          bash -n scripts/ci/hooks/post-live.d/20-liveness.sh
+          bash -n scripts/ci/hooks/post-live.d/22-precut-dedupe.sh
+          bash -n scripts/ci/hooks/post-live.d/25-transfer-burst.sh
+          bash -n scripts/ci/postcut-transfer-burst.sh
+
+      - name: Set up Node for the SHiP follower
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.12.0'
+
+      - name: Install SHiP client dependencies
+        working-directory: scripts/ci/clients
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm audit --audit-level=high
+          node --check ship-follower.mjs
+
+      - name: Free disk space if needed
+        run: bash .github/scripts/ensure-disk-space.sh 40
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - name: Install Protobuf (protoc)
+        uses: ./.github/actions/setup-protoc
+        with:
+          version: '27.1'
+
+      # Restore-only: cutover-e2e's clean leg owns saving the shared
+      # "release" key; this workflow adds no new cache entries.
+      - name: Cache cargo registry and dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release
+          save-if: false
+
+      - name: Build the pinned Leap image
+        run: docker build -t "$XPR_NODEOS_IMAGE" -f tools/xpr-chainbase-export/localnet/Dockerfile.leap-amd64 tools/xpr-chainbase-export/localnet
+
+      - name: MetalGo and the patched metal-network-runner
+        uses: ./.github/actions/metal-binaries
+        with:
+          metalgo-version: ${{ env.METALGO_VERSION }}
+          runner-commit: ${{ env.RUNNER_COMMIT }}
+          runner-patches: docker/handover/patches/metal-network-runner-startup-timeout.patch
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Cutover with the liveness case
+        if: ${{ matrix.case == 'normal' }}
+        env:
+          METALGO_EXEC_PATH: ${{ github.workspace }}/metalgo/build/metalgo
+          METAL_NETWORK_RUNNER_PATH: ${{ github.workspace }}/metal-network-runner/bin/metal-network-runner
+        run: |
+          set -o pipefail
+          ./docker/handover/run-handover.sh start 2>&1 | tee "$RUNNER_TEMP/handover.log"
+          grep -q '^handover: PASS' "$RUNNER_TEMP/handover.log"
+
+      # The wrong-key boot can never reach LIVE. The run is bounded, must
+      # not print PASS, and the node logs must carry an ERROR naming the
+      # producer (judged offline; routed through known-failing so listing
+      # post-cut-liveness:wrong-key for #107 flips the semantics the day a
+      # start-time refusal lands).
+      - name: Wrong-key boot must refuse loudly
+        if: ${{ matrix.case == 'wrong-key' }}
+        env:
+          METALGO_EXEC_PATH: ${{ github.workspace }}/metalgo/build/metalgo
+          METAL_NETWORK_RUNNER_PATH: ${{ github.workspace }}/metal-network-runner/bin/metal-network-runner
+        run: |
+          set -o pipefail
+          timeout 2700 ./docker/handover/run-handover.sh start 2>&1 | tee "$RUNNER_TEMP/handover.log" || true
+          if grep -q '^handover: PASS' "$RUNNER_TEMP/handover.log"; then
+            echo "::error::wrong-key boot unexpectedly reached handover PASS"
+            exit 1
+          fi
+          cat "$HANDOVER_WORK_DIR/five-node.log" "$RUNNER_TEMP/handover.log" > "$RUNNER_TEMP/wrong-key.log" 2>/dev/null || true
+          find /tmp -maxdepth 4 -path '*node[1-5]/logs/*.log' -exec cat {} + >> "$RUNNER_TEMP/wrong-key.log" 2>/dev/null || true
+          bash scripts/ci/known-failing.sh run post-cut-liveness:wrong-key -- \
+            python3 scripts/ci/lib/post_cut_judge.py wrong-key-log "$RUNNER_TEMP/wrong-key.log" "${PULSEVM_PRODUCER_NAME:-pulse}"
+
+      # A reproduced halt makes the hook exit 42 and the rehearsal fail;
+      # the recorded evidence is re-judged through known-failing.txt
+      # (post-cut-liveness:election-halt, #122). Exit 43 (fixture still
+      # deploys the synthetic stand-in) is a hard failure with its marker.
+      - name: Election removing every validator
+        if: ${{ matrix.case == 'election-halt' }}
+        env:
+          METALGO_EXEC_PATH: ${{ github.workspace }}/metalgo/build/metalgo
+          METAL_NETWORK_RUNNER_PATH: ${{ github.workspace }}/metal-network-runner/bin/metal-network-runner
+        run: |
+          set -o pipefail
+          ./docker/handover/run-handover.sh start 2>&1 | tee "$RUNNER_TEMP/handover.log" || true
+          election="$HANDOVER_WORK_DIR/hooks/post-live--20-liveness.sh.election.json"
+          if [ -f "$election" ]; then
+            bash scripts/ci/known-failing.sh run post-cut-liveness:election-halt -- \
+              python3 scripts/ci/lib/post_cut_judge.py election "$election"
+          else
+            echo "::error::no election evidence at $election (hook blocked or the rehearsal failed earlier); see handover.log"
+            grep -n 'BLOCKED' "$HANDOVER_WORK_DIR/hooks/"*.log || true
+            exit 1
+          fi
+
+      - name: Collect logs
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/evidence"
+          cp "$RUNNER_TEMP"/*.log "$RUNNER_TEMP/evidence/" 2>/dev/null || true
+          find "$HANDOVER_WORK_DIR" -maxdepth 2 -name '*.log' -exec cp {} "$RUNNER_TEMP/evidence/" \; 2>/dev/null || true
+          find "$HANDOVER_WORK_DIR/hooks" -maxdepth 1 -name '*.json' -exec cp {} "$RUNNER_TEMP/evidence/" \; 2>/dev/null || true
+          find /tmp -maxdepth 4 -path '*node[1-5]/logs/*.log' -exec sh -c 'cp "$1" "$2/$(echo "$1" | tr / _)"' _ {} "$RUNNER_TEMP/evidence" \; 2>/dev/null || true
+          cp "$HANDOVER_WORK_DIR"/*.json "$RUNNER_TEMP/evidence/" 2>/dev/null || true
+          docker ps -a > "$RUNNER_TEMP/evidence/docker-ps.txt" 2>&1 || true
+
+      - name: Upload the evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: postcut-liveness-${{ matrix.case }}-evidence
+          path: ${{ runner.temp }}/evidence
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Stop the networks
+        if: always()
+        run: ./docker/handover/run-handover.sh stop || true

@@ -50,6 +50,24 @@ if [[ "${1:-}" == "--self-test" ]]; then
     printf '0 10 10 10\n1000 11 11 11\n11000 12 13 12\n22000 12 13 12\n' >"$tmp/stalled"
     if judge stall "$tmp/stalled" 10 1 0 >/dev/null 2>&1; then echo "self-test FAIL: a stalled window passed" >&2; exit 1; fi
     echo "self-test ok: a window in which a survivor made no block fails the upgrade"
+    # D18 summaries-enabled verdicts, through the shell path.
+    python3 -I "$CI_LIB_DIR/compat_judge.py" self-test | grep -E 'upgrade-summaries|v4-refusal'
+    printf 'node 1 warnings=1 old_present=0 serving=1\n' >"$tmp/summaries"
+    judge upgrade-summaries "$tmp/summaries" >/dev/null || { echo "self-test FAIL: one warning + deleted + serving did not pass" >&2; exit 1; }
+    echo "self-test ok: exactly one PVMSUM warning, old summary deleted, serving passes"
+    printf 'node 1 warnings=2 old_present=0 serving=1\n' >"$tmp/summaries"
+    if judge upgrade-summaries "$tmp/summaries" >/dev/null 2>&1; then echo "self-test FAIL: two warnings from one process passed" >&2; exit 1; fi
+    echo "self-test ok: two PVMSUM warnings from one process fails"
+    printf 'node 1 warnings=1 old_present=1 serving=1\n' >"$tmp/summaries"
+    if judge upgrade-summaries "$tmp/summaries" >/dev/null 2>&1; then echo "self-test FAIL: a surviving old summary passed" >&2; exit 1; fi
+    echo "self-test ok: an old summary that was not deleted fails"
+    # B19 previous-build-refuses-v4 verdicts, through the shell path.
+    printf 'error: protocol version 4 is not supported by this build; refusing to start\n' >"$tmp/v4log"
+    judge v4-refusal "$tmp/v4log" >/dev/null || { echo "self-test FAIL: an explicit v4 refusal did not pass" >&2; exit 1; }
+    echo "self-test ok: a previous build refusing v4 passes"
+    printf 'started fine\nserving=1\n' >"$tmp/v4log"
+    if judge v4-refusal "$tmp/v4log" >/dev/null 2>&1; then echo "self-test FAIL: a previous build serving on v4 data passed" >&2; exit 1; fi
+    echo "self-test ok: a previous build serving on v4 data fails"
     echo "self-test passed"
     exit 0
 fi
@@ -176,3 +194,63 @@ if [[ -d /proc ]]; then
     say "all $NODE_COUNT plugin processes run the current binary"
 fi
 say "PASS: $NODE_COUNT nodes upgraded from $(judge sha256 "$PREV_BIN" | cut -c1-16) to $(judge sha256 "$PLUGIN_BIN" | cut -c1-16) (modes: $MODES), head $(best_head)"
+
+# ---- D18: summaries enabled -------------------------------------------------
+# An older-format (PVMSUM02) summary left in a restarted process's summary
+# store is deleted at open with exactly one line naming both formats
+# (summary_store::log_removed_summary). Plant one beside its snapshot on a
+# stopped upgraded node -- the previous release's exact on-disk shape (see
+# summary_store's an_old_format_summary_is_deleted_at_open test) -- restart,
+# and judge the count. Skipped only when UPGRADE_SUMMARIES_LEG=0; if the
+# node kept no summaries directory the leg fails as proving nothing.
+if [[ "${UPGRADE_SUMMARIES_LEG:-1}" == 1 ]]; then
+    say "---- D18 summaries leg: one PVMSUM02/03 warning per process, old summary deleted"
+    snode=1
+    sdir="$(find "$(node_data_dir "$snode")/.." -maxdepth 4 -type d -name summaries 2>/dev/null | head -1)"
+    [[ -n "$sdir" ]] || sdir="$(find "$NETDIR/node$snode" -type d -name summaries 2>/dev/null | head -1)"
+    [[ -n "$sdir" ]] || fail "node$snode has no summaries directory: summaries are not enabled on this network, so the D18 leg proves nothing"
+    node_stop_clean "$snode"
+    height=999999001
+    python3 -c '
+import json, sys
+meta = {"height": int(sys.argv[2]), "id": "01" * 32,
+        "summary": (b"PVMSUM02 and whatever followed").hex(),
+        "hash": "02" * 32, "len": 10, "chunk_merkle_leaves": []}
+open(sys.argv[1], "w").write(json.dumps(meta))' "$sdir/$height.summary" "$height" \
+        || fail "could not plant the older-format summary meta"
+    printf '0123456789' >"$sdir/$height.snapshot"
+    warn_before="$(node_log_count "$snode" "deleted state summary")"
+    node_start "$snode"
+    serving=0; wait_node_serving "$snode" 300 && serving=1
+    [[ "$serving" == 1 ]] || explain_node "$snode"
+    warnings=$(( $(node_log_count "$snode" "deleted state summary") - warn_before )); [[ "$warnings" -lt 0 ]] && warnings=0
+    # The one warning must name both formats, not just any deletion.
+    pvmsum_line="$(node_logs "$snode" | grep -F "deleted state summary" | grep -F "PVMSUM02" | grep -F "PVMSUM03" | tail -1 || true)"
+    [[ -n "$pvmsum_line" ]] || warnings=0
+    old_present=0; [[ -e "$sdir/$height.summary" || -e "$sdir/$height.snapshot" ]] && old_present=1
+    printf 'node %s warnings=%s old_present=%s serving=%s\n' "$snode" "$warnings" "$old_present" "$serving" >"$WORK/upgrade-summaries.txt"
+    cp "$WORK/upgrade-summaries.txt" "$WORK/evidence/"
+    judge upgrade-summaries "$WORK/upgrade-summaries.txt" \
+        || fail "D18: the summaries-enabled restart did not warn exactly once and delete the old summary (see upgrade-summaries.txt)"
+    wait_caught_up "$snode" 300
+    say "D18 ok: exactly one PVMSUM02/03 warning in the restarted process, old summary deleted, node$snode serving"
+fi
+
+# ---- B19: the previous build refuses a v4 activation ------------------------
+# Needs a v4-activated network to point the previous build at; this harness
+# cannot activate v4 itself (activation is a scheduled on-chain upgrade, not
+# a chain-config knob). UPGRADE_V4_LOG_CMD is an operator command that starts
+# the previous build on v4-activated data and prints its log (it receives
+# PULSEVM_PREVIOUS_PLUGIN_BIN in its environment). Without it the leg is
+# BLOCKED, said out loud; with UPGRADE_REQUIRE_V4=1 that fails the run.
+if [[ -n "${UPGRADE_V4_LOG_CMD:-}" ]]; then
+    say "---- B19 leg: previous build on v4-activated data via UPGRADE_V4_LOG_CMD"
+    v4log="$WORK/v4-refusal.log"
+    PULSEVM_PREVIOUS_PLUGIN_BIN="$PREV_BIN" timeout "${UPGRADE_V4_TIMEOUT_SECS:-300}" bash -c "$UPGRADE_V4_LOG_CMD" >"$v4log" 2>&1 || true
+    cp "$v4log" "$WORK/evidence/"
+    judge v4-refusal "$v4log" || fail "B19: the previous build did not refuse the v4 activation (see v4-refusal.log)"
+    say "B19 ok: the previous build refuses to start on an unsupported protocol version"
+else
+    msg="B19 leg BLOCKED: no v4-activated fixture is available to this harness (set UPGRADE_V4_LOG_CMD to a command that starts the previous build on v4-activated data and prints its log); the previous-build-refuses-v4 case was NOT exercised"
+    if [[ "${UPGRADE_REQUIRE_V4:-0}" == 1 ]]; then fail "$msg"; else warn_annotation "$msg"; fi
+fi

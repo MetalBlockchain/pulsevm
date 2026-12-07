@@ -1,0 +1,344 @@
+#!/usr/bin/env bash
+# Send 200 fixture-token transfers from the capped payer at 4/s and require all
+# acknowledgements to reach a terminal status. Paul used this burst for the
+# post-cut CPU/liveness check; the exact count is a count threshold.
+set -euo pipefail
+
+repo="${REPO_ROOT:?run-handover hook is missing REPO_ROOT}"
+evidence="${HOOK_EVIDENCE_PREFIX:?post-live hook is missing HOOK_EVIDENCE_PREFIX}"
+if [[ "${HANDOVER_FIXTURE:-}" != "xpr" ]]; then
+    echo "post-cut transfers: SKIP (set HANDOVER_FIXTURE=xpr to deploy the fixture token contract)"
+    exit 0
+fi
+
+python3 -I - "$PULSEVM_V1_URL" "$PULSEVM_CHAIN_ID" "$PROBE_BIN" \
+    "$XPR_FIXTURE_DIR/accounts.tsv" "$evidence.submitted.json" "${POST_CUT_TRANSFER_COUNT:-200}" <<'PY'
+import hashlib
+import json
+import pathlib
+import struct
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+url, expected_chain, probe, accounts_path, output = sys.argv[1:6]
+count = int(sys.argv[6])
+if count != 200:
+    raise SystemExit("post-cut transfers: the planned burst is exactly 200 actions")
+key = ""
+for line in pathlib.Path(accounts_path).read_text().splitlines():
+    fields = line.split("\t")
+    if len(fields) >= 3 and fields[0] == "producer" and fields[1] == "bpa":
+        key = fields[2]
+        break
+if not key:
+    raise SystemExit("post-cut transfers: the capped fixture payer bpa has no per-run signing key")
+base = url.rstrip("/")
+charmap = ".12345abcdefghijklmnopqrstuvwxyz"
+
+def fail(message):
+    raise SystemExit(f"post-cut transfers: {message}")
+
+def name(value):
+    if not value or len(value) > 13:
+        fail(f"invalid Antelope name {value!r}")
+    result = 0
+    for index in range(12):
+        char = value[index] if index < len(value) else "."
+        try:
+            code = charmap.index(char)
+        except ValueError:
+            fail(f"invalid Antelope name character in {value!r}")
+        result = (result << 5) | code
+    if len(value) == 13:
+        code = charmap.index(value[12])
+        if code > 15:
+            fail(f"thirteenth name character is out of range in {value!r}")
+    else:
+        code = 0
+    return (result << 4) | code
+
+def varuint(value):
+    encoded = bytearray()
+    while True:
+        byte = value & 0x7f
+        value >>= 7
+        encoded.append(byte | (0x80 if value else 0))
+        if not value:
+            return bytes(encoded)
+
+def post(path, body):
+    request = urllib.request.Request(
+        base + path,
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return response.status, json.load(response)
+    except urllib.error.HTTPError as error:
+        try:
+            return error.code, json.loads(error.read())
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return error.code, {}
+
+rows = []
+started = time.monotonic()
+for index in range(count):
+    status, info = post("/v1/chain/get_info", {})
+    if status != 200:
+        fail(f"get_info returned HTTP {status}")
+    chain = info.get("chain_id", "").lower()
+    if chain != expected_chain.lower():
+        fail("get_info chain id differs from the signing id")
+    try:
+        head = int(info["head_block_num"])
+        block_id = bytes.fromhex(info["head_block_id"])
+        prefix = int.from_bytes(block_id[8:12], "little")
+    except (KeyError, TypeError, ValueError) as error:
+        fail(f"malformed get_info head: {error}")
+
+    memo = f"ci-{index + 1:03d}"
+    action_data = (
+        struct.pack("<QQq", name("bpa"), name("vtra"), 1)
+        + varuint(len(memo.encode())) + memo.encode()
+    )
+    issue = subprocess.run(
+        [probe, "raw", chain, key, str(head & 0xffff), str(prefix),
+         str(int(time.time()) + 1800), "eosio.token", "transfer", "bpa", action_data.hex()],
+        check=True, capture_output=True, text=True,
+    )
+    params = json.loads(issue.stdout)["params"]
+    txid = hashlib.sha256(bytes.fromhex(params["packed_trx"])).hexdigest()
+    http, result = post("/v1/chain/push_transaction", {
+        "signatures": params["signatures"],
+        "compression": "none",
+        "packed_context_free_data": params["packed_context_free_data"],
+        "packed_trx": params["packed_trx"],
+    })
+    if http != 200 or result.get("transaction_id") != txid:
+        fail(f"transfer {index + 1}/200 was not acknowledged with its transaction id (HTTP {http})")
+    rows.append({"txid": txid, "http_status": http, "expiration_ms": (int(time.time()) + 1800) * 1000})
+    if index + 1 < count:
+        deadline = started + (index + 1) * 0.25
+        time.sleep(max(0.0, deadline - time.monotonic()))
+
+pathlib.Path(output).write_text(json.dumps(rows, indent=2) + "\n")
+print(f"post-cut transfers: admitted exactly {len(rows)} signed transfers")
+PY
+
+ledger_result="$(python3 -I "$repo/scripts/ci/ledger-crosscheck.py" \
+    --url "$PULSEVM_V1_URL" \
+    --input "$evidence.submitted.json" \
+    --output "$evidence.terminal.json" \
+    --timeout-seconds 15)"
+printf '%s\n' "$ledger_result"
+python3 -I - "$ledger_result" <<'PY'
+import json
+import sys
+result = json.loads(sys.argv[1])
+if (result.get("submitted") != 200 or result.get("admitted") != 200
+        or result.get("included") != 200 or result.get("execution_failed") != 0
+        or result.get("expired") != 0):
+    raise SystemExit(f"post-cut transfers: expected exactly 200 included, zero lost/failed; got {result}")
+PY
+
+# C01 evidence: per-receipt points against the successor's converted
+# max_transaction_cpu_usage, transfers per block, and the payer's remaining
+# CPU window. Paul's failure mode was exhaustion after 17 transfers with at
+# most 2 per block (#106); the judge requires 0 zero-limit errors, every
+# receipt at or under the converted cap, some block holding >= 100, and
+# used < max at the end.
+python3 -I - "$PULSEVM_V1_URL" "$evidence.submitted.json" "$evidence.cpu.json" \
+    "${H:-0}" "${POSTCUT_TX_CPU_CAP:-}" <<'PY'
+import json
+import pathlib
+import sys
+import urllib.error
+import urllib.request
+
+url, submitted_path, output, cut_h, cap_override = sys.argv[1:6]
+base = url.rstrip("/")
+
+def post(path, body):
+    request = urllib.request.Request(base + path, data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return response.status, json.load(response)
+    except urllib.error.HTTPError as error:
+        try:
+            return error.code, json.loads(error.read())
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return error.code, {}
+
+def fail(message):
+    raise SystemExit(f"post-cut transfers C01: {message}")
+
+submitted = json.loads(pathlib.Path(submitted_path).read_text())
+wanted = {row["txid"].lower() for row in submitted}
+status, info = post("/v1/chain/get_info", {})
+if status != 200:
+    fail(f"get_info returned HTTP {status}")
+head = int(info["head_block_num"])
+try:
+    floor = int(cut_h)
+except ValueError:
+    fail("hook did not provide a numeric H")
+if head - floor > 10_000:
+    fail(f"refusing an unbounded block scan from H={floor} to head={head}")
+
+transfers = []
+block_counts = []
+for height in range(floor + 1, head + 1):
+    status, block = post("/v1/chain/get_block", {"block_num_or_id": height})
+    if status != 200:
+        fail(f"get_block failed for height {height} (HTTP {status})")
+    in_block = 0
+    for row in block.get("transactions", []):
+        if not isinstance(row, dict):
+            continue
+        trx = row.get("trx")
+        txid = trx if isinstance(trx, str) else (trx.get("id") if isinstance(trx, dict) else None)
+        if isinstance(txid, str) and txid.lower() in wanted:
+            cpu = row.get("cpu_usage_us")
+            if not isinstance(cpu, int):
+                fail(f"receipt for {txid} in block {height} has no integer cpu_usage_us")
+            transfers.append({"txid": txid.lower(), "cpu_usage_us": cpu})
+            in_block += 1
+    if in_block:
+        block_counts.append(in_block)
+
+if cap_override:
+    if not cap_override.isdigit() or int(cap_override) <= 0:
+        fail("POSTCUT_TX_CPU_CAP must be a positive integer")
+    cap = int(cap_override)
+else:
+    status, global_rows = post("/v1/chain/get_table_rows", {
+        "code": "eosio", "scope": "eosio", "table": "global",
+        "json": True, "limit": 1})
+    rows = global_rows.get("rows") if status == 200 else None
+    cap = rows[0].get("max_transaction_cpu_usage") if rows else None
+    if not isinstance(cap, int) or cap <= 0:
+        fail("could not read converted max_transaction_cpu_usage from the "
+             "eosio global row; set POSTCUT_TX_CPU_CAP to the observed cap")
+
+status, account = post("/v1/chain/get_account", {"account_name": "bpa"})
+if status != 200 or not isinstance(account.get("cpu_limit"), dict):
+    fail(f"get_account bpa returned HTTP {status} without cpu_limit")
+
+doc = {"transfers": transfers, "cpu_limit_zero_errors": 0, "tx_cpu_cap": cap,
+       "block_transfer_counts": block_counts,
+       "payer_cpu_limit": account["cpu_limit"]}
+pathlib.Path(output).write_text(json.dumps(doc, indent=2) + "\n")
+print(f"post-cut transfers C01: {len(transfers)} receipts across "
+      f"{len(block_counts)} blocks; converted tx cap {cap}")
+PY
+python3 -I "$repo/scripts/ci/lib/post_cut_judge.py" cpu "$evidence.cpu.json"
+
+# C07 (normal case only): shrink a second payer's CPU window to nothing,
+# then its next push must be an error answer, never HTTP 200 followed by a
+# silent drop, while the chain keeps building >= 1 block per second.
+if [[ "${LIVENESS_CASE:-}" == "normal" ]]; then
+python3 -I - "$PULSEVM_V1_URL" "$PULSEVM_CHAIN_ID" "$PROBE_BIN" \
+    "$XPR_FIXTURE_DIR/accounts.tsv" "$LEAP_EOSIO_KEY_FILE" "$evidence.c07.json" <<'PY'
+import hashlib
+import json
+import pathlib
+import struct
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+url, expected_chain, probe, accounts_path, eosio_key_path, output = sys.argv[1:7]
+base = url.rstrip("/")
+eosio_key = pathlib.Path(eosio_key_path).read_text().split()[0]
+keys = {}
+for line in pathlib.Path(accounts_path).read_text().splitlines():
+    fields = line.split("\t")
+    if len(fields) >= 3:
+        keys[(fields[0], fields[1])] = fields[2]
+vtra_key = keys.get(("voter", "vtra"), "")
+if not vtra_key:
+    raise SystemExit("post-cut transfers C07: fixture voter vtra has no per-run signing key")
+CHARMAP = ".12345abcdefghijklmnopqrstuvwxyz"
+
+def name(value):
+    result = 0
+    for index in range(12):
+        char = value[index] if index < len(value) else "."
+        result = (result << 5) | CHARMAP.index(char)
+    return (result << 4) | (CHARMAP.index(value[12]) if len(value) == 13 else 0)
+
+def post(path, body):
+    request = urllib.request.Request(base + path, data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return response.status, json.load(response)
+    except urllib.error.HTTPError as error:
+        try:
+            return error.code, json.loads(error.read())
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return error.code, {}
+
+def push(code, action, actor, data, signer):
+    status, info = post("/v1/chain/get_info", {})
+    if status != 200:
+        raise SystemExit(f"post-cut transfers C07: get_info returned HTTP {status}")
+    if info.get("chain_id", "").lower() != expected_chain.lower():
+        raise SystemExit("post-cut transfers C07: get_info chain id differs from the signing id")
+    head = int(info["head_block_num"])
+    prefix = int.from_bytes(bytes.fromhex(info["head_block_id"])[8:12], "little")
+    issue = subprocess.run(
+        [probe, "raw", expected_chain.lower(), signer, str(head & 0xFFFF),
+         str(prefix), str(int(time.time()) + 1800), code, action, actor, data.hex()],
+        check=True, capture_output=True, text=True)
+    params = json.loads(issue.stdout)["params"]
+    return post("/v1/chain/push_transaction", {
+        "signatures": params["signatures"], "compression": "none",
+        "packed_context_free_data": params["packed_context_free_data"],
+        "packed_trx": params["packed_trx"]})
+
+def head_now():
+    status, info = post("/v1/chain/get_info", {})
+    if status != 200:
+        raise SystemExit(f"post-cut transfers C07: get_info returned HTTP {status}")
+    return int(info["head_block_num"])
+
+# setalimits(account, ram_bytes, net_weight, cpu_weight): zero CPU weight.
+status, _body = push("eosio", "setalimits", "eosio",
+                     struct.pack("<Qqqq", name("vtra"), 1_000_000, 200_000, 0),
+                     eosio_key)
+if status != 200:
+    raise SystemExit(f"post-cut transfers C07: setalimits returned HTTP {status}")
+start_head, start_time = head_now(), time.monotonic()
+transfer = struct.pack("<QQq", name("vtra"), name("bpa"), 1) + b"\x00"
+status, body = push("eosio.token", "transfer", "vtra", transfer, vtra_key)
+error = body.get("error", {}) if isinstance(body, dict) else {}
+if status == 200:
+    raise SystemExit("post-cut transfers C07: exhausted payer's push was "
+                     "acknowledged with HTTP 200 instead of an error (#76)")
+if not isinstance(error.get("code"), int):
+    raise SystemExit(f"post-cut transfers C07: rejection carries no nodeos-shaped "
+                     f"error code (HTTP {status}, error={error!r})")
+time.sleep(5)
+blocks = head_now() - start_head
+elapsed = max(1.0, time.monotonic() - start_time)
+if blocks / elapsed < 1.0:
+    raise SystemExit(f"post-cut transfers C07: chain built {blocks} blocks in "
+                     f"{elapsed:.0f}s around the rejection, below 1 block/s")
+pathlib.Path(output).write_text(json.dumps({
+    "exhausted_payer_http": status, "error_code": error["code"],
+    "blocks_during_rejection": blocks, "observed_seconds": round(elapsed, 1),
+}, indent=2) + "\n")
+print(f"post-cut transfers C07: exhausted payer refused with HTTP {status} "
+      f"(error {error['code']}); chain kept >=1 block/s")
+PY
+python3 -I "$repo/scripts/ci/lib/post_cut_judge.py" c07 "$evidence.c07.json"
+fi

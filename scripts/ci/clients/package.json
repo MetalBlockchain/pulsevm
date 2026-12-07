@@ -7,10 +7,16 @@
     "node": ">=20"
   },
   "dependencies": {
+    "@proton/cli": "0.1.100",
     "@proton/js": "30.1.0",
-    "eosjs": "22.1.0"
+    "@wharfkit/antelope": "4.0.2",
+    "@wharfkit/session": "4.0.2",
+    "@wharfkit/wallet-plugin-privatekey": "4.0.2",
+    "eosjs": "22.1.0",
+    "ws": "8.23.1"
   },
   "overrides": {
-    "elliptic": "6.6.1"
+    "elliptic": "6.6.1",
+    "zod": "4.6.7"
   }
 }

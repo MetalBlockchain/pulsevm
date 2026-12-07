@@ -6630,6 +6630,86 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "known failing regression for #101; run through scripts/ci/xpr-import-gate.sh"]
+    fn refuses_sidecar_recv_sequences_that_exceed_global_action_sequence() {
+        let account = 11u64;
+        let code_hash = [0x5au8; 32];
+
+        let mut account_row = vec![0];
+        account_row.extend_from_slice(&account.to_le_bytes());
+        account_row.extend_from_slice(&7u32.to_le_bytes());
+        bytes(&mut account_row, &[]);
+
+        let mut metadata_row = vec![0];
+        metadata_row.extend_from_slice(&account.to_le_bytes());
+        metadata_row.push(0);
+        metadata_row.extend_from_slice(&0i64.to_le_bytes());
+        metadata_row.push(1);
+        metadata_row.extend_from_slice(&[0, 0]);
+        metadata_row.extend_from_slice(&code_hash);
+
+        let mut code_row = vec![0, 0, 0];
+        code_row.extend_from_slice(&code_hash);
+        bytes(&mut code_row, &[0, 97, 115, 109]);
+
+        let mut permission_row = vec![0];
+        permission_row.extend_from_slice(&account.to_le_bytes());
+        permission_row.extend_from_slice(&111u64.to_le_bytes());
+        permission_row.extend_from_slice(&0u64.to_le_bytes());
+        permission_row.extend_from_slice(&0i64.to_le_bytes());
+        permission_row.extend_from_slice(&0u32.to_le_bytes());
+        permission_row.extend_from_slice(&[0, 0, 0]);
+
+        let entry = StateHistoryEntry {
+            magic: 0,
+            block_id: [0; 32],
+            deltas: vec![
+                delta("account", account_row),
+                delta("account_metadata", metadata_row),
+                delta("code", code_row),
+                delta("permission", permission_row),
+            ],
+        };
+        let sidecar = DeferredTransactionSidecar {
+            version: DeferredTransactionSidecar::VERSION,
+            source_block_id: hex::encode(entry.block_id),
+            source_chain_id: None,
+            account_metadata: vec![AccountMetadataSidecarRow {
+                name: account,
+                // A +1 corruption of an otherwise all-zero counter set; the
+                // global sequence still records zero actions.
+                recv_sequence: 1,
+                auth_sequence: 0,
+                code_sequence: 0,
+                abi_sequence: 0,
+            }],
+            code: vec![CodeSidecarRow {
+                code_hash: hex::encode(code_hash),
+                vm_type: 0,
+                vm_version: 0,
+                code_ref_count: 1,
+                first_block_used: 1,
+            }],
+            permissions: vec![PermissionSidecarRow {
+                owner: account,
+                name: 111,
+                last_used: 0,
+            }],
+            global_action_sequence: 0,
+            input_transactions: vec![],
+            transactions: vec![],
+        };
+        let dir = TempDir::new().unwrap();
+        let mut db = Database::new(dir.path().to_str().unwrap(), 64 * 1024 * 1024).unwrap();
+
+        let result = hydrate_full_state_with_deferred_transactions(&mut db, &entry, Some(&sidecar));
+        assert!(
+            result.is_err(),
+            "accepted recv_sequence sum 1 with global_action_sequence 0"
+        );
+    }
+
+    #[test]
     fn rejects_sidecar_bookkeeping_that_does_not_cover_source_rows() {
         let sidecar = DeferredTransactionSidecar {
             version: DeferredTransactionSidecar::VERSION,
