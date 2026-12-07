@@ -2513,6 +2513,14 @@ fn confirmation_digest_json(
 /// disagree on what to sign).
 async fn print_digest(config: &LoadedConfig) -> Result<(), String> {
     reject_pin_aborted_round(config)?;
+    // The operator-facing digest command is a signing path for an external
+    // key holder too. Honor the persisted refusal before reading the chain or
+    // printing any digest, just as the local signer does.
+    if let Some(reason) = signing_refusal(config) {
+        return Err(format!(
+            "{SIGNING_REFUSED_PREFIX}{reason} (the pause is unaffected)"
+        ));
+    }
     let client = build_client(config)?;
     let view = read_view(&client, config).await?;
     let pause_height = config.inner.pause_height.unwrap_or(config.inner.height);
