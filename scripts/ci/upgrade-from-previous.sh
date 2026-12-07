@@ -207,11 +207,14 @@ if [[ "${UPGRADE_SUMMARIES_LEG:-1}" == 1 ]]; then
     say "---- D18 summaries leg: one PVMSUM02/03 warning per process, old summary deleted"
     snode=1
     summary_format_warning_count() { # $1=node, $2=planted summary height
+        # The same tracing line is mirrored in the node log and captured
+        # restart stdout; count distinct records, not copies across sinks.
         node_logs "$1" \
             | grep -F "deleted state summary" \
             | grep -F "PVMSUM02" \
             | grep -F "PVMSUM03" \
             | grep -F "$2.summary" \
+            | sort -u \
             | wc -l || true
     }
     sdir="$(find "$(node_data_dir "$snode")/.." -maxdepth 4 -type d -name summaries 2>/dev/null | head -1)"
