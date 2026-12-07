@@ -9,6 +9,12 @@ if [[ "${HANDOVER_FIXTURE:-}" != xpr ]]; then
     echo "pre-cut replay: SKIP (requires HANDOVER_FIXTURE=xpr)"
     exit 0
 fi
+if [[ "${HANDOVER_SIDECAR:-0}" != 1 ]]; then
+    # SHiP v0 omits the input-transaction dedupe table. The sidecar-enabled
+    # XPR workflow below exercises this assertion against the imported rows.
+    echo "pre-cut replay: SKIP (SHiP-only export omits input-transaction dedupe rows)"
+    exit 0
+fi
 
 python3 -I - "$PULSEVM_V1_URL" "$PULSEVM_CHAIN_ID" "$XPR_FIXTURE_DIR" "$H" \
     "$HOOK_EVIDENCE_PREFIX.dedupe.json" "${PROBE_BIN:?hook is missing PROBE_BIN}" \
