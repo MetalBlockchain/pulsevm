@@ -723,6 +723,19 @@ cmd_start() {
     (cd "$REPO_ROOT" && cargo build --locked --release -p pulsevm_core --example xpr_scan_contract_votes) || fail "scanner build failed"
     SCANNER_BIN="$REPO_ROOT/target/release/examples/xpr_scan_contract_votes"
     [[ -x "$SCANNER_BIN" ]] || fail "scanner missing: $SCANNER_BIN"
+    # Build the XPR conversion and verification tools while the source chain
+    # is still running. Their cold Cargo builds must not consume the pause to
+    # LIVE window measured by the rehearsal.
+    if xpr_fixture_enabled; then
+        (cd "$REPO_ROOT" && cargo build --locked -p pulsevm_database --example xpr_snapshot_schedule) \
+            || fail "schedule preflight build failed"
+        (cd "$REPO_ROOT" && cargo build --locked -p pulsevm_database --example xpr_import_check) \
+            || fail "checkpoint import tool build failed"
+        (cd "$REPO_ROOT" && cargo build --locked --release --example xpr_attach_source_block) \
+            || fail "attach tool build failed"
+        (cd "$REPO_ROOT" && cargo build --locked --release -p pulsevm_core --example xpr_verify_manifest) \
+            || fail "manifest verifier build failed"
+    fi
     # A rehearsal proves a halt at H on a FRESH chain: drop the compose
     # volumes first. Without this, reruns resume the previous run's chain
     # from its named volume, so traffic/boundary account creation collides
@@ -2569,9 +2582,11 @@ print(s)")"
         # on the XPR fixture after migration instead of being dropped at the
         # RAM-usage verification step.
         probe_tx="$("$PROBE_BIN" newaccount-ram "$new_chain" "$PULSEVM_PRODUCER_KEY" "$new_head" "$ref_prefix" "$exp" "$dname")"
-        txid="$(rpc_call "$rpc_url" "$probe_tx" \
-            | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["txID"])')" \
-            || fail "first-transaction submission failed"
+        issue_response="$(curl --silent --show-error --max-time 15 -X POST "$rpc_url" \
+            -H 'Content-Type: application/json' -d "$probe_tx" 2>&1 || true)"
+        txid="$(printf '%s' "$issue_response" \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["txID"])' 2>/dev/null || true)"
+        [[ -n "$txid" ]] || fail "first-transaction submission failed: $issue_response"
         echo "handover: new-network tx $dname: $txid"
         phase3="$(printf '%s' "$phase3" | python3 -c "import json,sys; l=json.load(sys.stdin); l.append({\"name\": \"$dname\", \"txid\": \"$txid\"}); print(json.dumps(l))")"
     done
@@ -2602,6 +2617,7 @@ print(s)")"
     next_id="$(rpc_call "$rpc_url" '{"jsonrpc":"2.0","id":1,"method":"pulsevm.getBlock","params":{"block_num_or_id":"'"$((H + 1))"'"}}' \
         | python3 -c 'import json,sys; b=json.load(sys.stdin)["result"]; print(b["previous"], b["block_num"])')"
     [[ "$next_id" == "$H_ID $((H + 1))" ]] || fail "continuity broken: block H+1 parent is $next_id, expected parent $H_ID"
+    echo "handover: LIVE: successor produced H+1=$((H + 1)) on parent $H_ID"
     # State equivalence: every pre-halt traffic account must read back on
     # the new network with byte-identical authorities. Key strings differ
     # by format (EOS legacy vs PUB_K1_) but carry the same 33-byte payload,

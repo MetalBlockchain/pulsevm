@@ -21,15 +21,22 @@ class JudgeError(Exception):
 
 
 def _error_text(body):
-    if not isinstance(body, dict):
-        return ""
-    error = body.get("error") or {}
-    if not isinstance(error, dict):
-        return str(error).lower()
-    parts = [str(error.get("name", "")), str(error.get("what", ""))]
-    for detail in error.get("details", []) or []:
-        if isinstance(detail, dict):
-            parts.append(str(detail.get("message", "")))
+    parts = []
+
+    def collect(value):
+        # Nodeos-compatible errors may put the useful text in details,
+        # message, or a nested data object depending on which route rejected
+        # the transaction. Walk the response instead of assuming one shape.
+        if isinstance(value, str):
+            parts.append(value)
+        elif isinstance(value, dict):
+            for child in value.values():
+                collect(child)
+        elif isinstance(value, list):
+            for child in value:
+                collect(child)
+
+    collect(body)
     return " ".join(parts).lower()
 
 
@@ -49,7 +56,8 @@ def classify(status, body):
         return "duplicate"
     if ("unsatisfied_authorization" in text or "missing authority" in text
             or "do not satisfy declared authorizations" in text
-            or "missing_auth" in text):
+            or "missing_auth" in text or "authoriz" in text
+            or "unauthorized" in text):
         return "authority"
     if "signature" in text or "recover" in text:
         return "signature"
@@ -136,6 +144,12 @@ def self_test():
     accepted = {"transaction_id": "ab" * 32}
     authority = {"error": {"name": "unsatisfied_authorization",
                            "what": "Provided keys do not satisfy declared authorizations"}}
+    nested_authority = {
+        "code": 500,
+        "message": "Internal Service Error",
+        "error": {"data": {"name": "transaction_exception",
+                            "message": "transaction authorization failed"}},
+    }
     challenge = {"error": {"name": "tx_validation_exception",
                            "what": "wrong WebAuthn challenge"}}
     origin = {"error": {"name": "tx_validation_exception",
@@ -146,6 +160,8 @@ def self_test():
         ("wa accept passes", "wa-accept", 200, accepted, True),
         ("wa accept challenged fails", "wa-accept", 500, challenge, False),
         ("unauthorized r1 refused passes", "neg-unauthorized-r1", 500, authority, True),
+        ("nested nodeos authorization refusal passes",
+         "neg-unauthorized-r1", 500, nested_authority, True),
         ("unauthorized r1 accepted fails", "neg-unauthorized-r1", 200, accepted, False),
         ("wrong key type refused passes", "neg-wrong-key-type", 500, authority, True),
         ("wrong key type duplicate does not prove the gate",

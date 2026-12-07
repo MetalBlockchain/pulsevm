@@ -160,5 +160,9 @@ pathlib.Path(out_path).write_text(json.dumps(results, indent=2) + "\n")
 print("r1-webauthn: submitted 2 acceptance and 4 negative cases")
 PYEOF
 
-python3 -I "$judge" results "$results" >"$evidence.verdict.json"
+if ! python3 -I "$judge" results "$results" >"$evidence.verdict.json"; then
+    echo "r1-webauthn: response records for diagnosis:"
+    cat "$results"
+    exit 1
+fi
 echo "r1-webauthn: R1 and WebAuthn accepted; four negatives refused for the right reasons"
