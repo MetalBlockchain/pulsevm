@@ -2566,7 +2566,11 @@ print(s)")"
     phase3='[]'
     for i in 1 2 3 4 5; do
         dname="${dtag}${i}"
-        probe_tx="$("$PROBE_BIN" newaccount "$new_chain" "$PULSEVM_PRODUCER_KEY" "$new_head" "$ref_prefix" "$exp" "$dname")"
+        # The real system contract charges RAM for newly created accounts.
+        # Include the RAM purchase in the probe transaction so it can execute
+        # on the XPR fixture after migration instead of being dropped at the
+        # RAM-usage verification step.
+        probe_tx="$("$PROBE_BIN" newaccount-ram "$new_chain" "$PULSEVM_PRODUCER_KEY" "$new_head" "$ref_prefix" "$exp" "$dname")"
         txid="$(rpc_call "$rpc_url" "$probe_tx" \
             | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["txID"])')" \
             || fail "first-transaction submission failed"
