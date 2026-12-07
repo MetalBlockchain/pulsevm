@@ -579,17 +579,17 @@ os.chmod(work / "precut-transfer.id", 0o600)
 # row only in sidecar-enabled runs, where the complete Chainbase sidecar carries
 # those fields across import. SHiP-only rehearsals create a post-cut deferred
 # row in 27-xpr-delta-writes.sh instead.
+# Deferred execution requires the sender's eosio.code virtual permission,
+# including for the post-cut SHiP delta created in SHiP-only rehearsals.
+_code_auth = (struct.pack("<I", 1) + varuint(1) + pack_public_key(eosio_pub)
+              + struct.pack("<H", 1) + varuint(1)
+              + struct.pack("<QQH", name("xprfixtest"), name("eosio.code"), 1)
+              + varuint(0))
+raw_action("eosio", "updateauth", "xprfixtest",
+           struct.pack("<QQQ", name("xprfixtest"), name("active"), name("owner"))
+           + _code_auth, eosio_key)
+
 if sidecar_enabled:
-    # A deferred transaction is authorized by the sender's eosio.code virtual
-    # permission only, so xprfixtest@active must list xprfixtest@eosio.code as
-    # a satisfying account weight (the standard code-permission grant).
-    _code_auth = (struct.pack("<I", 1) + varuint(1) + pack_public_key(eosio_pub)
-                  + struct.pack("<H", 1) + varuint(1)
-                  + struct.pack("<QQH", name("xprfixtest"), name("eosio.code"), 1)
-                  + varuint(0))
-    raw_action("eosio", "updateauth", "xprfixtest",
-               struct.pack("<QQQ", name("xprfixtest"), name("active"), name("owner"))
-               + _code_auth, eosio_key)
 
     # Pending delayed transaction (delay_sec=600) via xprfixtest's
     # send_deferred wrapper; its action increments the mark counter.
