@@ -239,10 +239,11 @@ jobs:
             grep -q 'handover: PASS' "$RUNNER_TEMP/handover.log"
           fi
 
-      # B08: pause->LIVE <= 126 s (2x Paul's 62.9 s), published to the job
-      # summary. The schedule (nightly) run repeats this across scenarios.
+      # B08 measures the clean cutover against 2x Paul's 62.9 s. Fault and
+      # multikey scenarios exercise different paths (including a locally
+      # discovered platform id) and are not latency samples for this budget.
       - name: Pause to LIVE timing (B08)
-        if: ${{ matrix.scenario != 'wrong-key' }}
+        if: ${{ matrix.scenario == 'clean' }}
         run: scripts/ci/ceremony-timing.sh "$RUNNER_TEMP/handover.log"
 
       # B07: snapshot at H with 4 producers and LIB advancing on EVERY Leap
