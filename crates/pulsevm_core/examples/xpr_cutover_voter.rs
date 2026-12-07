@@ -1942,9 +1942,17 @@ async fn unsigned_confirmation(
     }
     let missing = missing_confirmation_inputs(&config.inner.confirmation);
     if !missing.is_empty() {
+        let signing_domain_detail = if config.inner.confirmation.migration_genesis.is_none()
+            && config.inner.confirmation.platform_chain_id.is_none()
+        {
+            "; successor signing id not checked yet"
+        } else {
+            ""
+        };
         return Err(format!(
-            "signing blocked (the pause is unaffected): {} not set yet; the voter signs only a checkpoint it derived, a genesis it read and a platform id it was configured with",
-            missing.join(", ")
+            "signing blocked (the pause is unaffected): {} not set yet; the voter signs only a checkpoint it derived, a genesis it read and a platform id it was configured with{}",
+            missing.join(", "),
+            signing_domain_detail,
         ));
     }
     let own_checkpoint = checkpoint.as_deref().ok_or_else(|| {

@@ -20,7 +20,7 @@
 # Machinery is reused from test-multikey-schedule.sh (5-producer schedule via
 # boot + eosio.bios setprods) and test-voter.sh (voter configs, coordinator).
 # BIOS_WASM/BIOS_ABI must point at a pinned eosio.bios build (see
-# cutover-fixtures.yml: built from proton.contracts 4315f5bf with CDT 1.7.0).
+# cutover-fixtures.yml: built from EOSIO contracts v1.9.1 with CDT 1.7.0).
 # Nothing here touches mainnet; every key is generated per run.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -37,8 +37,8 @@ WORK="$(mktemp -d /tmp/cutover-ceremony.XXXXXX)"
 PROJECT="pulsevm-ceremony-$$"
 NET="${PROJECT}-net"
 RECORD="${CEREMONY_RECORD_JSON:-$WORK/ceremony-record.json}"
-BIOS_WASM="${BIOS_WASM:-$REPO_ROOT/../proton.contracts/build/contracts/eosio.bios/eosio.bios.wasm}"
-BIOS_ABI="${BIOS_ABI:-$REPO_ROOT/../proton.contracts/build/contracts/eosio.bios/eosio.bios.abi}"
+BIOS_WASM="${BIOS_WASM:-$REPO_ROOT/../eosio.contracts/build/contracts/eosio.bios/eosio.bios.wasm}"
+BIOS_ABI="${BIOS_ABI:-$REPO_ROOT/../eosio.contracts/build/contracts/eosio.bios/eosio.bios.abi}"
 NODES=(ceremony-eosio ceremony-a ceremony-b ceremony-c ceremony-d ceremony-e)
 BP_NAMES=(bpatest bpbtast bpctest bpdtast bpetest)
 # BP account names must be valid (a-z1-5, <=12): use simple distinct names.
@@ -59,7 +59,7 @@ cleanup() {
     echo "ceremony-faults-rig: work dir $WORK (record: $RECORD)"
 }
 trap cleanup EXIT
-[[ -f "$BIOS_WASM" && -f "$BIOS_ABI" ]] || fail "eosio.bios artifacts not found (set BIOS_WASM/BIOS_ABI; CI builds them pinned from proton.contracts 4315f5bf)"
+[[ -f "$BIOS_WASM" && -f "$BIOS_ABI" ]] || fail "eosio.bios artifacts not found (set BIOS_WASM/BIOS_ABI; CI builds them from EOSIO/eosio.contracts v1.9.1)"
 echo "ceremony-faults-rig: building tools..."
 (cd "$REPO_ROOT" && cargo build --locked -p pulsevm_core --example xpr_cutover_voter --example make_probe_tx --example xpr_halt_ceremony) || fail "tool build failed"
 PROBE="$REPO_ROOT/target/debug/examples/make_probe_tx"

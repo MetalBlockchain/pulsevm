@@ -7,7 +7,7 @@
 # the schedule activates, every member produces under its own key, and the
 # header state the attach tool captures at H lists all four keys.
 #
-# The bios wasm is a build artifact of the proton.contracts checkout
+# The bios wasm is a build artifact of the EOSIO/eosio.contracts checkout
 # (BIOS_WASM / BIOS_ABI override the default sibling-checkout path).
 #
 # Nothing here touches mainnet.
@@ -30,8 +30,8 @@ API="http://127.0.0.1:${PORT}"
 WORK="$(mktemp -d /tmp/cutover-multikey.XXXXXX)"
 NET="cutover-multikey-net"
 NODES=(cutover-mk-eosio cutover-mk-a cutover-mk-b cutover-mk-c cutover-mk-d)
-BIOS_WASM="${BIOS_WASM:-$REPO_ROOT/../proton.contracts/build/contracts/eosio.bios/eosio.bios.wasm}"
-BIOS_ABI="${BIOS_ABI:-$REPO_ROOT/../proton.contracts/build/contracts/eosio.bios/eosio.bios.abi}"
+BIOS_WASM="${BIOS_WASM:-$REPO_ROOT/../eosio.contracts/build/contracts/eosio.bios/eosio.bios.wasm}"
+BIOS_ABI="${BIOS_ABI:-$REPO_ROOT/../eosio.contracts/build/contracts/eosio.bios/eosio.bios.abi}"
 
 fail() { echo "cutover-multikey: FAIL: $*" >&2; exit 1; }
 pass() { echo "cutover-multikey: ok: $*"; }
