@@ -63,6 +63,7 @@ matrix_args=()
 if [[ "${HANDOVER_FIXTURE:-}" == xpr ]]; then
     # vtra is fixture voter 1 (populate.sh fixture_name "vtr" 1), staked by
     # its vote, so get_account must carry the voter fields.
+    matrix_args+=(--xpr-fixture)
     matrix_args+=(--account vtra)
 fi
 PARITY_API_URL="$url" node "$clients_dir/client-matrix.mjs" ${matrix_args[@]+"${matrix_args[@]}"}

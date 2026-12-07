@@ -9,10 +9,11 @@
 // and "cannot delete a linked authority; unlink it first."
 // (crates/pulsevm_database/src/database.rs, delete_auth), each asserted by the
 // #75 unit tests in crates/pulsevm_unittests/src/unittests/auth_tests.rs;
-// get_block -1 answers
-// 400 unknown_block_exception; server_version_string is not the "v5.0.3"
-// literal. Push responses are judged from captured evidence (--responses,
-// written by the post-live client hook); read-only entries run live.
+// get_block -1 answers 400 unknown_block_exception; server_version_string
+// carries the PulseVM build id. The float64 producer-index query runs only
+// against the XPR fixture, whose real system contract declares that index.
+// Push responses are judged from captured evidence (--responses, written by
+// the post-live client hook); read-only entries run live.
 //
 // Live reads: PARITY_API_URL=<base> node client-matrix.mjs [--account voter]
 // Judge file: node client-matrix.mjs --responses captured.json
@@ -130,8 +131,9 @@ if (respIdx >= 0 && args[respIdx + 1]) {
 }
 
 const base = (process.env.PARITY_API_URL || '').replace(/\/+$/, '');
+const xprFixture = args.includes('--xpr-fixture');
 const voter = (args.includes('--account') ? args[args.indexOf('--account') + 1] : '') || process.env.PARITY_VOTER || '';
-if (!base) { console.error('usage: client-matrix.mjs --self-test | --responses file | PARITY_API_URL=<base> [--account voter]'); process.exit(2); }
+if (!base) { console.error('usage: client-matrix.mjs --self-test | --responses file | PARITY_API_URL=<base> [--xpr-fixture] [--account voter]'); process.exit(2); }
 const post = async (path, body) => {
   const res = await fetch(`${base}${path}`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -141,14 +143,22 @@ const post = async (path, body) => {
 };
 try {
   const info = await post('/v1/chain/get_info', {});
+  const head = Number(info.body.head_block_num);
+  let txBlock = { status: 200, body: { transactions: [] } };
+  for (let height = head; height >= Math.max(1, head - 64); height -= 1) {
+    const candidate = await post('/v1/chain/get_block', { block_num_or_id: height });
+    if (candidate.status !== 200) continue;
+    txBlock = candidate;
+    if ((candidate.body.transactions || []).some((t) => t.trx && typeof t.trx === 'object')) break;
+  }
   const responses = {
     server_version: info,
     get_block_minus_one: await post('/v1/chain/get_block', { block_num_or_id: -1 }),
-    producers_by_total_votes: await post('/v1/chain/get_table_rows', {
-      json: true, code: 'eosio', scope: 'eosio', table: 'producers', index_position: 2, key_type: 'float64', limit: 10,
-    }),
-    get_block_trx_id: await post('/v1/chain/get_block', { block_num_or_id: info.body.head_block_num }),
+    get_block_trx_id: txBlock,
   };
+  if (xprFixture) responses.producers_by_total_votes = await post('/v1/chain/get_table_rows', {
+    json: true, code: 'eosio', scope: 'eosio', table: 'producers', index_position: 2, key_type: 'float64', limit: 10,
+  });
   if (voter) responses.staked_voter_account = await post('/v1/chain/get_account', { account_name: voter });
   const passed = judgeResponses(responses, process.env.PARITY_BUILD_ID || '');
   console.log(`client matrix (live reads) passed: ${passed.join(', ')}`);

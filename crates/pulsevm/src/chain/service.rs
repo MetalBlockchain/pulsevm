@@ -1023,7 +1023,7 @@ impl RpcServer for RpcService {
             virtual_block_net_limit: db.get_virtual_block_net_limit()?,
             block_cpu_limit: db.get_block_cpu_limit()?,
             block_net_limit: db.get_block_net_limit()?,
-            server_version_string: "v5.0.3".to_owned(),
+            server_version_string: format!("v5.0.3-{}", env!("PULSEVM_BUILD_ID")),
             fork_db_head_block_id: head_block_id,
             fork_db_head_block_num: head_block.block_num(),
             server_full_version_string: "v5.0.3-d133c6413ce8ce2e96096a0513ec25b4a8dbe837"
@@ -1791,6 +1791,12 @@ mod tests {
         assert_eq!(response.state_summary_interval, 4096);
         assert!(response.state_sync_enabled);
         assert!(response.block_production_enabled);
+        assert_ne!(response.server_version_string, "v5.0.3");
+        assert!(
+            response
+                .server_version_string
+                .contains(env!("PULSEVM_BUILD_ID"))
+        );
 
         let json = serde_json::to_value(&response).unwrap();
         assert_eq!(json["protocol_version"], json!(1));

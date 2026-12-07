@@ -56,6 +56,9 @@ body over the 64 KiB query limit gets the 413 before the 501.
 
 Notes on individual routes:
 
+- `get_info.server_version_string` keeps the Leap-compatible `v5.0.3` prefix
+  and appends this PulseVM build's id, so client diagnostics identify the
+  running binary rather than reporting only the upstream compatibility target.
 - `get_block` returns each packed transaction with its structurally decoded
   transaction and action objects (action data stays raw bytes; pollers use the
   chain's ABI). Blocks carry `header_extensions` (as `[[id, "hex"]]`) and
