@@ -156,15 +156,17 @@ func TestProtocolUpgradeScheduleFromMetalGo(t *testing.T) {
 	restartCancel()
 	require.NoError(err)
 
-	// A future unsupported entry is valid before activation. Every real MetalGo
-	// node must reinitialize the plugin, remain healthy, and still report the
-	// same active and compiled versions at the accepted head.
+	// A future unsupported entry is valid before activation. A rolling MetalGo
+	// restart can let the remaining validators produce the H-1 empty block, so
+	// require that activation H is still ahead instead of requiring a frozen
+	// head. Every node must reinitialize the plugin and report the same active
+	// and compiled versions.
 	for i := range network.Nodes {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		info, err := GetInfo(ctx, chainRPCURI(network, i, chainID))
 		cancel()
 		require.NoError(err, "getInfo from node %d after restart", i)
-		require.Equal(initial.HeadBlockNum, info.HeadBlockNum, "node %d head moved during restart", i)
+		require.Less(info.HeadBlockNum, activationHeight, "node %d reached unsupported activation during restart", i)
 		require.Equal(initial.ProtocolVersion, info.ProtocolVersion, "node %d active version", i)
 		require.Equal(initial.SupportedProtocolVersion, info.SupportedProtocolVersion, "node %d supported version", i)
 		require.Equal(expectedScheduleHash, info.ProtocolUpgradeScheduleHash, "node %d loaded schedule", i)
