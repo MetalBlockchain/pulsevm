@@ -1274,7 +1274,26 @@ curl --fail --silent --max-time 10 -X POST "$API/v1/producer/pause" -H 'Content-
     || fail "B15: real producer_api pause call failed"
 REAL_PAUSED="$(curl --silent --max-time 10 -X POST "$API/v1/producer/paused" -H 'Content-Type: application/json' -H 'Host: 0.0.0.0:8888' -d '{}')"
 [[ "$REAL_PAUSED" == "true" ]] || fail "B15: real producer_api does not report paused=true after pause: $REAL_PAUSED"
-HEAD_PAUSED_1="$(head_num)"
+# producer_api can acknowledge pause while a block which was already being
+# built is still in flight. Wait for two stable two-second windows before
+# starting the hold assertion, so that one final block is not mistaken for
+# continued production.
+HEAD_PAUSED_1=""
+STABLE_WINDOWS=0
+for _ in $(seq 1 10); do
+    BEFORE="$(head_num)"
+    sleep 2
+    AFTER="$(head_num)"
+    if [[ "$AFTER" == "$BEFORE" ]]; then
+        STABLE_WINDOWS=$((STABLE_WINDOWS + 1))
+        HEAD_PAUSED_1="$AFTER"
+        [[ "$STABLE_WINDOWS" -ge 2 ]] && break
+    else
+        STABLE_WINDOWS=0
+    fi
+done
+[[ "$STABLE_WINDOWS" -ge 2 ]] \
+    || fail "B15: head did not settle after real producer pause (last head $AFTER)"
 sleep 4
 HEAD_PAUSED_2="$(head_num)"
 [[ "$HEAD_PAUSED_2" == "$HEAD_PAUSED_1" ]] \
