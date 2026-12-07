@@ -527,14 +527,25 @@ def add_permission(account, wif, permission, packed_key):
     raw_action("eosio", "updateauth", account, data, wif)
 
 
+def link_transfer_permission(account, wif, permission):
+    # A custom permission is irrelevant to eosio.token::transfer until it is
+    # linked to that action. The post-live signer exercises these permissions
+    # directly, so make the live fixture's authorization shape explicit.
+    data = struct.pack("<QQQQ", name(account), name("eosio.token"),
+                       name("transfer"), name(permission))
+    raw_action("eosio", "linkauth", account, data, wif)
+
+
 r1_account, r1_wif, _ = voter_rows[0]
 r1_point = p256_keypair("r1-key")
 add_permission(r1_account, r1_wif, "r1key", varuint(1) + r1_point)
+link_transfer_permission(r1_account, r1_wif, "r1key")
 wa_account, wa_wif, _ = voter_rows[1]
 wa_point = p256_keypair("wa-key")
 wa_rpid = b"fixture.invalid"
 add_permission(wa_account, wa_wif, "wakey",
                varuint(2) + wa_point + bytes([1]) + varuint(len(wa_rpid)) + wa_rpid)
+link_transfer_permission(wa_account, wa_wif, "wakey")
 
 # Non-default chain parameters through the real eosio::setparams ABI
 # (blockchain_parameters, 68 packed bytes). deferred_trx_expiration_window
