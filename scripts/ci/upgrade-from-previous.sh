@@ -206,6 +206,13 @@ say "PASS: $NODE_COUNT nodes upgraded from $(judge sha256 "$PREV_BIN" | cut -c1-
 if [[ "${UPGRADE_SUMMARIES_LEG:-1}" == 1 ]]; then
     say "---- D18 summaries leg: one PVMSUM02/03 warning per process, old summary deleted"
     snode=1
+    summary_format_warning_count() {
+        node_logs "$1" \
+            | grep -F "deleted state summary" \
+            | grep -F "PVMSUM02" \
+            | grep -F "PVMSUM03" \
+            | wc -l || true
+    }
     sdir="$(find "$(node_data_dir "$snode")/.." -maxdepth 4 -type d -name summaries 2>/dev/null | head -1)"
     [[ -n "$sdir" ]] || sdir="$(find "$NETDIR/node$snode" -type d -name summaries 2>/dev/null | head -1)"
     [[ -n "$sdir" ]] || fail "node$snode has no summaries directory: summaries are not enabled on this network, so the D18 leg proves nothing"
@@ -219,14 +226,11 @@ meta = {"height": int(sys.argv[2]), "id": "01" * 32,
 open(sys.argv[1], "w").write(json.dumps(meta))' "$sdir/$height.summary" "$height" \
         || fail "could not plant the older-format summary meta"
     printf '0123456789' >"$sdir/$height.snapshot"
-    warn_before="$(node_log_count "$snode" "deleted state summary")"
+    warn_before="$(summary_format_warning_count "$snode")"
     node_start "$snode"
     serving=0; wait_node_serving "$snode" 300 && serving=1
     [[ "$serving" == 1 ]] || explain_node "$snode"
-    warnings=$(( $(node_log_count "$snode" "deleted state summary") - warn_before )); [[ "$warnings" -lt 0 ]] && warnings=0
-    # The one warning must name both formats, not just any deletion.
-    pvmsum_line="$(node_logs "$snode" | grep -F "deleted state summary" | grep -F "PVMSUM02" | grep -F "PVMSUM03" | tail -1 || true)"
-    [[ -n "$pvmsum_line" ]] || warnings=0
+    warnings=$(( $(summary_format_warning_count "$snode") - warn_before )); [[ "$warnings" -lt 0 ]] && warnings=0
     old_present=0; [[ -e "$sdir/$height.summary" || -e "$sdir/$height.snapshot" ]] && old_present=1
     printf 'node %s warnings=%s old_present=%s serving=%s\n' "$snode" "$warnings" "$old_present" "$serving" >"$WORK/upgrade-summaries.txt"
     cp "$WORK/upgrade-summaries.txt" "$WORK/evidence/"

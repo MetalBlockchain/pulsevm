@@ -198,12 +198,32 @@ jobs:
           runner-patches: docker/handover/patches/metal-network-runner-startup-timeout.patch
           go-version: ${{ env.GO_VERSION }}
 
+      # The four-producer schedule fixture installs eosio.bios before taking
+      # the snapshot. Build the same pinned upstream BIOS used by the nightly
+      # ceremony leg; run-handover consumes it through BIOS_WASM/BIOS_ABI.
+      - name: Build pinned eosio.bios for multikey rehearsal
+        if: ${{ matrix.scenario == 'multikey' }}
+        run: |
+          set -euo pipefail
+          git clone --quiet --depth 1 --branch v1.9.1 https://github.com/EOSIO/eosio.contracts "$RUNNER_TEMP/eosio.contracts"
+          test "$(git -C "$RUNNER_TEMP/eosio.contracts" rev-parse HEAD)" = "f6578c45c83ec60826e6a1eeb9ee71de85abe976"
+          curl --fail --location --silent --show-error https://github.com/EOSIO/eosio.cdt/releases/download/v1.7.0/eosio.cdt_1.7.0-1-ubuntu-18.04_amd64.deb --output "$RUNNER_TEMP/eosio.cdt.deb"
+          echo "f3784dacbc4e0b7ffd144edaa8bc10bb02c86e5b912c015bd505a0b55305db90  $RUNNER_TEMP/eosio.cdt.deb" | sha256sum --check -
+          mkdir -p "$RUNNER_TEMP/bios-out"
+          docker run --rm --platform linux/amd64 -v "$RUNNER_TEMP/eosio.contracts:/src:ro" -v "$RUNNER_TEMP/bios-out:/out" -v "$RUNNER_TEMP/eosio.cdt.deb:/tmp/eosio.cdt.deb:ro" ubuntu:18.04 bash -euo pipefail -c '
+            dpkg -i /tmp/eosio.cdt.deb
+            bios=/src/contracts/eosio.bios
+            /usr/opt/eosio.cdt/1.7.0/bin/eosio-cpp --contract=eosio.bios --abigen --abigen_output=/out/eosio.bios.abi -R"$bios/ricardian" -I"$bios/include" -o=/out/eosio.bios.wasm "$bios/src/eosio.bios.cpp"'
+          test -s "$RUNNER_TEMP/bios-out/eosio.bios.wasm" && test -s "$RUNNER_TEMP/bios-out/eosio.bios.abi"
+
       # run-handover.sh emits no timestamps; prefix epoch seconds so the
       # B08 pause->LIVE timing step can measure the real log stream.
       - name: Cutover, halt, import, boot and verify
         env:
           METALGO_EXEC_PATH: ${{ github.workspace }}/metalgo/build/metalgo
           METAL_NETWORK_RUNNER_PATH: ${{ github.workspace }}/metal-network-runner/bin/metal-network-runner
+          BIOS_WASM: ${{ runner.temp }}/bios-out/eosio.bios.wasm
+          BIOS_ABI: ${{ runner.temp }}/bios-out/eosio.bios.abi
         run: |
           set -o pipefail
           ./docker/handover/run-handover.sh start 2>&1 \
