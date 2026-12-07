@@ -13,7 +13,7 @@ log_dir="$netdir/node1/logs"
 port="$(python3 -I - "$log_dir" <<'PYEOF'
 import pathlib, re, sys
 directory = pathlib.Path(sys.argv[1])
-pattern = re.compile(r"\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)(?:\.\d+)?\].*WebSocket listening on \S+:(\d+)")
+pattern = re.compile(r"\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?)\].*WebSocket listening on \S+:(\d+)")
 matches = []
 for path in directory.rglob("*.log"):
     try:
