@@ -583,8 +583,19 @@ transfer_id, _sent = send_issue(issue, "pre-cut transfer")
 wait_past(block, "pre-cut transfer")
 (work / "precut-transfer.json").write_text(json.dumps(issue, sort_keys=True) + "\n")
 (work / "precut-transfer.id").write_text(transfer_id + "\n")
+# The post-cut replay must carry a signature valid for the successor signing
+# id, which can differ from Leap's source id. Keep only the public transaction
+# header and action bytes so the post-live hook can re-sign this exact packed
+# transaction without persisting another private key or changing its tx id.
+(work / "precut-transfer-signing.json").write_text(json.dumps({
+    "ref_block_num": block & 0xffff,
+    "ref_block_prefix": ref,
+    "expiration": expiration,
+    "data": transfer_data.hex(),
+}, sort_keys=True) + "\n")
 os.chmod(work / "precut-transfer.json", 0o600)
 os.chmod(work / "precut-transfer.id", 0o600)
+os.chmod(work / "precut-transfer-signing.json", 0o600)
 
 # Leap SHiP v0 omits deferred-row timing fields. Keep the pending source-chain
 # row only in sidecar-enabled runs, where the complete Chainbase sidecar carries

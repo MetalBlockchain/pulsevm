@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Replay the exact signed transfer included on Leap at/before H. The imported
-# known-unexpired set must reject it before any state can change.
+# Replay the exact packed transfer included on Leap at/before H, signed for
+# the successor chain id. The imported known-unexpired set must reject it
+# before any state can change; the source-chain signature cannot authorize a
+# transaction on a successor with a distinct signing id.
 set -euo pipefail
 
 if [[ "${HANDOVER_FIXTURE:-}" != xpr ]]; then
@@ -9,20 +11,23 @@ if [[ "${HANDOVER_FIXTURE:-}" != xpr ]]; then
 fi
 
 python3 -I - "$PULSEVM_V1_URL" "$PULSEVM_CHAIN_ID" "$XPR_FIXTURE_DIR" "$H" \
-    "$HOOK_EVIDENCE_PREFIX.dedupe.json" <<'PYEOF'
+    "$HOOK_EVIDENCE_PREFIX.dedupe.json" "${PROBE_BIN:?hook is missing PROBE_BIN}" \
+    "${PULSEVM_PRODUCER_KEY:?hook is missing the rehearsal signing key}" <<'PYEOF'
 import json
 import pathlib
+import subprocess
 import struct
 import sys
 import time
 import urllib.error
 import urllib.request
 
-url, expected_chain, fixture_dir, cut_height, output = sys.argv[1:]
+url, expected_chain, fixture_dir, cut_height, output, probe, signing_key = sys.argv[1:]
 base = url.rstrip("/")
 fixture = pathlib.Path(fixture_dir)
 try:
     issue = json.loads((fixture / "precut-transfer.json").read_text())
+    signing = json.loads((fixture / "precut-transfer-signing.json").read_text())
     expected_txid = (fixture / "precut-transfer.id").read_text().strip().lower()
     params = issue["params"]
     packed = bytes.fromhex(params["packed_trx"])
@@ -33,6 +38,24 @@ if len(expected_txid) != 64 or not all(c in "0123456789abcdef" for c in expected
     raise SystemExit("pre-cut replay: fixture transaction id is not 32-byte hex")
 if int(time.time()) + 60 >= expiration:
     raise SystemExit("pre-cut replay: the fixture transaction has less than 60 seconds before expiry")
+
+# Transaction IDs hash packed_trx, not signatures. Sign the identical bytes
+# for the successor chain id so the request reaches duplicate detection.
+try:
+    resigned = json.loads(subprocess.check_output([
+        probe, "raw", expected_chain, signing_key,
+        str(signing["ref_block_num"]), str(signing["ref_block_prefix"]),
+        str(signing["expiration"]), "eosio.token", "transfer", "eosio",
+        signing["data"],
+    ], text=True))
+except (OSError, subprocess.CalledProcessError, KeyError, TypeError,
+        ValueError, json.JSONDecodeError) as error:
+    raise SystemExit(f"pre-cut replay: could not sign for successor chain: {error}")
+if resigned.get("params", {}).get("packed_trx") != params["packed_trx"]:
+    raise SystemExit("pre-cut replay: successor signing changed the packed transaction")
+signatures = resigned["params"].get("signatures")
+if not isinstance(signatures, list) or len(signatures) != 1:
+    raise SystemExit("pre-cut replay: successor signer did not return one signature")
 
 def fail(message):
     raise SystemExit(f"pre-cut replay: {message}")
@@ -72,7 +95,7 @@ if info.get("chain_id", "").lower() != expected_chain.lower():
     fail("get_info chain id differs from the handover signing id")
 before = {account: table_rows(account) for account in ("eosio", "vtra")}
 status, rejected = post("/v1/chain/push_transaction", {
-    "signatures": params["signatures"],
+    "signatures": signatures,
     "compression": "none",
     "packed_context_free_data": params.get("packed_context_free_data", ""),
     "packed_trx": params["packed_trx"],
@@ -120,6 +143,7 @@ pathlib.Path(output).write_text(json.dumps({
     "blocks_scanned": head - cut,
     "balances_unchanged": True,
     "successor_occurrences": 0,
+    "packed_transaction_unchanged": True,
 }, indent=2) + "\n")
-print(f"pre-cut replay: duplicate {expected_txid} refused; balances unchanged; no occurrence in {head - cut} successor blocks")
+print(f"pre-cut replay: successor-signed duplicate {expected_txid} refused; packed transaction unchanged; balances unchanged; no occurrence in {head - cut} successor blocks")
 PYEOF

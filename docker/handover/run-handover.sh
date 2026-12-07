@@ -723,14 +723,14 @@ cmd_start() {
     (cd "$REPO_ROOT" && cargo build --locked --release -p pulsevm_core --example xpr_scan_contract_votes) || fail "scanner build failed"
     SCANNER_BIN="$REPO_ROOT/target/release/examples/xpr_scan_contract_votes"
     [[ -x "$SCANNER_BIN" ]] || fail "scanner missing: $SCANNER_BIN"
-    # Build the XPR conversion and verification tools while the source chain
-    # is still running. Their cold Cargo builds must not consume the pause to
-    # LIVE window measured by the rehearsal.
+    # Build the conversion tools used by every migration mode while the
+    # source chain is still running. Their cold Cargo builds must not consume
+    # the pause to LIVE window measured by the rehearsal.
+    (cd "$REPO_ROOT" && cargo build --locked -p pulsevm_database --example xpr_snapshot_schedule) \
+        || fail "schedule preflight build failed"
+    (cd "$REPO_ROOT" && cargo build --locked -p pulsevm_database --example xpr_import_check) \
+        || fail "checkpoint import tool build failed"
     if xpr_fixture_enabled; then
-        (cd "$REPO_ROOT" && cargo build --locked -p pulsevm_database --example xpr_snapshot_schedule) \
-            || fail "schedule preflight build failed"
-        (cd "$REPO_ROOT" && cargo build --locked -p pulsevm_database --example xpr_import_check) \
-            || fail "checkpoint import tool build failed"
         (cd "$REPO_ROOT" && cargo build --locked --release --example xpr_attach_source_block) \
             || fail "attach tool build failed"
         (cd "$REPO_ROOT" && cargo build --locked --release -p pulsevm_core --example xpr_verify_manifest) \
