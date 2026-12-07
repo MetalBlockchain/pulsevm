@@ -136,8 +136,13 @@ const encodeVaruint = (n) => {
 };
 const blockRequest = (start, end) => Buffer.concat([
   Buffer.from([1]), encodeU32(start), encodeU32(end), encodeU32(32),
-  Buffer.from([0, 0, 0, 1]), // no have_positions, reversible ok, block off, traces+deltas on
+  // GetBlocksRequestV0: have_positions (varuint), then four bools:
+  // irreversible_only, fetch_block, fetch_traces, fetch_deltas.
+  Buffer.from([0, 0, 0, 1, 1]),
 ]);
+if (blockRequest(210, 218).length !== 18 || !blockRequest(210, 218).subarray(-5).equals(Buffer.from([0, 0, 0, 1, 1]))) {
+  throw new Error('SHiP GetBlocksRequestV0 encoding regression');
+}
 const ackOne = Buffer.concat([Buffer.from([2]), encodeU32(1)]);
 const statusRequest = Buffer.from([0]);
 

@@ -668,12 +668,14 @@ run_hooks() { # $1=phase
 }
 # Fixture mode only: keep submitting cheap transactions while the Leap head
 # approaches H, so the cut block itself carries receipts (B05; Paul's H had 6,
-# #112). Runs in the background and stops by itself once the head reaches H.
+# #112). Stop two blocks early: a submission racing the producer at H can sit
+# pending and contaminate H+1, which must be empty for the source attach proof.
+# The final submitted transactions still have time to land in H-1 or H.
 xpr_fixture_burst() { # $1=H $2=eosio wif
     local target="$1" wif="$2" head chain head_id prefix nonce=0
     for _ in $(seq 1 1200); do
         read -r chain head head_id <<<"$(leap_chain_head "$LEAP_API" 2>/dev/null || echo "x 0 0")"
-        [[ "$head" -ge "$target" ]] && return 0
+        [[ "$head" -ge "$((target - 2))" ]] && return 0
         if [[ "$head" -ge $((target - 4)) && "${#head_id}" == 64 ]]; then
             prefix="$(python3 -c "print(int.from_bytes(bytes.fromhex('$head_id')[8:12], 'little'))")"
             nonce=$((nonce + 1))
