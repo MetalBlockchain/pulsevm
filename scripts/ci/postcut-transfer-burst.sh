@@ -35,6 +35,11 @@ for line in pathlib.Path(accounts_path).read_text().splitlines():
         break
 if not key:
     raise SystemExit("post-cut transfers: the capped fixture payer bpa has no per-run signing key")
+fixture_spec = json.loads((pathlib.Path(accounts_path).parent / "fixture.json").read_text())
+precision_text, symbol_code = fixture_spec["core_symbol"].split(",")
+symbol = int(precision_text)
+for index, char in enumerate(symbol_code):
+    symbol |= ord(char) << (8 * (index + 1))
 base = url.rstrip("/")
 charmap = ".12345abcdefghijklmnopqrstuvwxyz"
 
@@ -103,7 +108,7 @@ for index in range(count):
 
     memo = f"ci-{index + 1:03d}"
     action_data = (
-        struct.pack("<QQq", name("bpa"), name("vtra"), 1)
+        struct.pack("<QQqQ", name("bpa"), name("vtra"), 1, symbol)
         + varuint(len(memo.encode())) + memo.encode()
     )
     issue = subprocess.run(
