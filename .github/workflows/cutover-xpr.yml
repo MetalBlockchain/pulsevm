@@ -9,9 +9,9 @@ name: Cutover XPR fixture
 # post-checkpoint 19-table gate can judge it. The deferred transaction
 # expires on every leg; a nightly-only second leg executes it instead.
 #
-# The sidecar image is published by leap-sidecar-image.yml, keyed by the
-# plugin source sha; this workflow computes the same key and pulls it. If
-# the plugin source changed without a publish, the pull fails loudly.
+# On pull requests this workflow builds the sidecar image from the reviewed
+# source in the checkout. Scheduled runs pull the published image keyed by the
+# same source hash, avoiding another hour-long node build every night.
 
 on:
   pull_request:
@@ -89,8 +89,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # export.sh's preflight validates the Leap checkout the sidecar image
-      # was built from (pinned revision, plugin installed). No build here:
-      # the checkout is evidence for the preflight, the image does the work.
+      # was built from (pinned revision, plugin installed).
       - name: Checkout the pinned Leap source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -135,16 +134,24 @@ jobs:
       - name: Build the pinned Leap image
         run: docker build -t "$XPR_NODEOS_IMAGE" -f tools/xpr-chainbase-export/localnet/Dockerfile.leap-amd64 tools/xpr-chainbase-export/localnet
 
-      - name: Pull the sidecar-capable Leap image
+      - name: Prepare the sidecar-capable Leap image
         id: sidecar
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           key="$(find tools/xpr-chainbase-export/deferred-sidecar-plugin -type f -print0 \
             | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/pulsevm-leap-sidecar:$key"
-          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker pull "$image"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            image=pulsevm-leap-sidecar:pr
+            docker build --platform linux/amd64 -t "$image" \
+              -f tools/xpr-chainbase-export/localnet/Dockerfile.leap-sidecar-amd64 \
+              tools/xpr-chainbase-export
+          else
+            printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+            docker pull "$image"
+          fi
           echo "image=$image" >> "$GITHUB_OUTPUT"
 
       # The hook gates judge with release examples; build them up front so
