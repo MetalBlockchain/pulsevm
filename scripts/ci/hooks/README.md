@@ -44,6 +44,7 @@ variable whose value is not known yet in a phase is empty.
 | `HOOK_EVIDENCE_DIR`, `HOOK_EVIDENCE_PREFIX` | `$HANDOVER_WORK_DIR/hooks` and `…/hooks/<phase>--<name>`. Write evidence as `${HOOK_EVIDENCE_PREFIX}.<what>.json` or `.log` | all |
 | `HOOK_ENV_OUT` | `KEY=VALUE` lines written here are exported to the later phases. Only `PULSEVM_*` and `HANDOVER_HOOK_*` names are allowed, with no whitespace in the value. Anything else fails the run. Names are logged, values are not | all |
 | `HANDOVER_WORK_DIR`, `REPO_ROOT` | rehearsal work dir and repository root | all |
+| `$HANDOVER_WORK_DIR/source-chain-id.txt` | mode-0600 Leap source chain id captured before rehearsal traffic, for B01 after the source network stops | `start` |
 | `H`, `H_ID`, `P` | cut height, cut block id, agreed stop | `post-checkpoint` |
 | `LEAP_API`, `LEAP_V1_API`, `LEAP_V2_API` | Leap producer and validator HTTP. Leap needs the header `Host: 0.0.0.0:8888`. The producer is stopped after the halt | all |
 | `SHADOW_RPC` | replay shadow JSON-RPC (stopped after the halt) | all |

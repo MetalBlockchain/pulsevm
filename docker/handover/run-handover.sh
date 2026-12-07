@@ -707,6 +707,7 @@ sys.exit(0)' 2>/dev/null; then
 }
 
 cmd_start() {
+    local source_chain_id
     [[ ! -e "$WORK_DIR" ]] || fail "work directory exists: $WORK_DIR (run stop first)"
     mkdir -p "$WORK_DIR"
     require_disk_headroom
@@ -732,6 +733,10 @@ cmd_start() {
     echo "handover: waiting for the Leap producer..."
     for _ in $(seq 1 90); do leap_info >/dev/null 2>&1 && break; sleep 1; done
     leap_info >/dev/null || fail "Leap producer did not become ready"
+    source_chain_id="$(leap_chain_head "$LEAP_API" | cut -d' ' -f1)"
+    [[ "${#source_chain_id}" == 64 ]] || fail "Leap source chain id is malformed"
+    printf '%s\n' "$source_chain_id" >"$WORK_DIR/source-chain-id.txt"
+    chmod 600 "$WORK_DIR/source-chain-id.txt"
     (cd "$SCRIPT_DIR" && docker compose -f compose.yaml up --detach xpr-validator-1 xpr-validator-2)
     echo "handover: waiting for the two validators to answer..."
     for _ in $(seq 1 90); do

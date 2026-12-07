@@ -195,6 +195,11 @@ def source_chain_id():
     env_id = os.environ.get("CLIENTS_SOURCE_CHAIN_ID", "")
     if env_id:
         return env_id.lower(), "CLIENTS_SOURCE_CHAIN_ID"
+    work_dir = os.environ.get("HANDOVER_WORK_DIR", "")
+    if work_dir:
+        record = pathlib.Path(work_dir) / "source-chain-id.txt"
+        if record.exists() and record.read_text().strip():
+            return record.read_text().strip().lower(), "HANDOVER_WORK_DIR/source-chain-id.txt"
     if fixture_dir:
         record = pathlib.Path(fixture_dir) / "source-chain-id.txt"
         if record.exists() and record.read_text().strip():
@@ -296,7 +301,9 @@ else:
     # the chain id in exactly the same way. The transfer shape runs under the
     # fixture leg above.
     def make(cid):
-        acct = "b01" + "".join(str(secrets.randbelow(5) + 1) for _ in range(8))
+        # Antelope names allow digits 1-5, not 0; keep this fixture account
+        # valid while varying it on every run.
+        acct = "b" + "".join(str(secrets.randbelow(5) + 1) for _ in range(10))
         params, txid = probe_tx(["newaccount", acct], cid)
         status, body = push_params(params)
         return status, body, txid
