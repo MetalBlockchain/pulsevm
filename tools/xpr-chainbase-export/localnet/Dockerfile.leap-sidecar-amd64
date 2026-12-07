@@ -21,7 +21,7 @@ ARG LEAP_REVISION=d133c6413ce8ce2e96096a0513ec25b4a8dbe837
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         automake build-essential ca-certificates cmake curl git libbz2-dev \
-        libcurl4-openssl-dev libgmp3-dev libncurses5-dev libssl-dev \
+        libcurl4-openssl-dev libgmp3-dev libncurses5-dev libssl-dev llvm-11-dev \
         libusb-1.0-0-dev pkg-config python3 zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 
@@ -38,6 +38,7 @@ RUN bash /tmp/plugin/install-deferred-sidecar-plugin.sh --xpr-core /src/leap
 
 # Only nodeos is needed; the rest of the suite stays the stock deb build.
 RUN cmake -S /src/leap -B /src/leap/build -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_PREFIX_PATH=/usr/lib/llvm-11 \
         -DENABLE_TESTS=OFF \
     && cmake --build /src/leap/build --target nodeos -j"$(nproc)" \
     && test -x /src/leap/build/programs/nodeos/nodeos
