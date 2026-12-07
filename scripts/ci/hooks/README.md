@@ -15,6 +15,11 @@ scripts here and never edit the runner.
 
 With `HANDOVER_FIXTURE=xpr`, `scripts/ci/xpr-fixture/populate.sh` runs as the
 first `pre-halt` hook, under the id `hook:pre-halt/00-xpr-fixture-populate`.
+It plants a source-chain deferred transaction only when
+`HANDOVER_SIDECAR=1`: Leap's SHiP v0 row omits timing fields, so SHiP-only
+handover runs cannot import that row honestly. The dedicated sidecar workflow
+tests the pending source row; SHiP-only runs still create a post-cut deferred
+row when exercising SHiP deltas.
 
 ## Verdict
 
@@ -55,7 +60,7 @@ variable whose value is not known yet in a phase is empty.
 | `LEAP_SNAPSHOT` | the exact-H Leap snapshot | `post-checkpoint` |
 | `PULSEVM_DEFERRED_MODE` | `expire` or `execute` | all |
 | `HANDOVER_FIXTURE`, `HANDOVER_SIDECAR` | the switches | all |
-| `XPR_FIXTURE_DIR` | `$HANDOVER_WORK_DIR/xpr-fixture`: what populate recorded (accounts, keys, the signed pre-cut transfer, the deferred transaction) | `pre-halt` |
+| `XPR_FIXTURE_DIR` | `$HANDOVER_WORK_DIR/xpr-fixture`: what populate recorded (accounts, keys, the signed pre-cut transfer, and a deferred transaction when sidecar mode is enabled) | `pre-halt` |
 | `KNOWN_FAILING` | path of `scripts/ci/known-failing.sh` | all |
 
 In `pre-boot` the boot env (`PULSEVM_*`) is also inherited, since the runner has

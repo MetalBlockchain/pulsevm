@@ -59,6 +59,7 @@ work = pathlib.Path(os.environ["XPR_POPULATE_DIR"])
 source = pathlib.Path(os.environ["XPR_POPULATE_SRC"])
 system = pathlib.Path(os.environ["XPR_POPULATE_SYSTEM"])
 wasm = pathlib.Path(os.environ["XPR_POPULATE_WASM"])
+sidecar_enabled = os.environ.get("HANDOVER_SIDECAR", "0") == "1"
 eosio_key = pathlib.Path(os.environ["XPR_POPULATE_KEY_FILE"]).read_text().strip().split()[0]
 host = "0.0.0.0:8888"
 
@@ -574,33 +575,35 @@ wait_past(block, "pre-cut transfer")
 os.chmod(work / "precut-transfer.json", 0o600)
 os.chmod(work / "precut-transfer.id", 0o600)
 
-# A deferred transaction is authorized by the sender's eosio.code virtual
-# permission only, so xprfixtest@active must list xprfixtest@eosio.code as
-# a satisfying account weight (the standard code-permission grant).
-_code_auth = (struct.pack("<I", 1) + varuint(1) + pack_public_key(eosio_pub)
-              + struct.pack("<H", 1) + varuint(1)
-              + struct.pack("<QQH", name("xprfixtest"), name("eosio.code"), 1)
-              + varuint(0))
-raw_action("eosio", "updateauth", "xprfixtest",
-           struct.pack("<QQQ", name("xprfixtest"), name("active"), name("owner"))
-           + _code_auth, eosio_key)
+# Leap SHiP v0 omits deferred-row timing fields. Keep the pending source-chain
+# row only in sidecar-enabled runs, where the complete Chainbase sidecar carries
+# those fields across import. SHiP-only rehearsals create a post-cut deferred
+# row in 27-xpr-delta-writes.sh instead.
+if sidecar_enabled:
+    # A deferred transaction is authorized by the sender's eosio.code virtual
+    # permission only, so xprfixtest@active must list xprfixtest@eosio.code as
+    # a satisfying account weight (the standard code-permission grant).
+    _code_auth = (struct.pack("<I", 1) + varuint(1) + pack_public_key(eosio_pub)
+                  + struct.pack("<H", 1) + varuint(1)
+                  + struct.pack("<QQH", name("xprfixtest"), name("eosio.code"), 1)
+                  + varuint(0))
+    raw_action("eosio", "updateauth", "xprfixtest",
+               struct.pack("<QQQ", name("xprfixtest"), name("active"), name("owner"))
+               + _code_auth, eosio_key)
 
-# Pending delayed transaction (delay_sec=600) via xprfixtest's send_deferred
-# wrapper (no real contract exposes a generic deferred send); its only
-# action increments the xprfixtest mark counter, so a run is countable.
-chain, block, block_id = head()
-ref = int.from_bytes(bytes.fromhex(block_id)[8:12], "little")
-inner = bytearray(struct.pack("<IHI", int(time.time()) + 3600, block & 0xffff, ref))
-inner += b"\x00\x00" + varuint(600)  # net words, CPU ms, delay seconds
-inner += b"\x00" + varuint(1)      # context-free actions, actions
-inner += struct.pack("<QQ", name("xprfixtest"), name("mark"))
-# A deferred transaction executes under the sender's eosio.code permission,
-# so its actions must declare the sender (xprfixtest), not eosio.
-inner += varuint(1) + struct.pack("<QQ", name("xprfixtest"), name("active"))
-inner += varuint(0)  # action data (empty)
-inner += varuint(0)  # transaction_extensions (empty)
-deferred = struct.pack("<Q", 0x5850520000000001) + varuint(len(inner)) + bytes(inner)
-raw_action("xprfixtest", "defer", "eosio", deferred, eosio_key)
+    # Pending delayed transaction (delay_sec=600) via xprfixtest's
+    # send_deferred wrapper; its action increments the mark counter.
+    chain, block, block_id = head()
+    ref = int.from_bytes(bytes.fromhex(block_id)[8:12], "little")
+    inner = bytearray(struct.pack("<IHI", int(time.time()) + 3600, block & 0xffff, ref))
+    inner += b"\x00\x00" + varuint(600)  # net words, CPU ms, delay seconds
+    inner += b"\x00" + varuint(1)      # context-free actions, actions
+    inner += struct.pack("<QQ", name("xprfixtest"), name("mark"))
+    inner += varuint(1) + struct.pack("<QQ", name("xprfixtest"), name("active"))
+    inner += varuint(0)  # action data (empty)
+    inner += varuint(0)  # transaction_extensions (empty)
+    deferred = struct.pack("<Q", 0x5850520000000001) + varuint(len(inner)) + bytes(inner)
+    raw_action("xprfixtest", "defer", "eosio", deferred, eosio_key)
 
 # A multisig proposed and approved BEFORE the cut, through the real
 # eosio.msig ABI: eosio proposes a token transfer and approves it with its
@@ -708,11 +711,13 @@ os.chmod(work / "code-hashes.json", 0o600)
     "wa_public_point": wa_point.hex(),
     "wa_rpid": wa_rpid.decode(),
     "wa_private_key_file": "wa-key.pem",
-    "deferred_sender_id": "5850520000000001",
-    "deferred_delay_sec": 600,
+    "deferred_transaction": ({
+        "sender_id": "5850520000000001",
+        "delay_sec": 600,
+    } if sidecar_enabled else None),
 }, indent=2) + "\n")
+deferred_summary = "one delayed transaction, " if sidecar_enabled else "no source deferred row (SHiP-only mode), "
 print("xpr-fixture: seeded real system/token/msig, 22 producer rows, 30 voter "
       "rows with real stake and votes, float/long-double indexes, non-default "
-      "setparams, R1/WebAuthn permissions, one delayed transaction and one "
-      "pre-cut multisig")
+      f"setparams, R1/WebAuthn permissions, {deferred_summary}and one pre-cut multisig")
 PY

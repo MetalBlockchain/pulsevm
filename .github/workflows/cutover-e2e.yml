@@ -84,8 +84,7 @@ jobs:
       XPR_PLATFORM: linux/amd64
       TERMINAL_HEIGHT: '150'
       HANDOVER_WORK_DIR: /tmp/pulsevm-handover
-      # The multikey mode refuses the xpr fixture (run-handover checks it).
-      HANDOVER_FIXTURE: ${{ matrix.scenario == 'multikey' && '' || 'xpr' }}
+      HANDOVER_FIXTURE: xpr
       # B07: four Leap producers with distinct keys (memo vehicle only).
       HANDOVER_PRODUCERS: ${{ matrix.scenario == 'multikey' && '4' || '' }}
       # B04: pre-boot hook boots the successor with an unregistered key.
@@ -226,6 +225,9 @@ jobs:
           BIOS_ABI: ${{ runner.temp }}/bios-out/eosio.bios.abi
         run: |
           set -o pipefail
+          # Empty-string fallback with `&& ... || ...` is falsey in Actions
+          # expressions and incorrectly selected xpr for the multikey leg.
+          if [ "${{ matrix.scenario }}" = "multikey" ]; then unset HANDOVER_FIXTURE; fi
           ./docker/handover/run-handover.sh start 2>&1 \
             | python3 -u -c 'import sys,time
           for line in sys.stdin: print(f"{time.time():.3f} {line}", end="", flush=True)' \
