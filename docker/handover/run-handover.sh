@@ -2484,10 +2484,8 @@ for fd in (0, 1, 2):
 os.execvpe("./scripts/run-local.sh", ["./scripts/run-local.sh"], os.environ)
 EOF
     ) || fail "five-node boot supervisor failed to start"
-    echo "handover: building the probe-tx tool..."
-    (cd "$REPO_ROOT" && cargo build --locked --release -p pulsevm_core --example make_probe_tx) \
-        || fail "probe tool build failed"
     PROBE_BIN="$REPO_ROOT/target/release/examples/make_probe_tx"
+    [[ -x "$PROBE_BIN" ]] || fail "probe tool missing: $PROBE_BIN (run-handover.sh builds this before the cutover)"
     # Quiet chains now build heartbeats too. Still submit real transactions
     # and require their accepted inclusion before passing the boundary audit.
     echo "handover: waiting for the new network RPC..."
