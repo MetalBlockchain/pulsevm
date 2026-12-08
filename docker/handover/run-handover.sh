@@ -459,32 +459,39 @@ boot_refused_platform_binding() {
 # first URL answering pulsevm.getInfo with a real result. Short timeouts:
 # unresponsive endpoints must not stall a poll iteration.
 direct_chain_rpc_url() {
-    local skip_node="${1:-}" netdir node cfg port chains id url body
+    local skip_node="${1:-}" netdir node cfg port chains id url body attempt
     netdir="$(newest_netdir)"
     [[ -n "$netdir" ]] || return 1
-    for node in 1 2 3 4 5; do
-        [[ "$node" != "$skip_node" ]] || continue
-        cfg="$netdir/node$node/configs/config.json"
-        [[ -f "$cfg" ]] || continue
-        port="$(jq -er '.["http-port"]' "$cfg" 2>/dev/null || true)"
-        [[ -n "$port" ]] || continue
-        chains="$(curl --fail --silent --max-time 3 -X POST "http://127.0.0.1:$port/ext/P" \
-            -H 'Content-Type: application/json' \
-            -d '{"jsonrpc":"2.0","id":1,"method":"platform.getBlockchains"}' 2>/dev/null \
-            | jq -r '.result.blockchains[]?.id // empty' 2>/dev/null || true)"
-        [[ -n "$chains" ]] || continue
-        while IFS= read -r id; do
-            [[ -n "$id" ]] || continue
-            url="http://127.0.0.1:$port/ext/bc/$id/rpc"
-            body="$(curl --fail --silent --max-time 3 -X POST "$url" \
+    # The first node can serve RPC before the rest have finished restoring
+    # and binding the imported checkpoint. After chaos kills that first node,
+    # retry discovery while the remaining four cross the boot gate instead of
+    # mistaking their startup window for a quorum liveness failure.
+    for attempt in $(seq 1 12); do
+        for node in 1 2 3 4 5; do
+            [[ "$node" != "$skip_node" ]] || continue
+            cfg="$netdir/node$node/configs/config.json"
+            [[ -f "$cfg" ]] || continue
+            port="$(jq -er '.["http-port"]' "$cfg" 2>/dev/null || true)"
+            [[ -n "$port" ]] || continue
+            chains="$(curl --fail --silent --max-time 1 -X POST "http://127.0.0.1:$port/ext/P" \
                 -H 'Content-Type: application/json' \
-                -d '{"jsonrpc":"2.0","id":1,"method":"pulsevm.getInfo","params":{}}' 2>/dev/null || true)"
-            [[ -n "$body" ]] || continue
-            if printf '%s' "$body" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("result") else 1)' 2>/dev/null; then
-                printf '%s' "$url"
-                return 0
-            fi
-        done <<<"$chains"
+                -d '{"jsonrpc":"2.0","id":1,"method":"platform.getBlockchains"}' 2>/dev/null \
+                | jq -r '.result.blockchains[]?.id // empty' 2>/dev/null || true)"
+            [[ -n "$chains" ]] || continue
+            while IFS= read -r id; do
+                [[ -n "$id" ]] || continue
+                url="http://127.0.0.1:$port/ext/bc/$id/rpc"
+                body="$(curl --fail --silent --max-time 1 -X POST "$url" \
+                    -H 'Content-Type: application/json' \
+                    -d '{"jsonrpc":"2.0","id":1,"method":"pulsevm.getInfo","params":{}}' 2>/dev/null || true)"
+                [[ -n "$body" ]] || continue
+                if printf '%s' "$body" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("result") else 1)' 2>/dev/null; then
+                    printf '%s' "$url"
+                    return 0
+                fi
+            done <<<"$chains"
+        done
+        [[ "$attempt" == 12 ]] || sleep 1
     done
     return 1
 }
