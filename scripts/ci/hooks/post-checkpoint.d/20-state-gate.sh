@@ -20,9 +20,11 @@ log="$work/hooks/xpr-table-compare.log"
 [[ -s "${CHECKPOINT:-}" ]] || { echo "xpr-state-gate: missing checkpoint" >&2; exit 1; }
 [[ -s "${SIDECAR_JSON:-}" ]] || { echo "xpr-state-gate: missing deferred sidecar" >&2; exit 1; }
 
-chain_id="$(curl --fail --silent --show-error --max-time 15 -X POST "$LEAP_API/v1/chain/get_info" \
-    -H 'Content-Type: application/json' -H 'Host: 0.0.0.0:8888' -d '{}' \
-    | python3 -c 'import json,sys; print(json.load(sys.stdin)["chain_id"])')"
+source_chain_id_file="$work/source-chain-id.txt"
+[[ -s "$source_chain_id_file" ]] || { echo "xpr-state-gate: missing captured source chain id: $source_chain_id_file" >&2; exit 1; }
+chain_id="$(tr -d '\r\n' <"$source_chain_id_file")"
+[[ "$chain_id" =~ ^[[:xdigit:]]{64}$ ]] || { echo "xpr-state-gate: malformed captured source chain id" >&2; exit 1; }
+chain_id="${chain_id,,}"
 mkdir -p "$work/hooks/xpr-compare-arena"
 if ! "$compare" "$STATE_HISTORY_LOG" "$CHECKPOINT" "$work/hooks/xpr-compare-arena" \
     "$chain_id" "$SIDECAR_JSON" "$report" >"$log" 2>&1; then
