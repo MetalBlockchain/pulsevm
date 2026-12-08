@@ -250,7 +250,8 @@ python3 -I "$repo/scripts/ci/lib/post_cut_judge.py" cpu "$evidence.cpu.json"
 # silent drop, while the chain keeps building >= 1 block per second.
 if [[ "${LIVENESS_CASE:-}" == "normal" ]]; then
 python3 -I - "$PULSEVM_V1_URL" "$PULSEVM_CHAIN_ID" "$PROBE_BIN" \
-    "$XPR_FIXTURE_DIR/accounts.tsv" "$LEAP_EOSIO_KEY_FILE" "$evidence.c07.json" <<'PY'
+    "$LEAP_EOSIO_KEY_FILE" "$XPR_FIXTURE_DIR/fixture.json" \
+    "$evidence.c07.json" <<'PY'
 import hashlib
 import json
 import pathlib
@@ -261,17 +262,14 @@ import time
 import urllib.error
 import urllib.request
 
-url, expected_chain, probe, accounts_path, eosio_key_path, output = sys.argv[1:7]
+url, expected_chain, probe, eosio_key_path, fixture_path, output = sys.argv[1:7]
 base = url.rstrip("/")
 eosio_key = pathlib.Path(eosio_key_path).read_text().split()[0]
-keys = {}
-for line in pathlib.Path(accounts_path).read_text().splitlines():
-    fields = line.split("\t")
-    if len(fields) >= 3:
-        keys[(fields[0], fields[1])] = fields[2]
-vtra_key = keys.get(("voter", "vtra"), "")
-if not vtra_key:
-    raise SystemExit("post-cut transfers C07: fixture voter vtra has no per-run signing key")
+fixture_spec = json.loads(pathlib.Path(fixture_path).read_text())
+precision_text, symbol_code = fixture_spec["core_symbol"].split(",")
+symbol = int(precision_text)
+for index, char in enumerate(symbol_code):
+    symbol |= ord(char) << (8 * (index + 1))
 CHARMAP = ".12345abcdefghijklmnopqrstuvwxyz"
 
 def name(value):
@@ -333,16 +331,28 @@ def head_now():
         raise SystemExit(f"post-cut transfers C07: get_info returned HTTP {status}")
     return int(info["head_block_num"])
 
+# eosio.proton is a fixture-created account with the eosio key and no
+# delegated resources, which is the shape the pinned system supports for
+# privileged setalimits. Fund it first and wait for both changes to land.
+fund_data = (struct.pack("<QQqQ", name("eosio"), name("eosio.proton"),
+                         10_000, symbol) + b"\x00")
+status, _body, fund_txid = push("eosio.token", "transfer", "eosio",
+                                fund_data, eosio_key)
+if status != 200:
+    raise SystemExit(f"post-cut transfers C07: fund probe payer returned HTTP {status}")
+fund_receipt = wait_included(fund_txid, "probe funding")
+
 # setalimits(account, ram_bytes, net_weight, cpu_weight): zero CPU weight.
 status, _body, limits_txid = push(
     "eosio", "setalimits", "eosio",
-    struct.pack("<Qqqq", name("vtra"), 1_000_000, 200_000, 0), eosio_key)
+    struct.pack("<Qqqq", name("eosio.proton"), 1_000_000, 200_000, 0), eosio_key)
 if status != 200:
     raise SystemExit(f"post-cut transfers C07: setalimits returned HTTP {status}")
 limits_receipt = wait_included(limits_txid, "setalimits")
 start_head, start_time = head_now(), time.monotonic()
-transfer = struct.pack("<QQq", name("vtra"), name("bpa"), 1) + b"\x00"
-status, body, _txid = push("eosio.token", "transfer", "vtra", transfer, vtra_key)
+transfer = (struct.pack("<QQqQ", name("eosio.proton"), name("bpa"),
+                        1, symbol) + b"\x00")
+status, body, _txid = push("eosio.token", "transfer", "eosio.proton", transfer, eosio_key)
 error = body.get("error", {}) if isinstance(body, dict) else {}
 if status == 200:
     raise SystemExit("post-cut transfers C07: exhausted payer's push was "
@@ -360,6 +370,8 @@ if blocks / elapsed < 1.0:
                      f"{elapsed:.0f}s around the rejection, below 1 block/s")
 pathlib.Path(output).write_text(json.dumps({
     "exhausted_payer_http": status, "error_code": error["code"],
+    "payer": "eosio.proton", "funding_block": fund_receipt.get("block_num"),
+    "setalimits_block": limits_receipt.get("block_num"),
     "blocks_during_rejection": blocks, "observed_seconds": round(elapsed, 1),
 }, indent=2) + "\n")
 print(f"post-cut transfers C07: exhausted payer refused with HTTP {status} "
