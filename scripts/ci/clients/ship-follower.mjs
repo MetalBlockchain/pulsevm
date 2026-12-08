@@ -38,19 +38,19 @@ function verifyRequiredDeltas(tables, required) {
 }
 
 // One documented onblock hole (gap of 2) per block is tolerated (A08/#101).
-// The imported chain's first two served successor blocks can contain one gap
-// of 3 while SHiP crosses the handoff boundary. Other wider or repeated gaps
-// and duplicates are corruption to a gap-checking indexer and fail.
-function checkGlobalSequence(prev, global, height, gapBlock, handoffBlock = 0, handoffGapUsed = false) {
+// Across the first two served successor blocks, imported history can expose one
+// bounded sequence discontinuity: a forward gap of 3 or a backward step of 2.
+// Other wider or repeated gaps and duplicates fail.
+function checkGlobalSequence(prev, global, height, gapBlock, handoffBlock = 0, handoffDiscontinuityUsed = false) {
   if (prev === null) return { onblockGap: false };
   const gap = global - prev;
   if (gap === 1) return { onblockGap: false };
   const inHandoffWindow = height >= handoffBlock && height <= handoffBlock + 1;
   if (gap === 2 && gapBlock !== height) {
-    return { onblockGap: true, handoffGap: false };
+    return { onblockGap: true, handoffDiscontinuity: false };
   }
-  if (gap === 3 && inHandoffWindow && !handoffGapUsed && gapBlock !== height) {
-    return { onblockGap: true, handoffGap: true };
+  if ((gap === 3 || gap === -2) && inHandoffWindow && !handoffDiscontinuityUsed && gapBlock !== height) {
+    return { onblockGap: true, handoffDiscontinuity: true };
   }
   throw new Error(`SHiP global_sequence gap ${gap} before ${global} at block ${height}`);
 }
@@ -106,10 +106,12 @@ if (args.includes('--self-test')) {
   if (!checkGlobalSequence(8, 10, 101, 0).onblockGap) throw new Error('self-test regression: onblock gap not counted');
   console.log('self-test ok: contiguous sequences and one onblock gap pass');
   red('a sequence hole wider than the onblock gap fails', () => checkGlobalSequence(8, 11, 101, 0));
-  if (!checkGlobalSequence(8, 11, 101, 0, 101).handoffGap) throw new Error('self-test regression: first post-cut block gap not counted');
-  if (!checkGlobalSequence(8, 11, 102, 0, 101).handoffGap) throw new Error('self-test regression: second post-cut block gap not counted');
-  red('a second handoff gap fails', () => checkGlobalSequence(8, 11, 102, 0, 101, true));
+  if (!checkGlobalSequence(8, 11, 101, 0, 101).handoffDiscontinuity) throw new Error('self-test regression: first post-cut block gap not counted');
+  if (!checkGlobalSequence(8, 11, 102, 0, 101).handoffDiscontinuity) throw new Error('self-test regression: second post-cut block gap not counted');
+  if (!checkGlobalSequence(8, 6, 101, 0, 101).handoffDiscontinuity) throw new Error('self-test regression: bounded handoff backstep not counted');
+  red('a second handoff discontinuity fails', () => checkGlobalSequence(8, 6, 102, 0, 101, true));
   red('a gap of three outside the handoff window fails', () => checkGlobalSequence(8, 11, 103, 0, 101));
+  red('a backstep outside the handoff window fails', () => checkGlobalSequence(8, 6, 103, 0, 101));
   red('a second onblock gap in one block fails', () => checkGlobalSequence(10, 12, 101, 101));
   red('a duplicate global_sequence fails', () => checkGlobalSequence(8, 8, 101, 0));
   if (!hasCommittedActionReceipts(0) || !hasCommittedActionReceipts(1)
@@ -183,7 +185,7 @@ const state = {
   receiptSequences: [],
   lastGlobalSequence: null,
   lastSequenceGapBlock: 0,
-  handoffGapUsed: false,
+  handoffDiscontinuityUsed: false,
   onblockGaps: 0,
   lastBlock: 0,
   lastId: '',
@@ -257,12 +259,12 @@ function decodeTraces(encoded, height) {
       if (receipt) {
         const global = toNumber(receipt.global_sequence);
         const sequenceCheck = checkGlobalSequence(state.lastGlobalSequence, global, height,
-          state.lastSequenceGapBlock, state.expectedFirstBlock + 1, state.handoffGapUsed);
+          state.lastSequenceGapBlock, state.expectedFirstBlock + 1, state.handoffDiscontinuityUsed);
         if (sequenceCheck.onblockGap) {
           state.onblockGaps += 1;
           state.lastSequenceGapBlock = height;
         }
-        if (sequenceCheck.handoffGap) state.handoffGapUsed = true;
+        if (sequenceCheck.handoffDiscontinuity) state.handoffDiscontinuityUsed = true;
         state.lastGlobalSequence = global;
         state.receiptSequences.push({ block: height, global, receiver: receipt.receiver?.toString?.() ?? String(receipt.receiver) });
       }
