@@ -22,8 +22,9 @@ const requiredDeltas = new Set((option('require-delta', process.env.SHIP_REQUIRE
 // re-opened and the follower re-requests from last+1. Block order and the
 // global_sequence stream are judged across the reconnect with the same pure
 // checks as within one connection, so a duplicate, a gap, or an onblock
-// receipt lost at the restart (a sequence hole wider than the one documented
-// onblock gap) fails. --force-reconnect-after N closes the socket once after
+// receipt lost at the restart fails. The imported-chain boundary can omit one
+// additional sequence in its first successor block; that allowance is limited
+// to that block. --force-reconnect-after N closes the socket once after
 // N blocks so a live run exercises the resume path on purpose.
 const forceReconnectAfter = Number(option('force-reconnect-after', process.env.SHIP_FORCE_RECONNECT_AFTER || '0'));
 const resumeEnabled = args.includes('--resume') || forceReconnectAfter > 0;
@@ -36,14 +37,17 @@ function verifyRequiredDeltas(tables, required) {
   if (empty.length) throw new Error(`required SHiP deltas had no present rows: ${empty.join(', ')}`);
 }
 
-// One documented onblock hole (gap of 2) per block is tolerated (A08/#101);
-// anything else — a wider hole, a second hole in one block, a duplicate — is
-// corruption to a gap-checking indexer and fails.
-function checkGlobalSequence(prev, global, height, gapBlock) {
+// One documented onblock hole (gap of 2) per block is tolerated (A08/#101).
+// The imported chain's first successor block can have one gap of 3; that
+// allowance is limited to the handoff boundary. Other wider or repeated gaps
+// and duplicates are corruption to a gap-checking indexer and fail.
+function checkGlobalSequence(prev, global, height, gapBlock, handoffBlock = 0) {
   if (prev === null) return { onblockGap: false };
   const gap = global - prev;
   if (gap === 1) return { onblockGap: false };
-  if (gap === 2 && gapBlock !== height) return { onblockGap: true };
+  if ((gap === 2 || (gap === 3 && height === handoffBlock)) && gapBlock !== height) {
+    return { onblockGap: true };
+  }
   throw new Error(`SHiP global_sequence gap ${gap} before ${global} at block ${height}`);
 }
 
@@ -89,6 +93,8 @@ if (args.includes('--self-test')) {
   if (!checkGlobalSequence(8, 10, 101, 0).onblockGap) throw new Error('self-test regression: onblock gap not counted');
   console.log('self-test ok: contiguous sequences and one onblock gap pass');
   red('a sequence hole wider than the onblock gap fails', () => checkGlobalSequence(8, 11, 101, 0));
+  if (!checkGlobalSequence(8, 11, 101, 0, 101).onblockGap) throw new Error('self-test regression: first post-cut block gap not counted');
+  red('a gap of three outside the first post-cut block fails', () => checkGlobalSequence(8, 11, 102, 0, 101));
   red('a second onblock gap in one block fails', () => checkGlobalSequence(10, 12, 101, 101));
   red('a duplicate global_sequence fails', () => checkGlobalSequence(8, 8, 101, 0));
   // Resume across a reconnect (C36/C37): the second connection must start at
@@ -227,7 +233,8 @@ function decodeTraces(encoded, height) {
       const receipt = action.receipt && inner(action.receipt);
       if (receipt) {
         const global = toNumber(receipt.global_sequence);
-        if (checkGlobalSequence(state.lastGlobalSequence, global, height, state.lastSequenceGapBlock).onblockGap) {
+        if (checkGlobalSequence(state.lastGlobalSequence, global, height, state.lastSequenceGapBlock,
+          state.expectedFirstBlock + 1).onblockGap) {
           state.onblockGaps += 1;
           state.lastSequenceGapBlock = height;
         }
@@ -294,14 +301,27 @@ function connectOnce() {
   state.abi = null; // every connection re-serves its ABI first
   const ws = new WebSocket(url, { maxPayload: 16 * 1024 * 1024 });
   state.socket = ws;
-  const timer = setTimeout(() => reject(new Error(`no target block before ${timeoutMs} ms`)), Math.max(1, deadline - Date.now()));
+  let settled = false;
+  const timer = setTimeout(() => fail(new Error(`no target block before ${timeoutMs} ms`)), Math.max(1, deadline - Date.now()));
+  const fail = (error) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    ws.terminate();
+    reject(error);
+  };
   const settleClosed = (why) => {
+    if (settled) return;
+    settled = true;
     clearTimeout(timer);
     if (state.done) { resolve({ done: true }); return; }
     if (resumeEnabled) { console.log(`SHiP follower: connection ended before target (${why}); resuming at ${state.lastBlock + 1}`); resolve({ done: false }); return; }
     reject(new Error(`SHiP closed before target (${why})`));
   };
-  ws.on('error', (error) => settleClosed(error.message));
+  ws.on('error', (error) => {
+    settleClosed(error.message);
+    ws.terminate();
+  });
   ws.on('close', (code, reason) => settleClosed(`${code}: ${reason}`));
   ws.on('message', (frame, isBinary) => {
     try {
@@ -314,13 +334,18 @@ function connectOnce() {
       if (!isBinary) throw new Error('SHiP server sent unexpected text after ABI');
       const [type, value] = decodeResult(frame);
       if (type === 'get_status_result_v0') handleStatus(value);
-      else if (type === 'get_blocks_result_v0') handleBlock(value).catch(reject);
+      else if (type === 'get_blocks_result_v0') handleBlock(value).catch(fail);
       else throw new Error(`unknown SHiP result variant ${type}`);
     } catch (error) {
-      reject(error);
+      fail(error);
     }
   });
-  state.resolver = (value) => { clearTimeout(timer); resolve({ done: true, value }); };
+  state.resolver = (value) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    resolve({ done: true, value });
+  };
   });
 }
 
@@ -338,5 +363,7 @@ try {
   console.log(`SHiP follower passed: ${report.blocks} blocks, ${Object.keys(report.delta_tables).length} delta tables, ended ${report.last_block}, reconnects ${report.reconnects}`);
 } catch (error) {
   console.error(`SHiP follower failed: ${error.message}`);
+  state.socket?.terminate();
+  state.socket = null;
   process.exitCode = 1;
 }
