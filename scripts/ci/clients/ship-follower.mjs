@@ -64,6 +64,10 @@ function hasCommittedActionReceipts(status) {
   return status === 0 || status === 1; // executed or soft_fail
 }
 
+function orderedReceiptsByGlobalSequence(receipts) {
+  return [...receipts].sort((a, b) => a.global - b.global);
+}
+
 // Where a (re)connection starts asking: the imported begin on first connect,
 // last+1 on resume. Anything else re-delivers or skips a block.
 function resumeStart(lastBlock, begin, head) {
@@ -120,6 +124,11 @@ if (args.includes('--self-test')) {
     throw new Error('self-test regression: committed trace statuses are misclassified');
   }
   console.log('self-test ok: sequence cursor uses executed and soft-fail/onerror receipts only');
+  const unordered = orderedReceiptsByGlobalSequence([{ global: 8 }, { global: 6 }, { global: 7 }]);
+  if (unordered.map((receipt) => receipt.global).join(',') !== '6,7,8') {
+    throw new Error('self-test regression: committed receipts are not checked in sequence order');
+  }
+  console.log('self-test ok: block receipts are validated by global_sequence, not trace grouping order');
   // Resume across a reconnect (C36/C37): the second connection must start at
   // last+1 and the receipt stream must stay contiguous across the boundary.
   if (resumeStart(0, 101, 150) !== 101 || resumeStart(140, 101, 150) !== 141) {
@@ -250,6 +259,7 @@ function decodeDeltas(encoded, height) {
 function decodeTraces(encoded, height) {
   if (!encoded) return;
   const traces = Serializer.decode({ abi: state.abi, type: 'transaction_trace[]', data: bytes(encoded) });
+  const committedReceipts = [];
   for (const traceVariant of traces) {
     const trace = inner(traceVariant);
     if (!hasCommittedActionReceipts(toNumber(trace.status))) continue;
@@ -258,17 +268,20 @@ function decodeTraces(encoded, height) {
       const receipt = action.receipt && inner(action.receipt);
       if (receipt) {
         const global = toNumber(receipt.global_sequence);
-        const sequenceCheck = checkGlobalSequence(state.lastGlobalSequence, global, height,
-          state.lastSequenceGapBlock, state.expectedFirstBlock + 1, state.handoffDiscontinuityUsed);
-        if (sequenceCheck.onblockGap) {
-          state.onblockGaps += 1;
-          state.lastSequenceGapBlock = height;
-        }
-        if (sequenceCheck.handoffDiscontinuity) state.handoffDiscontinuityUsed = true;
-        state.lastGlobalSequence = global;
-        state.receiptSequences.push({ block: height, global, receiver: receipt.receiver?.toString?.() ?? String(receipt.receiver) });
+        committedReceipts.push({ global, receiver: receipt.receiver?.toString?.() ?? String(receipt.receiver) });
       }
     }
+  }
+  for (const receipt of orderedReceiptsByGlobalSequence(committedReceipts)) {
+    const sequenceCheck = checkGlobalSequence(state.lastGlobalSequence, receipt.global, height,
+      state.lastSequenceGapBlock, state.expectedFirstBlock + 1, state.handoffDiscontinuityUsed);
+    if (sequenceCheck.onblockGap) {
+      state.onblockGaps += 1;
+      state.lastSequenceGapBlock = height;
+    }
+    if (sequenceCheck.handoffDiscontinuity) state.handoffDiscontinuityUsed = true;
+    state.lastGlobalSequence = receipt.global;
+    state.receiptSequences.push({ block: height, ...receipt });
   }
 }
 
