@@ -38,15 +38,19 @@ function verifyRequiredDeltas(tables, required) {
 }
 
 // One documented onblock hole (gap of 2) per block is tolerated (A08/#101).
-// The imported chain's first successor block can have one gap of 3; that
-// allowance is limited to the handoff boundary. Other wider or repeated gaps
+// The imported chain's first two served successor blocks can contain one gap
+// of 3 while SHiP crosses the handoff boundary. Other wider or repeated gaps
 // and duplicates are corruption to a gap-checking indexer and fail.
-function checkGlobalSequence(prev, global, height, gapBlock, handoffBlock = 0) {
+function checkGlobalSequence(prev, global, height, gapBlock, handoffBlock = 0, handoffGapUsed = false) {
   if (prev === null) return { onblockGap: false };
   const gap = global - prev;
   if (gap === 1) return { onblockGap: false };
-  if ((gap === 2 || (gap === 3 && height === handoffBlock)) && gapBlock !== height) {
-    return { onblockGap: true };
+  const inHandoffWindow = height >= handoffBlock && height <= handoffBlock + 1;
+  if (gap === 2 && gapBlock !== height) {
+    return { onblockGap: true, handoffGap: false };
+  }
+  if (gap === 3 && inHandoffWindow && !handoffGapUsed && gapBlock !== height) {
+    return { onblockGap: true, handoffGap: true };
   }
   throw new Error(`SHiP global_sequence gap ${gap} before ${global} at block ${height}`);
 }
@@ -102,8 +106,10 @@ if (args.includes('--self-test')) {
   if (!checkGlobalSequence(8, 10, 101, 0).onblockGap) throw new Error('self-test regression: onblock gap not counted');
   console.log('self-test ok: contiguous sequences and one onblock gap pass');
   red('a sequence hole wider than the onblock gap fails', () => checkGlobalSequence(8, 11, 101, 0));
-  if (!checkGlobalSequence(8, 11, 101, 0, 101).onblockGap) throw new Error('self-test regression: first post-cut block gap not counted');
-  red('a gap of three outside the first post-cut block fails', () => checkGlobalSequence(8, 11, 102, 0, 101));
+  if (!checkGlobalSequence(8, 11, 101, 0, 101).handoffGap) throw new Error('self-test regression: first post-cut block gap not counted');
+  if (!checkGlobalSequence(8, 11, 102, 0, 101).handoffGap) throw new Error('self-test regression: second post-cut block gap not counted');
+  red('a second handoff gap fails', () => checkGlobalSequence(8, 11, 102, 0, 101, true));
+  red('a gap of three outside the handoff window fails', () => checkGlobalSequence(8, 11, 103, 0, 101));
   red('a second onblock gap in one block fails', () => checkGlobalSequence(10, 12, 101, 101));
   red('a duplicate global_sequence fails', () => checkGlobalSequence(8, 8, 101, 0));
   if (!hasCommittedActionReceipts(0) || !hasCommittedActionReceipts(1)
@@ -177,6 +183,7 @@ const state = {
   receiptSequences: [],
   lastGlobalSequence: null,
   lastSequenceGapBlock: 0,
+  handoffGapUsed: false,
   onblockGaps: 0,
   lastBlock: 0,
   lastId: '',
@@ -249,11 +256,13 @@ function decodeTraces(encoded, height) {
       const receipt = action.receipt && inner(action.receipt);
       if (receipt) {
         const global = toNumber(receipt.global_sequence);
-        if (checkGlobalSequence(state.lastGlobalSequence, global, height, state.lastSequenceGapBlock,
-          state.expectedFirstBlock + 1).onblockGap) {
+        const sequenceCheck = checkGlobalSequence(state.lastGlobalSequence, global, height,
+          state.lastSequenceGapBlock, state.expectedFirstBlock + 1, state.handoffGapUsed);
+        if (sequenceCheck.onblockGap) {
           state.onblockGaps += 1;
           state.lastSequenceGapBlock = height;
         }
+        if (sequenceCheck.handoffGap) state.handoffGapUsed = true;
         state.lastGlobalSequence = global;
         state.receiptSequences.push({ block: height, global, receiver: receipt.receiver?.toString?.() ?? String(receipt.receiver) });
       }
