@@ -1021,26 +1021,50 @@ impl BlockLog {
     /// Refresh a growing Leap block log. Leap publishes complete block-log
     /// records before appending their offsets; ignore a partial trailing index
     /// word while the producer is writing it, then expose only complete entries.
-    fn refresh(&mut self) -> Result<u32> {
+    fn refresh(&mut self, follow: bool) -> Result<u32> {
         self.effective_log_len = self.log.get_ref().metadata()?.len();
-        let BlockOffsets::Indexed {
-            reader,
-            blocks,
-            cached,
-        } = &mut self.offsets
-        else {
-            bail!("follow mode requires Leap's append-only blocks.index");
+        let (previous_blocks, new_blocks) = {
+            let BlockOffsets::Indexed {
+                reader,
+                blocks,
+                cached,
+            } = &mut self.offsets
+            else {
+                bail!("follow mode requires Leap's append-only blocks.index");
+            };
+            let index_len = reader.get_ref().metadata()?.len();
+            let complete_len = index_len / 8 * 8;
+            let new_blocks = u32::try_from(complete_len / 8)
+                .context("source block index exceeds uint32 height")?;
+            if new_blocks < *blocks {
+                bail!("source block index shrank from {} to {new_blocks}", *blocks);
+            }
+            let previous_blocks = *blocks;
+            if new_blocks > previous_blocks {
+                *blocks = new_blocks;
+                *cached = None;
+            }
+            (previous_blocks, new_blocks)
         };
-        let index_len = reader.get_ref().metadata()?.len();
-        let complete_len = index_len / 8 * 8;
-        let new_blocks =
-            u32::try_from(complete_len / 8).context("source block index exceeds uint32 height")?;
-        if new_blocks < *blocks {
-            bail!("source block index shrank from {} to {new_blocks}", *blocks);
-        }
-        if new_blocks > *blocks {
-            *blocks = new_blocks;
-            *cached = None;
+        if follow && new_blocks > previous_blocks {
+            // Leap appends the block record and its index offset in separate
+            // writes. The index can become visible just before the log bytes;
+            // validate newly published records before exposing them.
+            for block_num in (previous_blocks + 1)..=new_blocks {
+                if let Err(error) = self.packed_block(block_num) {
+                    if block_num != new_blocks {
+                        return Err(error).with_context(|| {
+                            format!("validate newly indexed source block {block_num}")
+                        });
+                    }
+                    if let BlockOffsets::Indexed { blocks, cached, .. } = &mut self.offsets {
+                        *blocks = block_num - 1;
+                        *cached = None;
+                    }
+                    self.next_offset = None;
+                    return Ok(block_num - 1);
+                }
+            }
         }
         Ok(new_blocks)
     }
@@ -1765,7 +1789,7 @@ async fn main() -> Result<()> {
                 let mut batch = Vec::with_capacity(SIGNATURE_BATCH_SIZE);
                 let mut block_num = start;
                 loop {
-                    let available = source.refresh()?;
+                    let available = source.refresh(follow)?;
                     if block_num > available {
                         if !batch.is_empty() {
                             let pending = std::mem::replace(
