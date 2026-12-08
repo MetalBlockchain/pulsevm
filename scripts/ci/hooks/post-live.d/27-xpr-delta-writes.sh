@@ -119,9 +119,10 @@ index_data = struct.pack("<Q", index_id) + double + long_double
 index_tx = issue("raw", "xprfixtest", "idxstore", "eosio", index_data)
 wait_included(index_tx, "post-cut index transaction")
 
-# Create a fresh delayed transaction after LIVE so SHiP must report the
-# generated_transaction table delta in this same follower window. It remains
-# pending for 600 seconds; this check does not depend on eventual execution.
+# Create a fresh delayed transaction after LIVE through the fixture contract's
+# send_deferred wrapper so SHiP must report a real generated_transaction row
+# in this follower window. It remains pending for 600 seconds; this check does
+# not depend on eventual execution.
 status, info = post("/v1/chain/get_info", {})
 if status != 200:
     fail("get_info failed before constructing the delayed transaction")
@@ -133,11 +134,12 @@ sender_id = secrets.randbits(64)
 transaction = bytearray(struct.pack("<IHI", int(time.time()) + 1800, head & 0xffff, prefix))
 transaction += b"\x00\x00" + varuint(600)  # net words, CPU ms, delay seconds
 transaction += b"\x00" + varuint(1)       # context-free actions, actions
-transaction += struct.pack("<QQ", name("eosio"), name("mark"))
-transaction += varuint(1) + struct.pack("<QQ", name("eosio"), name("active"))
+transaction += struct.pack("<QQ", name("xprfixtest"), name("mark"))
+transaction += varuint(1) + struct.pack("<QQ", name("xprfixtest"), name("active"))
 transaction += varuint(0)
-deferred_data = struct.pack("<Q", sender_id) + transaction
-deferred_tx = issue("raw", "eosio", "defer", "eosio", deferred_data)
+transaction += varuint(0)  # transaction_extensions
+deferred_data = struct.pack("<Q", sender_id) + varuint(len(transaction)) + transaction
+deferred_tx = issue("raw", "xprfixtest", "defer", "eosio", deferred_data)
 wait_included(deferred_tx, "post-cut delayed transaction")
 
 pathlib.Path(output).write_text(json.dumps({
