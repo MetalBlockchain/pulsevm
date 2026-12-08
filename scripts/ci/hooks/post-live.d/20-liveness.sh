@@ -316,6 +316,18 @@ def receipt_cpu(txid, from_height):
                 return row.get("cpu_usage_us")
     return None
 
+def wait_included(txid, label, timeout=60):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        status, body = post("/v1/chain/get_transaction_status", {"id": txid})
+        state = body.get("status") if status == 200 else None
+        if state == "included":
+            return
+        if state in ("execution_failed", "expired"):
+            fail(f"C21: {label} transaction {txid} ended {state}")
+        time.sleep(1)
+    fail(f"C21: {label} transaction {txid} did not become included")
+
 def write_evidence(suffix, doc):
     pathlib.Path(f"{evidence}.{suffix}").write_text(json.dumps(doc, indent=2) + "\n")
 
@@ -497,18 +509,21 @@ if case_name == "normal":
                     total += int(float(balance.split()[0]) * 10_000)
             return total
 
-        def propose(proposal, memo):
-            inner_data = (struct.pack("<QQqQ", name("bpa"), name("vtra"), 1,
+        def propose(proposal, memo, proposer="bpa", proposer_key=None,
+                    transfer_units=1):
+            proposer_key = proposer_key or bpa_key
+            inner_data = (struct.pack("<QQqQ", name(proposer), name("vtra"),
+                                      transfer_units,
                                       core_symbol_value())
                           + varuint(len(memo)) + memo)
-            inner, _txid, _exp = raw_tx("eosio.token", "transfer", "bpa",
-                                        inner_data, bpa_key)
+            inner, _txid, _exp = raw_tx("eosio.token", "transfer", proposer,
+                                        inner_data, proposer_key)
             packed_trx = bytes.fromhex(inner["packed_trx"])
-            data = (struct.pack("<QQ", name("bpa"), name(proposal))
-                    + varuint(1) + struct.pack("<QQ", name("bpa"), name("active"))
+            data = (struct.pack("<QQ", name(proposer), name(proposal))
+                    + varuint(1) + struct.pack("<QQ", name(proposer), name("active"))
                     + packed_trx)
-            status, _body, txid, _exp2 = push("eosio.msig", "propose", "bpa",
-                                              data, bpa_key)
+            status, _body, txid, _exp2 = push("eosio.msig", "propose", proposer,
+                                              data, proposer_key)
             if status != 200:
                 fail(f"C21/A14: msig propose {proposal} returned HTTP {status}")
             return txid
@@ -534,20 +549,29 @@ if case_name == "normal":
 
         # C21 new msig after LIVE: propose, approve, exec moves 1 unit.
         before = token_balance("vtra")
-        propose("postcutms1", b"c21")
+        # bpa is fully staked by the fixture; use funded bpb for the inner
+        # token transfer and the small C21 proposal.
+        bpb_key = fixture_key("producer", "bpb")
+        if not bpb_key:
+            fail("C21: fixture producer bpb has no per-run signing key")
+        propose_txid = propose("postcutms1", b"c21", proposer="bpb",
+                               proposer_key=bpb_key, transfer_units=10_000)
+        wait_included(propose_txid, "propose")
         # approve{proposer, proposal_name, level, proposal_hash?}: the
         # trailing zero byte is the absent optional proposal_hash.
-        approve_data = (struct.pack("<QQQ", name("bpa"), name("postcutms1"),
-                                    name("bpa")) + struct.pack("<Q", name("active"))
+        approve_data = (struct.pack("<QQQ", name("bpb"), name("postcutms1"),
+                                    name("bpb")) + struct.pack("<Q", name("active"))
                         + b"\x00")
-        status, _b, _t, _e = push("eosio.msig", "approve", "bpa",
-                                  approve_data, bpa_key)
+        status, _b, approve_txid, _e = push("eosio.msig", "approve", "bpb",
+                                           approve_data, bpb_key)
         if status != 200:
             fail(f"C21: msig approve returned HTTP {status}")
-        exec_data = struct.pack("<QQQ", name("bpa"), name("postcutms1"), name("bpa"))
-        status, _b, _t, _e = push("eosio.msig", "exec", "bpa", exec_data, bpa_key)
+        wait_included(approve_txid, "approve")
+        exec_data = struct.pack("<QQQ", name("bpb"), name("postcutms1"), name("bpb"))
+        status, _b, exec_txid, _e = push("eosio.msig", "exec", "bpb", exec_data, bpb_key)
         if status != 200:
             fail(f"C21: msig exec returned HTTP {status}")
+        wait_included(exec_txid, "exec")
         deadline = time.monotonic() + 60
         while token_balance("vtra") == before and time.monotonic() < deadline:
             time.sleep(2)
