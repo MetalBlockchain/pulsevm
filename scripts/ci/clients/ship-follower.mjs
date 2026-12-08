@@ -51,6 +51,15 @@ function checkGlobalSequence(prev, global, height, gapBlock, handoffBlock = 0) {
   throw new Error(`SHiP global_sequence gap ${gap} before ${global} at block ${height}`);
 }
 
+// Hard-fail, delayed, and expired transaction traces do not commit their
+// action receipts. Their partial traces can contain sequence values allocated
+// before the transaction was rolled back, so they must not move the committed
+// global-sequence cursor. Soft-fail deferred transactions can still commit an
+// onerror trace, so retain their receipts.
+function hasCommittedActionReceipts(status) {
+  return status === 0 || status === 1; // executed or soft_fail
+}
+
 // Where a (re)connection starts asking: the imported begin on first connect,
 // last+1 on resume. Anything else re-delivers or skips a block.
 function resumeStart(lastBlock, begin, head) {
@@ -97,6 +106,12 @@ if (args.includes('--self-test')) {
   red('a gap of three outside the first post-cut block fails', () => checkGlobalSequence(8, 11, 102, 0, 101));
   red('a second onblock gap in one block fails', () => checkGlobalSequence(10, 12, 101, 101));
   red('a duplicate global_sequence fails', () => checkGlobalSequence(8, 8, 101, 0));
+  if (!hasCommittedActionReceipts(0) || !hasCommittedActionReceipts(1)
+      || hasCommittedActionReceipts(2) || hasCommittedActionReceipts(3)
+      || hasCommittedActionReceipts(4)) {
+    throw new Error('self-test regression: committed trace statuses are misclassified');
+  }
+  console.log('self-test ok: sequence cursor uses executed and soft-fail/onerror receipts only');
   // Resume across a reconnect (C36/C37): the second connection must start at
   // last+1 and the receipt stream must stay contiguous across the boundary.
   if (resumeStart(0, 101, 150) !== 101 || resumeStart(140, 101, 150) !== 141) {
@@ -228,6 +243,7 @@ function decodeTraces(encoded, height) {
   const traces = Serializer.decode({ abi: state.abi, type: 'transaction_trace[]', data: bytes(encoded) });
   for (const traceVariant of traces) {
     const trace = inner(traceVariant);
+    if (!hasCommittedActionReceipts(toNumber(trace.status))) continue;
     for (const actionVariant of trace.action_traces || []) {
       const action = inner(actionVariant);
       const receipt = action.receipt && inner(action.receipt);
