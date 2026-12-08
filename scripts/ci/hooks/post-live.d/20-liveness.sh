@@ -57,6 +57,7 @@ import pathlib
 import secrets
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -268,11 +269,22 @@ def raw_tx(code, action, actor, data, signer, expiry_secs=1800, node=None,
     head = int(head_info["head_block_num"])
     prefix = int.from_bytes(bytes.fromhex(head_info["head_block_id"])[8:12], "little")
     expiration = int(time.time()) + expiry_secs
-    issue = subprocess.run(
-        [probe, "raw", expected_chain.lower(), signer, str(head & 0xFFFF),
-         str(prefix), str(expiration), code, action, actor, data.hex(),
-         *[str(arg) for arg in header_args]],
-        check=True, capture_output=True, text=True)
+    command = [probe, "raw", expected_chain.lower(), signer,
+               str(head & 0xFFFF), str(prefix), str(expiration), code,
+               action, actor]
+    if len(data) > 64 * 1024:
+        # A 200 KB msig proposal exceeds the per-argument size limit when
+        # passed as hex. The probe accepts @path for large binary action data.
+        with tempfile.TemporaryDirectory(prefix="pulsevm-probe-") as temp_dir:
+            data_path = pathlib.Path(temp_dir) / "action.bin"
+            data_path.write_bytes(data)
+            issue = subprocess.run(
+                [*command, f"@{data_path}", *[str(arg) for arg in header_args]],
+                check=True, capture_output=True, text=True)
+    else:
+        issue = subprocess.run(
+            [*command, data.hex(), *[str(arg) for arg in header_args]],
+            check=True, capture_output=True, text=True)
     params = json.loads(issue.stdout)["params"]
     txid = hashlib.sha256(bytes.fromhex(params["packed_trx"])).hexdigest()
     return params, txid, expiration

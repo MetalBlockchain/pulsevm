@@ -11,7 +11,7 @@
 //!   make_probe_tx setcode <chain-id> <wif> <ref-num> <ref-prefix> <exp> <account> <wasm-file>
 //!   make_probe_tx setabi <chain-id> <wif> <ref-num> <ref-prefix> <exp> <account> <abi-json-file>
 //!   make_probe_tx raw <chain-id> <wif> <ref-num> <ref-prefix> <exp> <code>
-//!     <action> <auth-account> <hexdata>
+//!     <action> <auth-account> <hexdata|@data-file>
 //!     [max_cpu_usage_ms] [max_net_usage_words] [delay_sec]
 //!   make_probe_tx cseed <chain-id> <wif> <ref-num> <ref-prefix> <exp> <contract>
 //!     <auth-account> <producer> <votes-f64-hex> <key33-hex> <active-0/1>
@@ -25,8 +25,6 @@
 //! arbitrary actions to a Leap node (via `leap_send`); `cvote` builds a
 //! cutover vote whose signature binds the A-Chain declaration digest, so one
 //! BP signature serves both the on-chain tally and the off-chain pair.
-use std::str::FromStr;
-
 use pulsevm_core::{
     abi::AbiDefinition,
     authority::{
@@ -50,6 +48,15 @@ use pulsevm_core::{
 };
 use pulsevm_database::TimePointSec;
 use pulsevm_serialization::Write as _;
+use std::str::FromStr;
+
+fn raw_action_data(encoded: &str) -> Vec<u8> {
+    if let Some(path) = encoded.strip_prefix('@') {
+        std::fs::read(path).expect("failed to read raw action data file")
+    } else {
+        hex::decode(encoded).expect("bad hexdata")
+    }
+}
 
 fn key_authority(public_key: pulsevm_core::crypto::PublicKey) -> Authority {
     Authority::new(
@@ -350,11 +357,11 @@ fn main() {
             let args: Vec<String> = std::env::args().collect();
             assert!(
                 (11..=14).contains(&args.len()),
-                "usage: make_probe_tx raw <chain-id> <wif> <ref-num> <ref-prefix> <exp> <code> <action> <auth-account> <hexdata> [max_cpu_usage_ms] [max_net_usage_words] [delay_sec]"
+                "usage: make_probe_tx raw <chain-id> <wif> <ref-num> <ref-prefix> <exp> <code> <action> <auth-account> <hexdata|@data-file> [max_cpu_usage_ms] [max_net_usage_words] [delay_sec]"
             );
             let chain_id = Id::from_str(&args[2]).expect("bad chain id");
             let key = PrivateKey::from_str(&args[3]).expect("bad wif");
-            let data = hex::decode(&args[10]).expect("bad hexdata");
+            let data = raw_action_data(&args[10]);
             let overrides = parse_header_overrides(&args[11..]).expect("bad header override");
             build_action_with_overrides(
                 &chain_id,
@@ -560,6 +567,7 @@ mod tests {
         header,
         header_with,
         parse_header_overrides,
+        raw_action_data,
     };
 
     fn trailing(values: &[&str]) -> Vec<String> {
@@ -571,6 +579,16 @@ mod tests {
         let parsed = parse_header_overrides(&[]).expect("empty overrides parse");
         assert_eq!(parsed, HeaderOverrides::default());
         assert_eq!(header(1, 2, 3), header_with(1, 2, 3, parsed));
+    }
+
+    #[test]
+    fn raw_action_data_accepts_hex_and_file() {
+        assert_eq!(raw_action_data("00ff"), [0, 255]);
+
+        let path = std::env::temp_dir().join(format!("pulsevm-probe-data-{}", std::process::id()));
+        std::fs::write(&path, [1, 2, 3]).expect("write probe action data");
+        assert_eq!(raw_action_data(&format!("@{}", path.display())), [1, 2, 3]);
+        std::fs::remove_file(path).expect("remove probe action data");
     }
 
     #[test]
