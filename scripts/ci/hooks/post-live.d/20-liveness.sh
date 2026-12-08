@@ -515,8 +515,9 @@ if case_name == "normal":
 
         # A14 first: point totals for 60 KB / 200 KB propose payloads.
         points = {}
-        for label, size, proposal in (("60KB", 60 * 1024, "a14psix"),
-                                      ("200KB", 200 * 1024, "a14ptwo")):
+        # Paul’s frozen A14 totals use decimal KB (60,000 / 200,000 bytes).
+        for label, size, proposal in (("60KB", 60_000, "a14psix"),
+                                      ("200KB", 200_000, "a14ptwo")):
             floor = int(info()["head_block_num"])
             txid = propose(proposal, b"a" * size)
             deadline = time.monotonic() + 120
