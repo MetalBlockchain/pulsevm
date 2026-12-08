@@ -315,7 +315,9 @@ fn main() {
                     // current active permission authorizes this update.
                     vec![PermissionLevel::new(
                         account.as_u64(),
-                        Name::from_str("active").expect("active is a valid name").as_u64(),
+                        Name::from_str("active")
+                            .expect("active is a valid name")
+                            .as_u64(),
                     )],
                 )],
             )
