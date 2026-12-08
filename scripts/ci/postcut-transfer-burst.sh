@@ -250,7 +250,8 @@ python3 -I "$repo/scripts/ci/lib/post_cut_judge.py" cpu "$evidence.cpu.json"
 # silent drop, while the chain keeps building >= 1 block per second.
 if [[ "${LIVENESS_CASE:-}" == "normal" ]]; then
 python3 -I - "$PULSEVM_V1_URL" "$PULSEVM_CHAIN_ID" "$PROBE_BIN" \
-    "$LEAP_EOSIO_KEY_FILE" "$XPR_FIXTURE_DIR/fixture.json" \
+    "$LEAP_EOSIO_KEY_FILE" "$XPR_FIXTURE_DIR/accounts.tsv" \
+    "$XPR_FIXTURE_DIR/fixture.json" \
     "$evidence.c07.json" <<'PY'
 import hashlib
 import json
@@ -262,9 +263,17 @@ import time
 import urllib.error
 import urllib.request
 
-url, expected_chain, probe, eosio_key_path, fixture_path, output = sys.argv[1:7]
+url, expected_chain, probe, eosio_key_path, accounts_path, fixture_path, output = sys.argv[1:8]
 base = url.rstrip("/")
 eosio_key = pathlib.Path(eosio_key_path).read_text().split()[0]
+account_keys = {}
+for line in pathlib.Path(accounts_path).read_text().splitlines():
+    fields = line.split("\t")
+    if len(fields) >= 3:
+        account_keys[(fields[0], fields[1])] = fields[2]
+bpa_key = account_keys.get(("producer", "bpa"), "")
+if not bpa_key:
+    raise SystemExit("post-cut transfers C07: healthy fixture payer bpa has no per-run signing key")
 fixture_spec = json.loads(pathlib.Path(fixture_path).read_text())
 precision_text, symbol_code = fixture_spec["core_symbol"].split(",")
 symbol = int(precision_text)
@@ -362,16 +371,34 @@ if status == 200:
 if not isinstance(error.get("code"), int):
     raise SystemExit(f"post-cut transfers C07: rejection carries no nodeos-shaped "
                      f"error code (HTTP {status}, error={error!r})")
-time.sleep(5)
+# Keep real work flowing from a healthy payer while the zero-CPU push is
+# refused. With no traffic, the rehearsal's five-second heartbeat naturally
+# produces only one empty block and does not measure transaction-path liveness.
+healthy_txids = []
+for index in range(12):
+    healthy_transfer = (struct.pack("<QQqQ", name("bpa"), name("vtra"),
+                                    1, symbol) + b"\x00")
+    healthy_status, healthy_body, healthy_txid = push(
+        "eosio.token", "transfer", "bpa", healthy_transfer, bpa_key)
+    if healthy_status != 200 or healthy_body.get("transaction_id") != healthy_txid:
+        raise SystemExit(f"post-cut transfers C07: healthy transfer {index + 1}/12 "
+                         f"was not admitted (HTTP {healthy_status}, body={healthy_body!r})")
+    healthy_txids.append(healthy_txid)
+    if index < 11:
+        time.sleep(0.4)
+for index, healthy_txid in enumerate(healthy_txids, start=1):
+    wait_included(healthy_txid, f"healthy transfer {index}/12")
 blocks = head_now() - start_head
 elapsed = max(1.0, time.monotonic() - start_time)
-if blocks / elapsed < 1.0:
+if blocks < elapsed:
     raise SystemExit(f"post-cut transfers C07: chain built {blocks} blocks in "
-                     f"{elapsed:.0f}s around the rejection, below 1 block/s")
+                     f"{elapsed:.1f}s around the rejection and healthy traffic, "
+                     "below 1 block/s")
 pathlib.Path(output).write_text(json.dumps({
     "exhausted_payer_http": status, "error_code": error["code"],
     "payer": "eosio.proton", "funding_block": fund_receipt.get("block_num"),
     "setalimits_block": limits_receipt.get("block_num"),
+    "healthy_transactions_included": len(healthy_txids),
     "blocks_during_rejection": blocks, "observed_seconds": round(elapsed, 1),
 }, indent=2) + "\n")
 print(f"post-cut transfers C07: exhausted payer refused with HTTP {status} "

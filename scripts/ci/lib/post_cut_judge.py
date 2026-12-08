@@ -215,6 +215,9 @@ def judge_c07(doc):
              f"c07 exhausted payer push returned HTTP {http!r}, expected an error (not 200)")
     _require(isinstance(doc.get("error_code"), int),
              f"c07 rejection carries no nodeos-shaped numeric error code: {doc.get('error_code')!r}")
+    healthy = doc.get("healthy_transactions_included")
+    _require(isinstance(healthy, int) and healthy >= 1,
+             "c07 must confirm healthy transactions were included during the rejection window")
     blocks = doc.get("blocks_during_rejection")
     seconds = doc.get("observed_seconds")
     _require(isinstance(blocks, int) and isinstance(seconds, (int, float)) and seconds > 0,
@@ -371,6 +374,7 @@ def self_test():
           lambda: judge_b18_cap(dict(b18, header_max_cpu_usage_ms=0)), False)
 
     c07 = {"exhausted_payer_http": 500, "error_code": 3_050_004,
+           "healthy_transactions_included": 12,
            "blocks_during_rejection": 6, "observed_seconds": 5.0}
     check("exhausted payer refused while chain keeps 1 block/s passes",
           lambda: judge_c07(c07), True)
@@ -380,6 +384,8 @@ def self_test():
           lambda: judge_c07(dict(c07, error_code=None)), False)
     check("chain below 1 block/s around the rejection fails",
           lambda: judge_c07(dict(c07, blocks_during_rejection=1)), False)
+    check("idle-chain measurement without healthy transactions fails",
+          lambda: judge_c07(dict(c07, healthy_transactions_included=0)), False)
 
     check("c13 on two distinct nodes passes",
           lambda: judge_c13_nodes({"nodes_used": ["http://a/v1", "http://b/v1"]}), True)
