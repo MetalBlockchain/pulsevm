@@ -7023,11 +7023,11 @@ impl Database {
             cpu_limit,
             ram_usage,
             permissions,
-            total_resources: serde_json::Value::Null,
-            self_delegated_bandwidth: decode_row(account, "delband", "DelegatedBandwidth"),
-            refund_request: decode_row(account, "refunds", "RefundRequest"),
-            voter_info: decode_row(system, "voters", "VoterInfo"),
-            rex_info: decode_row(system, "rexbal", "RexBalance"),
+            total_resources: decode_row(account, "userres", "user_resources"),
+            self_delegated_bandwidth: decode_row(account, "delband", "delegated_bandwidth"),
+            refund_request: decode_row(account, "refunds", "refund_request"),
+            voter_info: decode_row(system, "voters", "voter_info"),
+            rex_info: decode_row(system, "rexbal", "rex_balance"),
             // A fixed default (fc's time_point epoch, 2000-01-01), matching nodeos.
             subjective_cpu_bill_limit: ResourceLimit {
                 used: 0,

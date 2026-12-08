@@ -224,6 +224,11 @@ route (the JSON-RPC route keeps `PUB_K1_`). Rows are decoded without type
 information at that point, so a string field whose whole value is a valid
 `PUB_K1_` key is respelled too; a string that merely contains one is not.
 
+`get_account` decodes `total_resources`, `self_delegated_bandwidth`,
+`refund_request`, `voter_info` and `rex_info` from the matching rows in the
+configured system-contract ABI. A missing row is returned as `null`, matching
+nodeos; present rows use the ABI's declared struct names.
+
 `get_table_rows` secondary indexes: `i64`, `name` and `float64`. `i128`,
 `float128`, `sha256` and `ripemd160` are stored by the database but have no
 range reader yet, so they answer `contract_table_query_exception` with

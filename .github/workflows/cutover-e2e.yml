@@ -312,8 +312,11 @@ jobs:
           find /tmp -maxdepth 4 -path '*node[1-5]/logs/*.log' -exec sh -c 'cp "$1" "$2/$(echo "$1" | tr / _)"' _ {} "$RUNNER_TEMP/evidence" \; 2>/dev/null || true
           cp "$HANDOVER_WORK_DIR"/*.json "$RUNNER_TEMP/evidence/" 2>/dev/null || true
           docker ps -a > "$RUNNER_TEMP/evidence/docker-ps.txt" 2>&1 || true
-          (cd docker/handover && docker compose -f compose.yaml logs --no-color shadow) \
-            > "$RUNNER_TEMP/evidence/shadow-compose.log" 2>&1 || true
+          shadow_cid="$(docker ps -aq --filter name=pulsevm-handover-shadow | head -n1)"
+          if [ -n "$shadow_cid" ]; then
+            docker logs --timestamps "$shadow_cid" \
+              > "$RUNNER_TEMP/evidence/shadow-container.log" 2>&1 || true
+          fi
 
       - name: Upload the evidence
         if: always()
