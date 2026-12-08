@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Client, API and poller parity at LIVE (PKG-4): WharfKit reads, the
 # client-matrix live reads, get_required_keys at LIVE (C22 first half), the
-# push-side matrix captures judged by client-matrix --responses (overdraft
-# 3050003 and the three exact #75 linkauth/deleteauth messages), the B01
+# push-side matrix captures judged by client-matrix --responses (terminal
+# overdraft and the three exact #75 linkauth/deleteauth execution failures), the B01
 # chain-id pair (signed with the source chain id refused, signed with the
 # get_info id included), and the C19 exchange poller over fresh deposits.
 # Push captures and the poller need the real eosio.token, so they run only
@@ -24,7 +24,7 @@ if [[ "${1:-}" == --self-test ]]; then
     node "$clients/required-keys.mjs" --self-test
     node "$clients/idle-expiry.mjs" --self-test
     tmp="$(mktemp -d)"
-    python3 -I -c 'import json,sys; json.dump({"overdraft":{"status":500,"body":{"code":500,"error":{"code":3050003,"what":"overdrawn balance"}}}}, open(sys.argv[1],"w"))' "$tmp/responses.json"
+    python3 -I -c 'import json,sys; json.dump({"overdraft":{"status":200,"body":{"status":"execution_failed","error":"contract assertion failure: overdrawn balance"}}}, open(sys.argv[1],"w"))' "$tmp/responses.json"
     node "$clients/client-matrix.mjs" --responses "$tmp/responses.json"
     rm -rf "$tmp"
     echo "post-live clients: self-test ok (judges go red on regressions; live legs need the network)"
@@ -182,10 +182,22 @@ def wait_included(txid, label):
         if state == "included":
             return
         if state in ("expired", "execution_failed"):
-            detail = result.get("error") or json.dumps(result, sort_keys=True)
+            detail = body.get("error") or json.dumps(body, sort_keys=True)
             fail(f"{label}: transaction {txid} ended {state}: {detail}")
         time.sleep(1)
     fail(f"{label}: transaction {txid} never read included")
+
+def wait_execution_failed(txid, label):
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        http_status, body = post("/v1/chain/get_transaction_status", {"id": txid})
+        state = body.get("status") if http_status == 200 else None
+        if state == "execution_failed":
+            return http_status, body
+        if state in ("included", "expired"):
+            fail(f"{label}: transaction {txid} ended {state}, expected execution_failed")
+        time.sleep(1)
+    fail(f"{label}: transaction {txid} never reached execution_failed")
 
 def write_evidence(suffix, doc):
     pathlib.Path(f"{evidence}.{suffix}").write_text(json.dumps(doc, indent=2) + "\n")
@@ -246,19 +258,28 @@ if is_fixture:
     balance_units, symbol = token_symbol()
     responses = {}
 
-    status, body, _t = push_raw("eosio.token", "transfer", "eosio",
+    status, body, txid = push_raw("eosio.token", "transfer", "eosio",
         transfer_data("eosio", "vtra", balance_units + 1, symbol, b"overdraft"))
-    responses["overdraft"] = {"status": status, "body": body}
+    if status != 200:
+        fail(f"overdraft: push admission returned HTTP {status}: {body}")
+    terminal_status, terminal_body = wait_execution_failed(txid, "overdraft")
+    responses["overdraft"] = {"status": terminal_status, "body": terminal_body}
 
-    status, body, _t = push_raw("eosio", "linkauth", "eosio",
+    status, body, txid = push_raw("eosio", "linkauth", "eosio",
         struct.pack("<QQQQ", name("eosio"), name("eosio.token"),
                     name("transfer"), name("nosuchperm")))
-    responses["linkauth_missing_permission"] = {"status": status, "body": body}
+    if status != 200:
+        fail(f"linkauth missing permission: push admission returned HTTP {status}: {body}")
+    terminal_status, terminal_body = wait_execution_failed(txid, "linkauth missing permission")
+    responses["linkauth_missing_permission"] = {"status": terminal_status, "body": terminal_body}
 
-    status, body, _t = push_raw("eosio", "linkauth", "eosio",
+    status, body, txid = push_raw("eosio", "linkauth", "eosio",
         struct.pack("<QQQQ", name("eosio"), name("nosuchcode"),
                     name("transfer"), name("active")))
-    responses["linkauth_missing_code"] = {"status": status, "body": body}
+    if status != 200:
+        fail(f"linkauth missing code: push admission returned HTTP {status}: {body}")
+    terminal_status, terminal_body = wait_execution_failed(txid, "linkauth missing code")
+    responses["linkauth_missing_code"] = {"status": terminal_status, "body": terminal_body}
 
     # deleteauth of a linked permission: make eosio@spending, link it, then
     # capture the refusal; unlink + delete afterwards (best effort, logged).
@@ -276,9 +297,12 @@ if is_fixture:
     if status != 200:
         fail(f"deleteauth setup: linkauth eosio@spending returned HTTP {status}")
     wait_included(txid, "deleteauth setup linkauth")
-    status, body, _t = push_raw("eosio", "deleteauth", "eosio",
+    status, body, txid = push_raw("eosio", "deleteauth", "eosio",
         struct.pack("<QQ", name("eosio"), name("spending")))
-    responses["deleteauth_linked"] = {"status": status, "body": body}
+    if status != 200:
+        fail(f"deleteauth linked: push admission returned HTTP {status}: {body}")
+    terminal_status, terminal_body = wait_execution_failed(txid, "deleteauth linked")
+    responses["deleteauth_linked"] = {"status": terminal_status, "body": terminal_body}
     for action, data in (
         ("unlinkauth", struct.pack("<QQQ", name("eosio"), name("eosio.token"), name("transfer"))),
         ("deleteauth", struct.pack("<QQ", name("eosio"), name("spending"))),
@@ -288,7 +312,7 @@ if is_fixture:
             print(f"post-live clients: WARNING deleteauth cleanup {action} "
                   f"returned HTTP {cstatus}; eosio@spending may remain")
     write_evidence("responses.json", responses)
-    print("post-live clients: captured overdraft/linkauth/deleteauth push responses")
+    print("post-live clients: captured overdraft/linkauth/deleteauth terminal execution results")
 else:
     print("post-live clients: SKIP push captures (requires HANDOVER_FIXTURE=xpr)")
 
@@ -374,7 +398,7 @@ else:
 PYEOF
 
 if [[ "${HANDOVER_FIXTURE:-}" == xpr ]]; then
-    echo "post-live clients: judging push responses (exact #75 messages, overdraft 3050003)"
+    echo "post-live clients: judging terminal push outcomes (exact #75 messages, overdrawn balance)"
     node "$clients_dir/client-matrix.mjs" --responses "$evidence.responses.json"
 
     echo "post-live clients: C19 exchange poller (no restart leg here; see header)"

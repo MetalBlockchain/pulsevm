@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // Client-visible /v1 matrix on the XPR-shaped fixture (matrix C08, C09, C29,
 // C30, C31). Every entry is an exact Paul/Leap expectation, not a shape check:
-// overdraft answers HTTP 500 code 3050003 "overdrawn balance"; the three
+// PulseVM admits pushes asynchronously, so the fixture captures their
+// terminal get_transaction_status results: overdraft must fail with
+// "overdrawn balance"; the three
 // linkauth/deleteauth refusals carry the exact #75 messages, pinned from the
 // sources in this repo: "failed to retrieve permission: <name>" and "failed
 // to retrieve code for account: <name>"
@@ -12,8 +14,8 @@
 // get_block -1 answers 400 unknown_block_exception; server_version_string
 // carries the PulseVM build id. The float64 producer-index query runs only
 // against the XPR fixture, whose real system contract declares that index.
-// Push responses are judged from captured evidence (--responses, written by
-// the post-live client hook); read-only entries run live.
+// Terminal push outcomes are judged from captured evidence (--responses,
+// written by the post-live client hook); read-only entries run live.
 //
 // Live reads: PARITY_API_URL=<base> node client-matrix.mjs [--account voter]
 // Judge file: node client-matrix.mjs --responses captured.json
@@ -23,25 +25,25 @@ import { readFile } from 'node:fs/promises';
 const text = (body) => JSON.stringify(body ?? {});
 export const CHECKS = {
   overdraft({ status, body }) {
-    if (status !== 500) throw new Error(`overdraft: HTTP ${status}, expected 500`);
-    if (!text(body).includes('3050003')) throw new Error('overdraft: Leap code 3050003 missing');
-    if (!text(body).includes('overdrawn balance')) throw new Error('overdraft: message "overdrawn balance" missing');
+    if (status !== 200) throw new Error(`overdraft status lookup: HTTP ${status}, expected 200`);
+    if (body.status !== 'execution_failed') throw new Error(`overdraft: terminal status ${body.status}, expected execution_failed`);
+    if (!String(body.error || '').includes('overdrawn balance')) throw new Error('overdraft: execution error message "overdrawn balance" missing');
   },
   linkauth_missing_permission({ status, body }) {
-    if (status === 200) throw new Error('linkauth to a missing permission was accepted');
-    if (!text(body).includes('failed to retrieve permission:')) {
+    if (status !== 200 || body.status !== 'execution_failed') throw new Error('linkauth to a missing permission did not reach execution_failed');
+    if (!String(body.error || '').includes('failed to retrieve permission:')) {
       throw new Error('linkauth refusal is not the exact #75 message "failed to retrieve permission: <name>"');
     }
   },
   linkauth_missing_code({ status, body }) {
-    if (status === 200) throw new Error('linkauth to a missing code account was accepted');
-    if (!text(body).includes('failed to retrieve code for account:')) {
+    if (status !== 200 || body.status !== 'execution_failed') throw new Error('linkauth to a missing code account did not reach execution_failed');
+    if (!String(body.error || '').includes('failed to retrieve code for account:')) {
       throw new Error('linkauth missing-code refusal is not the exact #75 message "failed to retrieve code for account: <name>"');
     }
   },
   deleteauth_linked({ status, body }) {
-    if (status === 200) throw new Error('deleteauth of a linked permission was accepted');
-    if (!text(body).includes('cannot delete a linked authority; unlink it first.')) {
+    if (status !== 200 || body.status !== 'execution_failed') throw new Error('deleteauth of a linked permission did not reach execution_failed');
+    if (!String(body.error || '').includes('cannot delete a linked authority; unlink it first.')) {
       throw new Error('deleteauth refusal is not the exact #75 message "cannot delete a linked authority; unlink it first."');
     }
   },
@@ -86,10 +88,10 @@ export function judgeResponses(responses, buildId = '') {
 }
 
 const GOOD = {
-  overdraft: { status: 500, body: { code: 500, error: { code: 3050003, what: 'overdrawn balance' } } },
-  linkauth_missing_permission: { status: 500, body: { error: { what: 'failed to retrieve permission: nosuchperm' } } },
-  linkauth_missing_code: { status: 500, body: { error: { what: 'failed to retrieve code for account: nosuchcode' } } },
-  deleteauth_linked: { status: 500, body: { error: { what: "cannot delete a linked authority; unlink it first. 'eosio@spending' is linked to eosio.token::transfer" } } },
+  overdraft: { status: 200, body: { status: 'execution_failed', error: 'contract assertion failure: overdrawn balance' } },
+  linkauth_missing_permission: { status: 200, body: { status: 'execution_failed', error: 'failed to retrieve permission: nosuchperm' } },
+  linkauth_missing_code: { status: 200, body: { status: 'execution_failed', error: 'failed to retrieve code for account: nosuchcode' } },
+  deleteauth_linked: { status: 200, body: { status: 'execution_failed', error: "cannot delete a linked authority; unlink it first. 'eosio@spending' is linked to eosio.token::transfer" } },
   get_block_minus_one: { status: 400, body: { error: { name: 'unknown_block_exception' } } },
   producers_by_total_votes: { status: 200, body: { rows: [{ owner: 'prod1', total_votes: '1.0' }] } },
   staked_voter_account: { status: 200, body: { voter_info: {}, total_resources: {}, self_delegated_bandwidth: {} } },
@@ -99,15 +101,15 @@ const GOOD = {
 
 function selfTest() {
   judgeResponses(GOOD);
-  console.log('self-test ok: every matrix entry accepts the Leap-shaped answer');
+  console.log('self-test ok: every matrix entry accepts its expected API answer');
   const reds = {
-    'overdraft accepted with 200': ['overdraft', { status: 200, body: {} }],
-    'overdraft without code 3050003': ['overdraft', { status: 500, body: { error: { what: 'overdrawn balance' } } }],
-    'linkauth to missing permission accepted': ['linkauth_missing_permission', { status: 200, body: {} }],
-    'linkauth refusal with only a permission keyword (not the #75 message)': ['linkauth_missing_permission', { status: 500, body: { error: { what: 'permission does not exist' } } }],
-    'linkauth missing-code refusal with only an account keyword': ['linkauth_missing_code', { status: 500, body: { error: { what: 'code account does not exist' } } }],
-    'deleteauth of linked permission accepted': ['deleteauth_linked', { status: 200, body: {} }],
-    'deleteauth refusal mentioning a link but not the #75 message': ['deleteauth_linked', { status: 500, body: { error: { what: 'permission is linked' } } }],
+    'overdraft admitted but not execution-failed': ['overdraft', { status: 200, body: { status: 'admitted' } }],
+    'overdraft missing the assertion message': ['overdraft', { status: 200, body: { status: 'execution_failed', error: 'assertion failed' } }],
+    'linkauth to missing permission admitted': ['linkauth_missing_permission', { status: 200, body: { status: 'admitted' } }],
+    'linkauth refusal with only a permission keyword (not the #75 message)': ['linkauth_missing_permission', { status: 200, body: { status: 'execution_failed', error: 'permission does not exist' } }],
+    'linkauth missing-code refusal with only an account keyword': ['linkauth_missing_code', { status: 200, body: { status: 'execution_failed', error: 'code account does not exist' } }],
+    'deleteauth of linked permission admitted': ['deleteauth_linked', { status: 200, body: { status: 'admitted' } }],
+    'deleteauth refusal mentioning a link but not the #75 message': ['deleteauth_linked', { status: 200, body: { status: 'execution_failed', error: 'permission is linked' } }],
     'get_block -1 answering 500': ['get_block_minus_one', { status: 500, body: { error: { name: 'unknown_block_exception' } } }],
     'float64 producers query returning no rows': ['producers_by_total_votes', { status: 200, body: { rows: [] } }],
     'voter_info null': ['staked_voter_account', { status: 200, body: { voter_info: null, total_resources: {}, self_delegated_bandwidth: {} } }],
