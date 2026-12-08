@@ -721,6 +721,11 @@ cmd_start() {
     require_disk_headroom
     echo "handover: building the replay binary and the probe-tx tool on the host..."
     (cd "$REPO_ROOT" && cargo build --locked --release --example xpr_blocklog_replay) || fail "replay build failed"
+    # Build the node plugin before the source chain is paused. run-local.sh
+    # also builds this binary when it starts the successor network; a cold
+    # release build there would be charged to pause->LIVE (B08) even though a
+    # production cutover deploys the binary before halting the source.
+    (cd "$REPO_ROOT" && cargo build --locked --release -p pulsevm) || fail "PulseVM plugin preflight build failed"
     [[ -x "$PULSEVM_REPLAY_BIN" ]] || fail "replay binary missing: $PULSEVM_REPLAY_BIN (run-handover.sh builds this first)"
     (cd "$REPO_ROOT" && cargo build --locked --release -p pulsevm_core --example make_probe_tx) || fail "probe tool build failed"
     PROBE_BIN="$REPO_ROOT/target/release/examples/make_probe_tx"
