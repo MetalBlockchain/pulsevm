@@ -306,10 +306,26 @@ def push(code, action, actor, data, signer):
          str(prefix), str(int(time.time()) + 1800), code, action, actor, data.hex()],
         check=True, capture_output=True, text=True)
     params = json.loads(issue.stdout)["params"]
-    return post("/v1/chain/push_transaction", {
+    txid = hashlib.sha256(bytes.fromhex(params["packed_trx"])).hexdigest()
+    status, body = post("/v1/chain/push_transaction", {
         "signatures": params["signatures"], "compression": "none",
         "packed_context_free_data": params["packed_context_free_data"],
         "packed_trx": params["packed_trx"]})
+    return status, body, txid
+
+def wait_included(txid, label, timeout=60):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        status, body = post("/v1/chain/get_transaction_status", {"id": txid})
+        state = body.get("status") if status == 200 else None
+        if state == "included":
+            return body
+        if state in ("execution_failed", "expired"):
+            raise SystemExit(f"post-cut transfers C07: {label} transaction "
+                             f"{txid} ended {state}: {body.get('error')}")
+        time.sleep(1)
+    raise SystemExit(f"post-cut transfers C07: {label} transaction {txid} "
+                     "did not become included")
 
 def head_now():
     status, info = post("/v1/chain/get_info", {})
@@ -318,18 +334,21 @@ def head_now():
     return int(info["head_block_num"])
 
 # setalimits(account, ram_bytes, net_weight, cpu_weight): zero CPU weight.
-status, _body = push("eosio", "setalimits", "eosio",
-                     struct.pack("<Qqqq", name("vtra"), 1_000_000, 200_000, 0),
-                     eosio_key)
+status, _body, limits_txid = push(
+    "eosio", "setalimits", "eosio",
+    struct.pack("<Qqqq", name("vtra"), 1_000_000, 200_000, 0), eosio_key)
 if status != 200:
     raise SystemExit(f"post-cut transfers C07: setalimits returned HTTP {status}")
+limits_receipt = wait_included(limits_txid, "setalimits")
 start_head, start_time = head_now(), time.monotonic()
 transfer = struct.pack("<QQq", name("vtra"), name("bpa"), 1) + b"\x00"
-status, body = push("eosio.token", "transfer", "vtra", transfer, vtra_key)
+status, body, _txid = push("eosio.token", "transfer", "vtra", transfer, vtra_key)
 error = body.get("error", {}) if isinstance(body, dict) else {}
 if status == 200:
     raise SystemExit("post-cut transfers C07: exhausted payer's push was "
-                     "acknowledged with HTTP 200 instead of an error (#76)")
+                     "acknowledged with HTTP 200 instead of an error (#76); "
+                     f"body={body!r}; setalimits block="
+                     f"{limits_receipt.get('block_num')}")
 if not isinstance(error.get("code"), int):
     raise SystemExit(f"post-cut transfers C07: rejection carries no nodeos-shaped "
                      f"error code (HTTP {status}, error={error!r})")
