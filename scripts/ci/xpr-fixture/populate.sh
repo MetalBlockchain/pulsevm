@@ -453,6 +453,12 @@ for account, _wif, _pub in producer_rows + voter_rows:
 raw_action("eosio", "buyrambytes", "eosio",
            pack_name("eosio") + pack_name("xprfixtest") + struct.pack("<I", 262144),
            eosio_key)
+# A14 stores 60 KB and 200 KB proposals under bpa after the cut. The default
+# producer-row allocation is too small for eosio.msig's stored proposal row.
+bpa_account = producer_rows[0][0]
+raw_action("eosio", "buyrambytes", "eosio",
+           pack_name("eosio") + pack_name(bpa_account) + struct.pack("<I", 524288),
+           eosio_key)
 
 # Register the roster producer (the live localnet producer, eosio; its exact
 # key must stay available to run-handover's schedule cross-check) plus the
