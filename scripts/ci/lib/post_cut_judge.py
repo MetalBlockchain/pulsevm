@@ -122,8 +122,14 @@ def judge_cpu_burst(doc):
     _require(sum(block_counts) == 200, f"block counts sum to {sum(block_counts)}, not the 200 submitted")
     limit = doc.get("payer_cpu_limit")
     _require(isinstance(limit, dict), "cpu burst evidence needs payer_cpu_limit")
-    _require(isinstance(limit.get("used"), int) and isinstance(limit.get("max"), int)
-             and limit["used"] < limit["max"],
+    used = limit.get("used")
+    maximum = limit.get("max")
+    _require(isinstance(used, int) and not isinstance(used, bool),
+             f"payer cpu window has invalid used value: {used!r}")
+    if isinstance(maximum, str) and maximum.isdigit():
+        maximum = int(maximum)
+    _require(isinstance(maximum, int) and not isinstance(maximum, bool)
+             and used < maximum,
              f"payer cpu window is exhausted at the end: {limit!r}")
     return {"passed": True, "transfers": 200, "fullest_block": max(block_counts),
             "max_cpu_usage_us": max(row["cpu_usage_us"] for row in transfers)}
@@ -312,6 +318,9 @@ def self_test():
     check("block counts not summing to submitted fails", lambda: judge_cpu_burst(bad), False)
     bad = json.loads(json.dumps(burst)); bad["payer_cpu_limit"]["used"] = 200_000
     check("payer window exhausted at the end fails", lambda: judge_cpu_burst(bad), False)
+    string_max = json.loads(json.dumps(burst))
+    string_max["payer_cpu_limit"]["max"] = str(string_max["payer_cpu_limit"]["max"])
+    check("string-valued payer max passes", lambda: judge_cpu_burst(string_max), True)
 
     live = {"observed_seconds": 180, "blocks_observed": 40, "protocol_version": 3,
             "require_schedule_advance": True, "schedule_versions": [1, 2],

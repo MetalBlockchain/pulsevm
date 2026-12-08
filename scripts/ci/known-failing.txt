@@ -32,7 +32,6 @@ xpr-import-gate:a06-corrupt-counter-refused  #101  importer does not check sum(r
 # Ids reserved for the other packages, from backlog.md. They do nothing until a
 # test reports a result under exactly this id; rename here if the owning
 # package picks another id.
-post-cut-liveness:election-halt   #122    election that removes every validator halts the chain
 post-cut-liveness:wrong-key       #107    node with unregistered producer key stalls silently instead of refusing loudly
 fleet-faults:d25-build-delay      #128§2  a >40 s build on a tokio worker trips MetalGo's keepalive
 fleet-faults:d26-cold-start       #128§3  first block_verify after restart exceeds the 5 s budget until the artifact cache is default-on
