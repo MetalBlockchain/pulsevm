@@ -200,6 +200,14 @@ def name(value):
     code = CHARMAP.index(value[12]) if len(value) == 13 else 0
     return (result << 4) | code
 
+def core_symbol_value():
+    fixture_spec = json.loads((pathlib.Path(fixture_dir) / "fixture.json").read_text())
+    precision_text, symbol_code = fixture_spec["core_symbol"].split(",")
+    value = int(precision_text)
+    for index, char in enumerate(symbol_code):
+        value |= ord(char) << (8 * (index + 1))
+    return value
+
 def varuint(value):
     encoded = bytearray()
     while True:
@@ -386,11 +394,7 @@ if case_name == "normal":
         bpa_key_b18 = fixture_key("producer", "bpa")
         if not bpa_key_b18:
             fail("B18: fixture producer bpa has no per-run signing key")
-        fixture_spec = json.loads((pathlib.Path(fixture_dir) / "fixture.json").read_text())
-        precision_text, symbol_code = fixture_spec["core_symbol"].split(",")
-        asset_symbol = int(precision_text)
-        for index, char in enumerate(symbol_code):
-            asset_symbol |= ord(char) << (8 * (index + 1))
+        asset_symbol = core_symbol_value()
         floor = int(info()["head_block_num"])
         transfer_data = (struct.pack("<QQqQ", name("bpa"), name("vtra"), 1,
                                     asset_symbol)
@@ -482,7 +486,8 @@ if case_name == "normal":
             return total
 
         def propose(proposal, memo):
-            inner_data = (struct.pack("<QQq", name("bpa"), name("vtra"), 1)
+            inner_data = (struct.pack("<QQqQ", name("bpa"), name("vtra"), 1,
+                                      core_symbol_value())
                           + varuint(len(memo)) + memo)
             inner, _txid, _exp = raw_tx("eosio.token", "transfer", "bpa",
                                         inner_data, bpa_key)
@@ -498,9 +503,10 @@ if case_name == "normal":
 
         # A14 first: point totals for 60 KB / 200 KB propose payloads.
         points = {}
-        for label, size in (("60KB", 60 * 1024), ("200KB", 200 * 1024)):
+        for label, size, proposal in (("60KB", 60 * 1024, "a14psix"),
+                                      ("200KB", 200 * 1024, "a14ptwo")):
             floor = int(info()["head_block_num"])
-            txid = propose("a14p" + label.lower(), b"a" * size)
+            txid = propose(proposal, b"a" * size)
             deadline = time.monotonic() + 120
             cpu = None
             while cpu is None and time.monotonic() < deadline:
