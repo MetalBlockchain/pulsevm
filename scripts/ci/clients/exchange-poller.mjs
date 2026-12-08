@@ -10,7 +10,9 @@
 import { writeFile } from 'node:fs/promises';
 
 export function creditBlocks(blocks, account) {
-  // blocks: [{block_num, id, transactions:[{trx:{id, actions:[{account,name,data:{to}}]}}]}]
+  // get_block serializes input receipts as trx.transaction.actions, with each
+  // action's ABI-packed data in hex. Keep the decoded-action shape accepted for
+  // self-tests and clients that provide it too.
   const credits = new Map(); // txid -> block_num
   const byHeight = new Map(); // height -> id
   let stepBack = 0;
@@ -34,9 +36,17 @@ export function creditBlocks(blocks, account) {
     for (const entry of block.transactions || []) {
       const trx = typeof entry.trx === 'object' ? entry.trx : null;
       if (!trx?.id) continue; // packed string form carries no decodable actions
-      const pays = (trx.actions || []).some(
-        (a) => a.account === 'eosio.token' && a.name === 'transfer' && a.data?.to === account,
-      );
+      const actions = trx.transaction?.actions || trx.actions || [];
+      const pays = actions.some((action) => {
+        if (action.account !== 'eosio.token' || action.name !== 'transfer') return false;
+        if (action.data?.to === account) return true;
+        // PulseVM's nodeos-compatible get_block returns action data as hex.
+        // An eosio.token transfer begins with from and to names (two u64s).
+        const data = action.data;
+        if (typeof data !== 'string' || !/^[0-9a-f]+$/i.test(data) || data.length < 32) return false;
+        const to = decodeName(BigInt(`0x${data.slice(16, 32).match(/../g).reverse().join('')}`));
+        return to === account;
+      });
       if (!pays) continue;
       if (credits.has(trx.id) && credits.get(trx.id) !== height) {
         throw new Error(`deposit ${trx.id} credited in two blocks (${credits.get(trx.id)} and ${height})`);
@@ -45,6 +55,34 @@ export function creditBlocks(blocks, account) {
     }
   }
   return { credits: [...credits.keys()].sort(), step_back_blocks: stepBack, last_height: lastHeight };
+}
+
+const NAME_CHARS = '.12345abcdefghijklmnopqrstuvwxyz';
+function encodeName(value) {
+  let encoded = 0n;
+  for (let i = 0; i < 13; i += 1) {
+    const char = i < value.length ? NAME_CHARS.indexOf(value[i]) : 0;
+    if (char < 0) throw new Error(`invalid Antelope name character in ${value}`);
+    if (i < 12) encoded |= BigInt(char & 0x1f) << BigInt(64 - 5 * (i + 1));
+    else encoded |= BigInt(char & 0x0f);
+  }
+  return encoded;
+}
+function decodeName(value) {
+  let name = '';
+  for (let i = 0; i < 13; i += 1) {
+    const shift = i < 12 ? BigInt(64 - 5 * (i + 1)) : 0n;
+    const mask = i < 12 ? 0x1fn : 0xfn;
+    name += NAME_CHARS[Number((value >> shift) & mask)];
+  }
+  return name.replace(/\.+$/, '');
+}
+function transferHex(to) {
+  const bytes = Buffer.alloc(24);
+  bytes.writeBigUInt64LE(encodeName('eosio'), 0);
+  bytes.writeBigUInt64LE(encodeName(to), 8);
+  bytes.writeBigInt64LE(1n, 16);
+  return bytes.toString('hex');
 }
 
 export function judgePoller(result, expectedTxIds) {
@@ -60,6 +98,9 @@ export function judgePoller(result, expectedTxIds) {
 const deposit = (txid, to = 'exchange') => ({
   trx: { id: txid, actions: [{ account: 'eosio.token', name: 'transfer', data: { from: 'eosio', to, quantity: '1.0000 EOS', memo: '' } }] },
 });
+const packedDeposit = (txid, to = 'exchange') => ({
+  trx: { id: txid, transaction: { actions: [{ account: 'eosio.token', name: 'transfer', data: transferHex(to) }] } },
+});
 const block = (n, txs = [], id = `id${n}`) => ({ block_num: n, id, transactions: txs });
 
 function selfTest() {
@@ -71,6 +112,10 @@ function selfTest() {
   ok('credits each deposit once', () => {
     const r = judgePoller(creditBlocks([block(10, [deposit('aa')]), block(11, [deposit('bb'), deposit('cc', 'other')])], 'exchange'), ['aa', 'bb']);
     if (r.step_back_blocks !== 0) throw new Error('phantom step-back');
+  });
+  ok('decodes nodeos get_block packed action data', () => {
+    const r = judgePoller(creditBlocks([block(10, [packedDeposit('packed-aa'), packedDeposit('packed-bb', 'other')])], 'exchange'), ['packed-aa']);
+    if (r.credits.length !== 1 || r.credits[0] !== 'packed-aa') throw new Error('packed transfer recipient was not decoded');
   });
   ok('restart replay does not double-credit and reports the step-back', () => {
     const first = [block(10, [deposit('aa')]), block(11, [deposit('bb')]), block(12)];
