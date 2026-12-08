@@ -459,10 +459,11 @@ boot_refused_platform_binding() {
 # first URL answering pulsevm.getInfo with a real result. Short timeouts:
 # unresponsive endpoints must not stall a poll iteration.
 direct_chain_rpc_url() {
-    local netdir node cfg port chains id url body
+    local skip_node="${1:-}" netdir node cfg port chains id url body
     netdir="$(newest_netdir)"
     [[ -n "$netdir" ]] || return 1
     for node in 1 2 3 4 5; do
+        [[ "$node" != "$skip_node" ]] || continue
         cfg="$netdir/node$node/configs/config.json"
         [[ -f "$cfg" ]] || continue
         port="$(jq -er '.["http-port"]' "$cfg" 2>/dev/null || true)"
@@ -2555,10 +2556,16 @@ EOF
     # New blocks and transaction inclusions must finalize on 4/5 quorum. Off by default; the dead node is left
     # down (a restart path is future work).
     if [[ "${CHAOS_KILL_NODE:-0}" == 1 ]]; then
-        victim="$(pgrep -f 'node5/configs' | head -1 || true)"
-        [[ -n "$victim" ]] || victim="$(pgrep -f 'metalgo-tahoe' | head -1 || true)"
-        [[ -n "$victim" ]] || fail "chaos requested but no node process found"
+        victim_node=5
+        victim="$(pgrep -f "node${victim_node}/configs" | head -1 || true)"
+        [[ -n "$victim" ]] || fail "chaos requested but node${victim_node} process was not found"
         kill -9 "$victim" && echo "handover: chaos: killed node pid $victim; new blocks must land on 4/5"
+        # list-rpcs can continue returning the endpoint for the node we just
+        # killed. Discover a healthy validator directly and refresh TAPOS.
+        rpc_url="$(direct_chain_rpc_url "$victim_node")" \
+            || fail "chaos killed node${victim_node} and no healthy validator RPC was found"
+        read -r new_chain new_platform_chain new_head new_head_id <<<"$(rpc_call "$rpc_url" '{"jsonrpc":"2.0","id":1,"method":"pulsevm.getInfo","params":{}}' \
+            | python3 -c 'import json,sys; r=json.load(sys.stdin)["result"]; print(r["chain_id"], r["platform_chain_id"], r["head_block_num"], r["head_block_id"])')"
     fi
     echo "handover: new network at head $new_head; submitting its first transactions..."
     # Timestamp-suffixed names stay unique across reboots of one checkpoint.

@@ -386,8 +386,14 @@ if case_name == "normal":
         bpa_key_b18 = fixture_key("producer", "bpa")
         if not bpa_key_b18:
             fail("B18: fixture producer bpa has no per-run signing key")
+        fixture_spec = json.loads((pathlib.Path(fixture_dir) / "fixture.json").read_text())
+        precision_text, symbol_code = fixture_spec["core_symbol"].split(",")
+        asset_symbol = int(precision_text)
+        for index, char in enumerate(symbol_code):
+            asset_symbol |= ord(char) << (8 * (index + 1))
         floor = int(info()["head_block_num"])
-        transfer_data = (struct.pack("<QQq", name("bpa"), name("vtra"), 1)
+        transfer_data = (struct.pack("<QQqQ", name("bpa"), name("vtra"), 1,
+                                    asset_symbol)
                          + varuint(3) + b"b18")
         status, _body, txid, _exp = push(
             "eosio.token", "transfer", "bpa", transfer_data, bpa_key_b18,
