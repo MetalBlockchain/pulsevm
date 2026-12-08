@@ -81,7 +81,8 @@ unset traffic_wif
 # <evidence>.poller-input.json (fixture only). Fails the hook on any push
 # whose outcome is not the one the matrix/B01 rules require.
 python3 -I - "$url" "$chain" "$probe" "$key_file" "$evidence" \
-    "${HANDOVER_FIXTURE:-}" "$fixture_dir" "${LEAP_V1_API:-}" "${LEAP_V2_API:-}" "${H:-0}" <<'PYEOF'
+    "${HANDOVER_FIXTURE:-}" "$fixture_dir" "${LEAP_V1_API:-}" "${LEAP_V2_API:-}" "${H:-0}" \
+    "${PULSEVM_V1_URLS:-}" <<'PYEOF'
 import hashlib
 import json
 import os
@@ -95,8 +96,11 @@ import urllib.error
 import urllib.request
 
 (url, expected_chain, probe, key_path, evidence, fixture, fixture_dir,
- leap_v1, leap_v2, cut_h) = sys.argv[1:11]
+ leap_v1, leap_v2, cut_h, v1_urls_raw) = sys.argv[1:12]
 base = url.rstrip("/")
+status_roots = [root.rstrip("/") for root in v1_urls_raw.split() if root.strip()]
+if base not in status_roots:
+    status_roots.insert(0, base)
 eosio_key = pathlib.Path(key_path).read_text().split()[0]
 if not eosio_key:
     raise SystemExit("post-live clients: EOSIO signing key file is empty")
@@ -106,14 +110,14 @@ def fail(message):
     print(f"post-live clients: {message}", file=sys.stderr)
     raise SystemExit(1)
 
-def post(path, body, host=None, root=None):
+def post(path, body, host=None, root=None, timeout=15):
     headers = {"Content-Type": "application/json"}
     if host:
         headers["Host"] = host
     request = urllib.request.Request((root or base).rstrip("/") + path,
         data=json.dumps(body).encode(), headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(request, timeout=15) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             return response.status, json.load(response)
     except urllib.error.HTTPError as error:
         try:
@@ -189,15 +193,29 @@ def wait_included(txid, label):
 
 def wait_execution_failed(txid, label):
     deadline = time.monotonic() + 60
+    last_states = {}
     while time.monotonic() < deadline:
-        http_status, body = post("/v1/chain/get_transaction_status", {"id": txid})
-        state = body.get("status") if http_status == 200 else None
-        if state == "execution_failed":
-            return http_status, body
-        if state in ("included", "expired"):
-            fail(f"{label}: transaction {txid} ended {state}, expected execution_failed")
+        failures = []
+        terminal = []
+        for root in status_roots:
+            http_status, body = post("/v1/chain/get_transaction_status", {"id": txid},
+                                     root=root, timeout=3)
+            state = body.get("status") if http_status == 200 else None
+            last_states[root] = state or f"http_{http_status}"
+            if state == "execution_failed":
+                failures.append((http_status, body))
+            elif state in ("included", "expired"):
+                terminal.append((root, state))
+        if failures and terminal:
+            fail(f"{label}: validators disagree on transaction {txid}: "
+                 f"execution_failed and {terminal}")
+        if failures:
+            return failures[0]
+        if terminal:
+            fail(f"{label}: transaction {txid} ended {terminal}, expected execution_failed")
         time.sleep(1)
-    fail(f"{label}: transaction {txid} never reached execution_failed")
+    fail(f"{label}: transaction {txid} never reached execution_failed on any validator; "
+         f"last statuses: {last_states}")
 
 def write_evidence(suffix, doc):
     pathlib.Path(f"{evidence}.{suffix}").write_text(json.dumps(doc, indent=2) + "\n")
