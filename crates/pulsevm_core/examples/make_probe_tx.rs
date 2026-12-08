@@ -311,7 +311,12 @@ fn main() {
                     }
                     .pack()
                     .expect("updateauth packs"),
-                    vec![PermissionLevel::new(account.as_u64(), permission.as_u64())],
+                    // The permission being installed may not exist yet; the
+                    // current active permission authorizes this update.
+                    vec![PermissionLevel::new(
+                        account.as_u64(),
+                        Name::from_str("active").expect("active is a valid name").as_u64(),
+                    )],
                 )],
             )
             .sign(&key, &chain_id)
