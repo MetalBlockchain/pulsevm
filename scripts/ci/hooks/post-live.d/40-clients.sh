@@ -182,7 +182,8 @@ def wait_included(txid, label):
         if state == "included":
             return
         if state in ("expired", "execution_failed"):
-            fail(f"{label}: transaction {txid} ended {state}")
+            detail = result.get("error") or json.dumps(result, sort_keys=True)
+            fail(f"{label}: transaction {txid} ended {state}: {detail}")
         time.sleep(1)
     fail(f"{label}: transaction {txid} never read included")
 
@@ -347,7 +348,10 @@ print("post-live clients: B01 get_info chain id transaction included")
 # ---- C19 deposits (fixture only): fresh watched account, three transfers ----
 if is_fixture:
     watched = "exch" + "".join(str(secrets.randbelow(5) + 1) for _ in range(8))
-    params, txid = probe_tx(["newaccount", watched], expected_chain.lower())
+    # Token transfer creates an accounts row billed to the recipient. Buy RAM
+    # in the same transaction so the freshly created exchange account can hold
+    # that row under the real system contract.
+    params, txid = probe_tx(["newaccount-ram", watched], expected_chain.lower())
     status, _b = push_params(params)
     if status != 200:
         fail(f"C19: creating the watched account returned HTTP {status}")
