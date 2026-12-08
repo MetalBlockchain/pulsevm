@@ -321,10 +321,15 @@ def wait_included(txid, label, timeout=60):
     while time.monotonic() < deadline:
         status, body = post("/v1/chain/get_transaction_status", {"id": txid})
         state = body.get("status") if status == 200 else None
+        if state in ("included", "execution_failed", "expired"):
+            write_evidence(f"c21-{label}.json", {
+                "txid": txid, "http_status": status, "status": state,
+                "block_num": body.get("block_num"), "error": body.get("error")})
         if state == "included":
             return
         if state in ("execution_failed", "expired"):
-            fail(f"C21: {label} transaction {txid} ended {state}")
+            fail(f"C21: {label} transaction {txid} ended {state}: "
+                 f"{body.get('error') or 'no transaction error detail'}")
         time.sleep(1)
     fail(f"C21: {label} transaction {txid} did not become included")
 
@@ -557,11 +562,10 @@ if case_name == "normal":
         propose_txid = propose("postcutms1", b"c21", proposer="bpb",
                                proposer_key=bpb_key, transfer_units=10_000)
         wait_included(propose_txid, "propose")
-        # approve{proposer, proposal_name, level, proposal_hash?}: the
-        # trailing zero byte is the absent optional proposal_hash.
+        # approve{proposer, proposal_name, level, proposal_hash?}: the absent
+        # binary_extension is encoded by ending the action data after level.
         approve_data = (struct.pack("<QQQ", name("bpb"), name("postcutms1"),
-                                    name("bpb")) + struct.pack("<Q", name("active"))
-                        + b"\x00")
+                                    name("bpb")) + struct.pack("<Q", name("active")))
         status, _b, approve_txid, _e = push("eosio.msig", "approve", "bpb",
                                            approve_data, bpb_key)
         if status != 200:

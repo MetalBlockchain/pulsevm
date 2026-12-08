@@ -2589,7 +2589,7 @@ print(s)")"
         # on the XPR fixture after migration instead of being dropped at the
         # RAM-usage verification step.
         probe_tx="$("$PROBE_BIN" newaccount-ram "$new_chain" "$PULSEVM_PRODUCER_KEY" "$new_head" "$ref_prefix" "$exp" "$dname")"
-        issue_response="$(curl --silent --show-error --max-time 15 -X POST "$rpc_url" \
+        issue_response="$(curl --silent --show-error --max-time 60 -X POST "$rpc_url" \
             -H 'Content-Type: application/json' -d "$probe_tx" 2>&1 || true)"
         txid="$(printf '%s' "$issue_response" \
             | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["txID"])' 2>/dev/null || true)"
