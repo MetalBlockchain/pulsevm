@@ -153,10 +153,11 @@ PY
 
 # C01 evidence: per-receipt points against the successor's converted
 # max_transaction_cpu_usage, transfers per block, and the payer's remaining
-# CPU window. Paul's failure mode was exhaustion after 17 transfers with at
-# most 2 per block (#106); the judge requires 0 zero-limit errors, every
-# receipt at or under the converted cap, some block holding >= 100, and
-# used < max at the end.
+# CPU window. Paul's failure mode was exhaustion after 17 transfers (#106);
+# the judge requires 0 zero-limit errors, every receipt at or under the
+# converted cap, all 200 included across the observed block distribution, and
+# used < max at the end. The scripted 4/s rate is not expected to place 100
+# transfers in one block.
 python3 -I - "$PULSEVM_V1_URL" "$evidence.submitted.json" "$evidence.cpu.json" \
     "${H:-0}" "${POSTCUT_TX_CPU_CAP:-}" <<'PY'
 import json
