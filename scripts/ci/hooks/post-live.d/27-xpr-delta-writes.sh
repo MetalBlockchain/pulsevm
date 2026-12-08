@@ -98,6 +98,18 @@ def issue(mode, account, action, actor, data):
         fail(f"{account}::{action} was not admitted with its transaction id (HTTP {http})")
     return txid
 
+def wait_included(txid, label):
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        status, result = post("/v1/chain/get_transaction_status", {"id": txid})
+        state = result.get("status") if status == 200 else None
+        if state == "included":
+            return
+        if state in ("expired", "execution_failed"):
+            fail(f"{label} ended {state}: {result.get('error') or 'no transaction error detail'}")
+        time.sleep(1)
+    fail(f"{label} never became included")
+
 # The synthetic contract writes both secondary index rows from one primary
 # row. These values intentionally differ from the pre-cut fixture values.
 index_id = secrets.randbits(64)
@@ -105,6 +117,7 @@ double = struct.pack("<d", 2.5)
 long_double = bytes.fromhex("00000000000000000000000000000040")  # binary128 2.0
 index_data = struct.pack("<Q", index_id) + double + long_double
 index_tx = issue("raw", "xprfixtest", "idxstore", "eosio", index_data)
+wait_included(index_tx, "post-cut index transaction")
 
 # Create a fresh delayed transaction after LIVE so SHiP must report the
 # generated_transaction table delta in this same follower window. It remains
@@ -125,6 +138,7 @@ transaction += varuint(1) + struct.pack("<QQ", name("eosio"), name("active"))
 transaction += varuint(0)
 deferred_data = struct.pack("<Q", sender_id) + transaction
 deferred_tx = issue("raw", "eosio", "defer", "eosio", deferred_data)
+wait_included(deferred_tx, "post-cut delayed transaction")
 
 pathlib.Path(output).write_text(json.dumps({
     "chain_id": expected_chain,
