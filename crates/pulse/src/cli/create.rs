@@ -108,10 +108,9 @@ pub async fn handle(
                         .into(),
                 );
             }
-            // One renderer for both sinks. These were two separate `format!`
-            // sites, and they drifted: the console one printed the *public* key
-            // under the "Private Key:" label, so a key generated with
-            // --to-console was unrecoverable the moment the process exited.
+            // Use one renderer for file and console output so both sinks expose
+            // the private key needed to recover the generated keypair. The old
+            // console-only formatter printed the public key under both labels.
             let rendered = if key_type == "K1" {
                 render_keypair(&PrivateKey::random())
             } else {

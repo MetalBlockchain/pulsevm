@@ -155,7 +155,8 @@ impl SignedTransaction {
         Ok(recovered_keys)
     }
 
-    /// Run even for trusted replay: new wire variants cannot appear in v1.
+    /// Enforce activation during trusted replay too: a newer binary can decode
+    /// an ML-DSA signature from a block produced before the feature activates.
     pub fn check_signature_protocol(
         &self,
         protocol: ProtocolExecutionContext,
