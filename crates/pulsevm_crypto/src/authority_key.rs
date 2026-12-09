@@ -26,7 +26,7 @@ use crate::{
     },
 };
 
-/// An Antelope authority key or a protocol-v2 PulseVM ML-DSA extension.
+/// An Antelope authority key or a protocol-v5 PulseVM ML-DSA extension.
 ///
 /// The packed form is exactly `fc::raw::pack(public_key_type)`: the variant
 /// index as a varuint, followed by the variant payload.  Keeping the tagged

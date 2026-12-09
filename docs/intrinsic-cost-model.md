@@ -16,7 +16,7 @@ first measurement found, and the calibration decision that measurement forces.
 
 ## Method (a stripped-down NEAR runtime-params-estimator)
 
-Protocol version 2 adds provisional ML-DSA verification prices: 20,000,000,
+Protocol version 5 adds provisional ML-DSA verification prices: 20,000,000,
 35,000,000, and 55,000,000 base points for ML-DSA-44, -65, and -87, plus 100
 points per message or context byte. Transaction signatures use the same prices.
 These include public-matrix expansion and require estimator calibration before
