@@ -157,10 +157,15 @@ the point-priced crypto cost would reject every nonzero header limit.
 ML-DSA's prices are in metering points. Imported Antelope chains whose
 `max_transaction_cpu_usage` and account resource limits remain in source-chain
 microseconds cannot use these signatures: the chain limit is below even the
-20,000,000-point ML-DSA-44 price. In particular, imported XPR remains blocked by
-[issue #106](https://github.com/MetalBlockchain/pulsevm/issues/106) until the
-resource-limit unit conversion is resolved. Do not schedule protocol v5 on
-such a chain before its limits and account windows are made point-compatible.
+20,000,000-point ML-DSA-44 price. The cutover branch's XPR import path now
+redenominates the global CPU caps and resource-limit CPU rows as part of the
+checkpoint transformation, including account usage accumulators; this addresses
+the unit mismatch reported in [issue #106](https://github.com/MetalBlockchain/pulsevm/issues/106)
+for checkpoints processed through that path. The transform is included in the
+checkpoint hash and has regression coverage. A chain imported by an older or
+alternate path that leaves those values in microseconds must not schedule
+protocol v5 until its global limits and account windows are made
+point-compatible.
 
 ### NET billing and client rollout
 

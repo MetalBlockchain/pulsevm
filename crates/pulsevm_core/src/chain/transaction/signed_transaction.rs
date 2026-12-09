@@ -311,7 +311,7 @@ mod tests {
             MlDsaPrivateKey,
         };
         let schedule = ProtocolUpgradeSchedule::from_upgrade_bytes(
-            br#"{"protocol_upgrades":[{"protocol_version":2,"activation_height":100}]}"#,
+            br#"{"protocol_upgrades":[{"protocol_version":5,"activation_height":100}]}"#,
         )
         .unwrap();
         for parameters in [

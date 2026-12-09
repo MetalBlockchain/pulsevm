@@ -98,9 +98,9 @@ use crate::{
             generate_action_digest,
         },
         transaction_context::{
-            header_cpu_limit_points,
             TransactionContext,
             TransactionResult,
+            header_cpu_limit_points,
         },
         utils::make_ratio,
         wasm_runtime::WasmRuntime,
@@ -9545,16 +9545,16 @@ mod tests {
             MlDsaPrivateKey,
         };
         let protocol = ProtocolUpgradeSchedule::from_upgrade_bytes(
-            br#"{"protocol_upgrades":[{"protocol_version":5,"activation_height":1}]}"#,
+            br#"{"protocol_upgrades":[{"protocol_version":5,"activation_height":2}]}"#,
         )
         .unwrap()
-        .execution_context(1)
+        .execution_context(2)
         .unwrap();
         let key = MlDsaPrivateKey::from_seed(MlDsaParameterSet::MlDsa65, [1; 32]);
         let mut trx = Transaction::default();
         trx.header.max_cpu_usage = u8::MAX;
-        let transaction = SignedTransaction::new(trx, vec![], vec![])
-            .sign_ml_dsa(&key, &Id::default())?;
+        let transaction =
+            SignedTransaction::new(trx, vec![], vec![]).sign_ml_dsa(&key, &Id::default())?;
         let cpu = transaction.ml_dsa_cpu_usage()?;
         assert_eq!(
             check_ml_dsa_signature_budget(&transaction, cpu as u32, protocol)?,

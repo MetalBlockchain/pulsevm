@@ -151,7 +151,19 @@ impl Signature {
     }
 
     pub fn recover_public_key(&self, digest: &Digest) -> Result<PublicKey, ChainError> {
-        match self.recover_authority_key(digest)? {
+        // This legacy helper returns only the original K1 key type. Reject an
+        // ML-DSA envelope before lattice verification: callers that need the
+        // new authority-key variants must use the protocol-aware transaction
+        // path, which applies deterministic CPU bounds before verification.
+        let authority_key = match &self.inner {
+            SignatureInner::MlDsa(_) => {
+                return Err(ChainError::TransactionError(
+                    "non-K1 signatures are not valid for this K1-only operation".into(),
+                ));
+            }
+            _ => self.recover_authority_key(digest)?,
+        };
+        match authority_key {
             AuthorityPublicKey::K1(point) => pulsevm_crypto::K1PublicKey::from_compressed(&point)
                 .map(PublicKey::new)
                 .map_err(|e| ChainError::TransactionError(e.to_string())),
@@ -385,6 +397,9 @@ mod tests {
     use pulsevm_crypto::{
         AuthorityPublicKey,
         Digest,
+        MlDsaParameterSet,
+        MlDsaPrivateKey,
+        MlDsaSignature,
         R1Signature,
         WebAuthnSignature,
     };
@@ -414,6 +429,25 @@ mod tests {
                 .verifying_key()
                 .to_encoded_point(true)
                 .as_bytes()
+        );
+    }
+
+    #[test]
+    fn k1_only_recovery_rejects_mldsa_before_lattice_verification() {
+        let key = MlDsaPrivateKey::from_seed(MlDsaParameterSet::MlDsa44, [11u8; 32]);
+        let signature = MlDsaSignature::new(
+            key.public_key(),
+            &vec![0; MlDsaParameterSet::MlDsa44.signature_len()],
+        )
+        .unwrap();
+        let signature = Signature::new_ml_dsa(signature);
+
+        let error = signature
+            .recover_public_key(&Digest([99u8; 32]))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("K1-only operation"),
+            "expected early type rejection, got: {error}"
         );
     }
 

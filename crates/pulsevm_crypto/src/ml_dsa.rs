@@ -256,27 +256,29 @@ impl fmt::Debug for MlDsaSignature {
 /// A secret 32-byte FIPS 204 seed, erased on drop and omitted from Debug.
 pub struct MlDsaPrivateKey {
     parameters: MlDsaParameterSet,
-    seed: Zeroizing<[u8; 32]>,
+    seed: Zeroizing<ml_dsa::Seed>,
 }
 
 impl MlDsaPrivateKey {
     pub fn random(parameters: MlDsaParameterSet) -> Self {
-        let mut seed = Zeroizing::new([0u8; 32]);
-        secp256k1::rand::thread_rng().fill_bytes(seed.as_mut());
+        let mut seed = Zeroizing::new(ml_dsa::Seed::default());
+        secp256k1::rand::thread_rng().fill_bytes(seed.as_mut_slice());
         Self { parameters, seed }
     }
 
     pub fn from_seed(parameters: MlDsaParameterSet, seed: [u8; 32]) -> Self {
+        let seed = Zeroizing::new(seed);
+        let mut zeroized_seed = Zeroizing::new(ml_dsa::Seed::default());
+        zeroized_seed.as_mut_slice().copy_from_slice(seed.as_ref());
         Self {
             parameters,
-            seed: Zeroizing::new(seed),
+            seed: zeroized_seed,
         }
     }
 
     pub fn public_key(&self) -> MlDsaPublicKey {
-        fn derive<P: MlDsaParams>(seed: &[u8; 32]) -> Box<[u8]> {
-            let seed = Zeroizing::new(ml_dsa::Seed::from(*seed));
-            SigningKey::<P>::from_seed(&seed)
+        fn derive<P: MlDsaParams>(seed: &ml_dsa::Seed) -> Box<[u8]> {
+            SigningKey::<P>::from_seed(seed)
                 .verifying_key()
                 .encode()
                 .as_slice()
@@ -299,12 +301,11 @@ impl MlDsaPrivateKey {
         }
         fn sign<P: MlDsaParams>(
             parameters: MlDsaParameterSet,
-            seed: &[u8; 32],
+            seed: &ml_dsa::Seed,
             message: &[u8],
             context: &[u8],
         ) -> Result<MlDsaSignature, MlDsaError> {
-            let seed = Zeroizing::new(ml_dsa::Seed::from(*seed));
-            let key = SigningKey::<P>::from_seed(&seed);
+            let key = SigningKey::<P>::from_seed(seed);
             let signature = key
                 .expanded_key()
                 .sign_deterministic(message, context)
@@ -333,8 +334,8 @@ impl MlDsaPrivateKey {
     pub fn from_string(value: &str) -> Result<Self, MlDsaError> {
         let (parameters, payload) = parse_prefix(value, "PVT")?;
         let bytes = Zeroizing::new(decode_checked(payload, 32, parameters)?);
-        let mut seed = Zeroizing::new([0u8; 32]);
-        seed.copy_from_slice(bytes.as_slice());
+        let mut seed = Zeroizing::new(ml_dsa::Seed::default());
+        seed.as_mut_slice().copy_from_slice(bytes.as_slice());
         Ok(Self { parameters, seed })
     }
 }
