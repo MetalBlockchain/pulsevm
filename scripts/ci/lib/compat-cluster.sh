@@ -106,6 +106,18 @@ cluster_boot() { # $1=plugin binary
     # controller test custom_system_account_is_seeded_and_exposed_to_runtime).
     chain_config="$(jq -cn --arg key "$PRODUCER_WIF" \
         '{system_account: "eosio", native_system_contract: true, producer_name: "eosio", producer_key: $key}')"
+    # Optional test-only state-sync profile. CI legs can lower these thresholds
+    # to exercise snapshot selection on a short compat chain; normal fixtures
+    # continue using the production defaults from NodeConfig.
+    if [[ -n "${PULSEVM_STATE_SUMMARY_INTERVAL:-}" ]]; then
+        chain_config="$(jq -c --argjson n "$PULSEVM_STATE_SUMMARY_INTERVAL" '. + {state_summary_interval: $n}' <<<"$chain_config")"
+    fi
+    if [[ -n "${PULSEVM_STATE_SUMMARY_MIN_AGE:-}" ]]; then
+        chain_config="$(jq -c --argjson n "$PULSEVM_STATE_SUMMARY_MIN_AGE" '. + {state_summary_min_age: $n}' <<<"$chain_config")"
+    fi
+    if [[ -n "${PULSEVM_STATE_SYNC_MIN_BLOCKS_BEHIND:-}" ]]; then
+        chain_config="$(jq -c --argjson n "$PULSEVM_STATE_SYNC_MIN_BLOCKS_BEHIND" '. + {state_sync_min_blocks_behind: $n}' <<<"$chain_config")"
+    fi
     if [[ -n "${PULSEVM_EMPTY_BLOCK_INTERVAL_MS:-}" ]]; then
         chain_config="$(jq -c --argjson n "$PULSEVM_EMPTY_BLOCK_INTERVAL_MS" '. + {empty_block_interval_ms: $n}' <<<"$chain_config")"
     fi

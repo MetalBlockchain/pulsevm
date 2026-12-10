@@ -37,11 +37,11 @@
 # output for comparison).
 #
 # Production state_sync_min_blocks_behind (1024) and the multi-hundred-MB
-# sync are the scale-faults legs' territory; this leg proves the removal
-# transaction and the no-stake catch-up at compat-cluster size, with a
-# catch-up long enough to close 10 s windows (REMOVAL_BEHIND_BLOCKS plus the
-# restart itself). It drops any short-sync allowance: no closed window, no
-# pass.
+# sync are the scale-faults legs' territory; this leg uses a test-only short
+# summary interval/behind threshold so the 120-block compat fixture exercises
+# an actual snapshot sync. It records that sync and samples through at least
+# one full 10 s window around recovery. No closed window or no sync marker is
+# inconclusive and cannot pass.
 #
 # Usage: scripts/ci/validator-removal.sh | --self-test
 #   REMOVAL_VICTIM_NODE (default 5)
@@ -90,6 +90,11 @@ VICTIM="${REMOVAL_VICTIM_NODE:-5}"
 BEHIND_BLOCKS="${REMOVAL_BEHIND_BLOCKS:-120}"
 MAX_SEEN_MS=$(( ${REMOVAL_MAX_SEEN_SECS:-30} * 1000 ))
 CATCHUP_SECS="${REMOVAL_CATCHUP_SECS:-600}"
+# Keep the live fixture short while selecting a real summary above the
+# removed node's tip. These settings are fixture-only, not production values.
+export PULSEVM_STATE_SUMMARY_INTERVAL=32
+export PULSEVM_STATE_SUMMARY_MIN_AGE=8
+export PULSEVM_STATE_SYNC_MIN_BLOCKS_BEHIND=16
 RECORD="$WORK/validator-removal-record.txt"
 TRACE="$WORK/validator-removal-trace.txt"
 
@@ -175,6 +180,8 @@ target=$(( $(best_head) + BEHIND_BLOCKS ))
 # leaves MNR's node status stopped, so its subsequent add-validator health
 # check correctly rejects the network as unhealthy.
 wait_head_at_least "$target" 900
+sync_line="state sync finished, notifying engine"
+sync_before="$(node_log_count "$VICTIM" "$sync_line")"
 restart_help="$("$RUNNER_BIN" control restart-node --help 2>&1 || true)"
 if grep -q -- '--metalgo-path' <<<"$restart_help"; then
     restart_node_flag=--metalgo-path
@@ -185,6 +192,7 @@ else
 fi
 say "node$VICTIM re-tracks subnet $SUBNET_ID with no stake; runner restarting it $BEHIND_BLOCKS+ blocks behind"
 head_sampler_start "$TRACE" "${survivors[@]}"
+sample_started=$SECONDS
 "$RUNNER_BIN" control restart-node "node$VICTIM" --endpoint="$(runner_endpoint)" \
     "$restart_node_flag" "$METALGO_BIN" --plugin-dir "$WORK/plugins" \
     --whitelisted-subnets "$SUBNET_ID" --request-timeout=3m \
@@ -199,9 +207,18 @@ if wait_node_serving "$VICTIM" 180; then
         sleep 2
     done
 fi
+[[ "$caught" == 1 ]] || { head_sampler_stop "$TRACE"; tx_load_stop; explain_node "$VICTIM"; fail "the removed node$VICTIM did not catch up within $CATCHUP_SECS s"; }
+expect_log_grew "$VICTIM" "$sync_line" "$sync_before" 1 "the removed node must recover through the state-sync path"
+echo "event state_sync_finished $(now_ms)" >>"$RECORD"
+say "the removed node completed a snapshot state sync; holding the survivor trace through a full 10 s window"
+# Keep sampling until at least one full 10 s window spans the restart and its
+# recovery. A very short successful sync still contributes to a complete
+# window; stopping at the first caught-up RPC would make the no-stall result
+# inconclusive by construction.
+sample_elapsed=$((SECONDS - sample_started))
+if (( sample_elapsed < 11 )); then sleep $((11 - sample_elapsed)); fi
 head_sampler_stop "$TRACE"
 tx_load_stop
-[[ "$caught" == 1 ]] || { explain_node "$VICTIM"; cp "$TRACE" "$WORK/evidence/" 2>/dev/null || true; fail "the removed node$VICTIM did not catch up within $CATCHUP_SECS s"; }
 say "the removed node caught up; survivor windows from $TRACE:"
 w=0
 while read -r fewest; do
