@@ -109,6 +109,23 @@ def judge_ledger(records, require_all_included=False):
     return {"passed": True, "submitted": len(records), "admitted": len(admitted), **counts}
 
 
+def judge_execution_failed_poll(statuses, required_nodes):
+    """Classify one poll of node-local transaction status.
+
+    One `execution_failed` is not a network-wide result if another endpoint
+    still says `admitted`. Wait until all required endpoints agree, fail on a
+    conflicting final result, and otherwise keep polling.
+    """
+    terminals = [(node, statuses.get(node)) for node in required_nodes
+                 if statuses.get(node) in ("included", "expired")]
+    if terminals:
+        return "fail", terminals
+    if required_nodes and all(statuses.get(node) == "execution_failed"
+                              for node in required_nodes):
+        return "pass", []
+    return "pending", []
+
+
 def judge_cpu_burst(doc):
     _require(isinstance(doc, dict), "cpu burst evidence must be a JSON object")
     transfers = doc.get("transfers")
@@ -287,6 +304,22 @@ def check(label, fn, should_pass):
 
 
 def self_test():
+    required = ["validator-1", "validator-2", "api"]
+    check("one failed validator with admitted/unknown peers is pending",
+          lambda: _require(
+              judge_execution_failed_poll(
+                  {"validator-1": "execution_failed", "validator-2": "admitted", "api": "unknown"},
+                  required)[0] == "pending", "should wait for all endpoints"), True)
+    check("all endpoints reporting execution_failed passes",
+          lambda: _require(
+              judge_execution_failed_poll(
+                  {node: "execution_failed" for node in required}, required)[0] == "pass",
+              "all endpoints should agree"), True)
+    check("included conflicting with execution_failed fails",
+          lambda: _require(
+              judge_execution_failed_poll(
+                  {"validator-1": "execution_failed", "validator-2": "included", "api": "execution_failed"},
+                  required)[0] == "fail", "conflicting final result should fail"), True)
     good = [
         {"txid": "a" * 64, "http_status": 200, "status": "included"},
         {"txid": "b" * 64, "http_status": 200, "status": "execution_failed"},
