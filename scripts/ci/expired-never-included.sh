@@ -183,7 +183,7 @@ attempt_syncing() { # n -> 0 exercised, 3 not exercised; exits on failure
     url="$saved_url"
     tx_load_stop
     cp "$timeline" "$WORK/evidence/"
-    if ! node_logs "$target" | grep -q 'state sync applied at height'; then
+    if ! node_logs "$target" | grep -F 'state sync applied at height' >/dev/null; then
         fail "syncing attempt $a: target node$target did not apply a state snapshot; C15 was not exercised"
     fi
     say "syncing attempt $a: target node$target applied a state snapshot"
