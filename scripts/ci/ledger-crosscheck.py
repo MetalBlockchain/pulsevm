@@ -218,15 +218,20 @@ def main():
         # Paul's bound: terminal within expiration + 30 s, 0 left unknown.
         deadline = expiration + 30_000
         polls = []
+        status_error = None
         while now_ms() <= deadline:
             status, body = post(url, {"id": txid}, args.timeout_seconds)
             if status == 200 and isinstance(body.get("status"), str):
                 polls.append(body["status"])
+                if body["status"] == "execution_failed" and isinstance(body.get("error"), str):
+                    status_error = body["error"]
             if resolve_from_polls(polls) in TERMINAL:
                 break
             remaining = max(0, deadline - now_ms()) / 1000
             time.sleep(min(args.poll_seconds, remaining))
         row["status"] = resolve_from_polls(polls)
+        if status_error is not None:
+            row["status_error"] = status_error
     if args.block_scan_from is not None:
         status, info = post(base + "/v1/chain/get_info", {}, args.timeout_seconds)
         if status != 200:
@@ -258,7 +263,10 @@ def main():
     try:
         verdict = judge_ledger(rows, require_all_included=args.require_all_included)
     except JudgeError as error:
-        print(f"ledger cross-check failed: {error}", file=sys.stderr)
+        failed = next((row for row in rows if row.get("status") == "execution_failed"), None)
+        detail = failed.get("status_error") if failed else None
+        suffix = f"; execution error: {detail}" if detail else ""
+        print(f"ledger cross-check failed: {error}{suffix}", file=sys.stderr)
         return 1
     if ship_summary is not None:
         verdict = {**verdict, **ship_summary}

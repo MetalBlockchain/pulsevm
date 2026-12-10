@@ -54,7 +54,6 @@ python3 -I - "$url" "$chain" "$probe" "$key_file" "$submitted" "$count" "$expiry
 import hashlib
 import json
 import pathlib
-import secrets
 import subprocess
 import sys
 import time
@@ -107,7 +106,12 @@ for index in range(count):
     except (KeyError, TypeError, ValueError) as error:
         raise SystemExit(f"post-cut ledger: malformed get_info head: {error}")
     expiration = int(time.time()) + expiry_secs
-    name = "lc" + antelope_counter(index + 1) + "".join(str(secrets.randbelow(5) + 1) for _ in range(6))
+    # The real eosio.system contract requires auctioned premium names below
+    # 12 characters. Use deterministic-length, distinct 12-character names so
+    # every accepted probe reaches the intended post-cut execution path.
+    name = "liveness" + antelope_counter(index + 1).rjust(4, "a")
+    if len(name) != 12:
+        raise SystemExit(f"post-cut ledger: generated account name is not 12 characters: {name}")
     issue = subprocess.run(
         [probe, "newaccount", chain, key, str(head & 0xFFFF), str(prefix), str(expiration), name],
         check=True, capture_output=True, text=True,
