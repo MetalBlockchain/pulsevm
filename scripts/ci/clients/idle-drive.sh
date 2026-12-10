@@ -35,6 +35,9 @@ ev="$WORK/evidence"
 say "C22 at LIVE: get_required_keys through eosjs and @proton/js"
 node "$DIR/required-keys.mjs" --url "$v1_url" --account eosio --out "$ev/required-keys-live.json"
 
+say "warming the 60 s chain to block 8 so blocksBehind:3 has a valid TAPOS block"
+node "$DIR/idle-capture.mjs" --warmup --url "$v1_url" --account eosio
+
 say "idling 70 s at the 60000 ms heartbeat"
 sleep 70
 node "$DIR/idle-capture.mjs" --url "$v1_url" --account eosio --out "$ev/idle-outcomes.json"

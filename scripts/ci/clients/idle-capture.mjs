@@ -99,6 +99,26 @@ const waitIncluded = async (txid) => {
     await new Promise((r) => setTimeout(r, 2000));
   }
 };
+if (args.includes('--warmup')) {
+  try {
+    let head = Number((await rpc.get_info()).head_block_num);
+    for (let attempt = 0; attempt < 10 && head < 8; attempt += 1) {
+      // The fixture starts at block 2. Build enough history before the idle
+      // window so eosjs blocksBehind:3 cannot select nonexistent block 0.
+      const result = await api.transact({ actions: actions() }, {
+        blocksBehind: 1, expireSeconds: 300,
+      });
+      await waitIncluded(result.transaction_id);
+      head = Number((await rpc.get_info()).head_block_num);
+    }
+    if (head < 8) throw new Error(`warmup stopped at head ${head}; need at least 8`);
+    console.log(`idle warmup: reached head ${head} for the blocksBehind:3 capture`);
+    process.exit(0);
+  } catch (error) {
+    console.error(`idle warmup failed: ${error.message}`);
+    process.exit(1);
+  }
+}
 const attempt = async (label, fn) => {
   try {
     const txid = await fn();
