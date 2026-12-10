@@ -678,7 +678,7 @@ run_hooks() { # $1=phase
 # source attach proof allows transactions in H but requires every later source
 # block through P to be empty, so never leave a request pending across H.
 xpr_fixture_burst() { # $1=H $2=eosio wif
-    local target="$1" wif="$2" head chain head_id prefix txid="" nonce
+    local target="$1" wif="$2" head chain head_id prefix txid="" nonce issue_tx="" prepared_at=""
     for _ in $(seq 1 1200); do
         read -r chain head head_id <<<"$(leap_chain_head "$LEAP_API" 2>/dev/null || echo "x 0 0")"
         if [[ "$head" -ge "$target" ]]; then
@@ -703,11 +703,20 @@ print(f"handover: B05 transaction {wanted} is included in H={height}")
 PYEOF
             return $?
         fi
-        if [[ "$head" -eq $((target - 1)) && "${#head_id}" == 64 ]]; then
+        # Prepare at H-5, then submit at H-1. Probe signing can take longer
+        # than one 500ms slot on an emulated or loaded runner. The H-5 TAPOS
+        # remains recent for this probe's 30m TTL.
+        if [[ -z "$issue_tx" && "$head" -ge $((target - 5)) && "$head" -lt "$target" && "${#head_id}" == 64 ]]; then
             prefix="$(python3 -c "print(int.from_bytes(bytes.fromhex('$head_id')[8:12], 'little'))")"
             nonce="$(printf '%08x%08x' "$(date +%s)" "$(( (RANDOM << 15 | RANDOM) + $$ ))")"
-            txid="$(leap_send "$("$PROBE_BIN" raw "$chain" "$wif" "$((head & 0xffff))" "$prefix" "$(($(date +%s) + 1800))" \
-                xprfixtest note eosio "$nonce")")" || return 1
+            issue_tx="$("$PROBE_BIN" raw "$chain" "$wif" "$((head & 0xffff))" "$prefix" "$(($(date +%s) + 1800))" \
+                xprfixtest note eosio "$nonce")" || return 1
+            prepared_at="$head"
+            echo "handover: B05 signed transaction against block $head for target H=$target"
+        fi
+        if [[ -z "$txid" && "$head" -eq $((target - 1)) && -n "$issue_tx" ]]; then
+            txid="$(leap_send "$issue_tx")" || return 1
+            echo "handover: B05 submitted transaction prepared at block $prepared_at for H=$target"
         else
             sleep 0.05
         fi
@@ -1113,6 +1122,14 @@ two_step_ceremony_and_freeze() {
         # The declare->memo->scan phase takes ~10-16 blocks; the lag must
         # clear it with margin or every round overshoots before freezing.
         H="$((x_head + ${CUTOVER_LAG:-30}))"
+        if xpr_fixture_enabled; then
+            # Start B05 as soon as the target is chosen. It prepares the
+            # signed request at H-5 and submits at H-1 while the ceremony and
+            # memo checks continue in the foreground.
+            xpr_fixture_burst "$H" "$halt_key" &
+            fixture_burst_pid=$!
+            echo "handover: fixture B05 transaction toward H=$H started (pid $fixture_burst_pid)"
+        fi
         # Round-scoped pair files carry the height in content, not in name:
         # a superseded round must not leak its blocks into the next one.
         rm -f "$WORK_DIR/block-H.json" "$WORK_DIR/block-H.state.json" \
@@ -1266,6 +1283,11 @@ PYEOF
             K="$((H - MEMO_BLOCK))"
             if [[ "$K" -lt 1 || "$K" -gt "${CUTOVER_LAG:-30}" ]]; then
                 echo "handover: round $round vote block $MEMO_BLOCK outside the window for H=$H (K=$K); superseded, retrying..."
+                if [[ -n "${fixture_burst_pid:-}" ]]; then
+                    kill "$fixture_burst_pid" 2>/dev/null || true
+                    wait "$fixture_burst_pid" 2>/dev/null || true
+                    fixture_burst_pid=""
+                fi
                 H=""
                 continue
             fi
@@ -1357,6 +1379,11 @@ PYEOF
 )" || scan_code=$?
         if [[ "$scan_code" == 2 ]]; then
             echo "handover: round $round memo missed H=$H; superseded, retrying..."
+            if [[ -n "${fixture_burst_pid:-}" ]]; then
+                kill "$fixture_burst_pid" 2>/dev/null || true
+                wait "$fixture_burst_pid" 2>/dev/null || true
+                fixture_burst_pid=""
+            fi
             H=""
             continue
         fi
@@ -1404,12 +1431,6 @@ PYEOF
         # is the only reliable capture. The state is bound to the snapshotted
         # head id below; a foreign state fails there, not at the gate.
         echo "handover: round $round snapshotting the running producer at H=$H..."
-        if xpr_fixture_enabled; then
-            # B05: transactions in the cut block itself. Stops on its own at H.
-            xpr_fixture_burst "$H" "$halt_key" &
-            fixture_burst_pid=$!
-            echo "handover: fixture B05 transaction toward H=$H started (pid $fixture_burst_pid)"
-        fi
         local snap_info snap_code
         snap_code=0
         rm -f "$WORK_DIR/snap-result-$H.json"
