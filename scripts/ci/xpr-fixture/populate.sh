@@ -564,13 +564,15 @@ add_permission(wa_account, wa_wif, "wakey",
 link_transfer_permission(wa_account, wa_wif, "wakey")
 
 # Non-default chain parameters through the real eosio::setparams ABI
-# (blockchain_parameters, 68 packed bytes). deferred_trx_expiration_window
-# 900 s and max_transaction_delay 2592000 s differ from the Leap defaults
-# (600 / 3888000) and are both present in the row, as in the 157-byte
-# global_property shape the post-checkpoint gate asserts downstream.
+# (blockchain_parameters, 68 packed bytes). The wider CPU ceiling keeps the
+# first user-account creation in the cutover rehearsal below the real system
+# contract's measured CPU bill on hosted runners; this fixture tests state
+# migration, not the source chain's per-transaction CPU cap. The deferred
+# transaction window (900 s) and max_transaction_delay (2592000 s) differ
+# from Leap defaults (600 / 3888000) and remain covered by the same state row.
 config = struct.pack(
     "<Q14I2H", 1_048_576, 1000, 524_288, 12, 500, 20, 100,
-    200_000, 1000, 150_000, 100, 3600, 900, 2_592_000, 4096, 4, 6,
+    2_000_000, 1000, 1_000_000, 100, 3600, 900, 2_592_000, 4096, 4, 6,
 )
 assert len(config) == 68
 raw_action("eosio", "setparams", "eosio", config, eosio_key)

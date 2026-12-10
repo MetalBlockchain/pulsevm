@@ -153,6 +153,15 @@ jobs:
           shared-key: release
           save-if: false
 
+      # The imported-state hooks need the same release tools as the cutover
+      # and dedicated XPR workflows.
+      - name: Build XPR gate tools
+        if: ${{ matrix.case != 'wrong-key' }}
+        run: |
+          cargo build --locked --release -p pulsevm_database \
+            --example xpr_19_table_compare --example xpr_state_fingerprint
+          cargo build --locked --release -p pulsevm_snapshot --example dump
+
       - name: Build the pinned Leap image
         run: docker build -t "$XPR_NODEOS_IMAGE" -f tools/xpr-chainbase-export/localnet/Dockerfile.leap-amd64 tools/xpr-chainbase-export/localnet
 
