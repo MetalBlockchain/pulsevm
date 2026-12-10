@@ -498,25 +498,20 @@ for i, (account, wif, _pub) in enumerate(voter_rows, start=1):
 # One payer with cpu_weight 200000 (#106): a 20.0000 core CPU stake through
 # delegatebw is 200000 smallest units of userres cpu_weight (the real stake
 # path; the ABI also carries setalimits/setacctcpu with an int64 cpu_weight
-# for the privileged form). A large voting stake activates the producer
-# schedule: 15% of this fixture's issued 2B XPR supply is 300M.
+# for the privileged form).
 bpa_wif = producer_rows[0][1]
 transfer("eosio", "bpa", 20 * UNIT, eosio_key)
 delegate("bpa", "bpa", 0, 20 * UNIT, bpa_wif)
-bpb_wif = producer_rows[1][1]
-transfer("eosio", "bpb", 400_000_000 * UNIT, eosio_key)
-delegate("bpb", "bpb", 200_000_000 * UNIT, 200_000_000 * UNIT, bpb_wif)
-# The pinned Proton system contract rejects a voteproducer action listing 20
-# producers (the standard EOSIO fixture's larger vote allowance does not
-# apply). Keep the concentrated stake vote to one producer; the ordinary
-# voter ballots above still give every registered producer nonzero weight.
-bpb_votes = sorted_producers[:1]
-if len(bpb_votes) != 1:
-    fail("fixture needs at least one producer for the concentrated vote")
-bpb_vote_data = (pack_name("bpb") + struct.pack("<Q", 0)
-                 + varuint(len(bpb_votes))
-                 + b"".join(pack_name(p) for p in bpb_votes))
-raw_action("eosio", "voteproducer", "bpb", bpb_vote_data, bpb_wif)
+# The pinned Proton contract caps a voteproducer ballot at four names. Give
+# every producer an equal 20M-XPR self stake and single-name self-vote instead
+# of concentrating weight behind one producer. This makes all 21 eligible
+# for the active schedule while keeping every ballot within Proton's limit.
+for account, wif, _pub in producer_rows:
+    transfer("eosio", account, 20_000_000 * UNIT, eosio_key)
+    delegate(account, account, 10_000_000 * UNIT, 10_000_000 * UNIT, wif)
+    vote_data = (pack_name(account) + struct.pack("<Q", 0) + varuint(1)
+                 + pack_name(account))
+    raw_action("eosio", "voteproducer", account, vote_data, wif)
 
 
 def p256_keypair(stem):
