@@ -21,10 +21,9 @@
 #      with no stake and samples the survivors' heads while it catches up.
 #      The runner's removal also drops the subnet from the node's
 #      track-subnets and restarts it, after which it would never see the
-#      chain again; an operator re-tracks it by hand, so this script does
-#      the same (restores track-subnets in the node's config and relaunches
-#      it with its saved command line) and says so, instead of pretending
-#      the runner step alone is the procedure.
+#      chain again; this script uses the runner's restart-node control with
+#      the subnet explicitly re-tracked, keeping the process under runner
+#      supervision for the later AddSubnetValidatorTx.
 #   4. Re-adds the victim with a real AddSubnetValidatorTx
 #      (`control add-subnet-validators`) and polls until every node reports
 #      it back in the set, then waits for convergence.
@@ -148,7 +147,6 @@ record_view() { # phase node
 
 wait_validator_view 1 120 || fail "node$VICTIM is not in the validator set to begin with"
 record_view before 1
-save_node_cmd "$VICTIM"
 
 say "issuing RemoveSubnetValidatorTx for node$VICTIM via the runner"
 echo "event removal_issued $(now_ms)" >>"$RECORD"
@@ -171,18 +169,27 @@ survivors=()
 for n in $(seq 1 "$NODE_COUNT"); do [[ "$n" == "$VICTIM" ]] || survivors+=("$n"); done
 tx_load_start 1 0.3
 target=$(( $(best_head) + BEHIND_BLOCKS ))
-# The runner restarted the victim without the subnet tracked. Stop whatever
-# is left of it, re-track the subnet the way an operator would, and relaunch
-# it from its saved command line once the survivors are far enough ahead.
-node_stop_any "$VICTIM"
+# The runner restarted the victim without the subnet tracked. Let the
+# survivors advance before asking the runner to restart that same managed
+# node with the subnet tracked again. Launching the saved command ourselves
+# leaves MNR's node status stopped, so its subsequent add-validator health
+# check correctly rejects the network as unhealthy.
 wait_head_at_least "$target" 900
-cfg="$NETDIR/node$VICTIM/configs/config.json"
-[[ -f "$cfg" ]] || fail "no config.json for node$VICTIM at $cfg; cannot re-track the subnet"
-jq --arg s "$SUBNET_ID" '.["track-subnets"] = $s' "$cfg" >"$cfg.retrack" && mv "$cfg.retrack" "$cfg" \
-    || fail "could not restore track-subnets in $cfg"
-say "node$VICTIM re-tracks subnet $SUBNET_ID with no stake; relaunching it $BEHIND_BLOCKS+ blocks behind"
+restart_help="$("$RUNNER_BIN" control restart-node --help 2>&1 || true)"
+if grep -q -- '--metalgo-path' <<<"$restart_help"; then
+    restart_node_flag=--metalgo-path
+elif grep -q -- '--avalanchego-path' <<<"$restart_help"; then
+    restart_node_flag=--avalanchego-path
+else
+    fail "metal-network-runner restart-node exposes no supported node-binary flag"
+fi
+say "node$VICTIM re-tracks subnet $SUBNET_ID with no stake; runner restarting it $BEHIND_BLOCKS+ blocks behind"
 head_sampler_start "$TRACE" "${survivors[@]}"
-node_start "$VICTIM"
+"$RUNNER_BIN" control restart-node "node$VICTIM" --endpoint="$(runner_endpoint)" \
+    "$restart_node_flag" "$METALGO_BIN" --plugin-dir "$WORK/plugins" \
+    --whitelisted-subnets "$SUBNET_ID" --request-timeout=3m \
+    >>"$WORK/evidence/retrack-node.log" 2>&1 \
+    || { cat "$WORK/evidence/retrack-node.log" >&2; fail "runner restart-node could not re-track node$VICTIM"; }
 caught=0
 if wait_node_serving "$VICTIM" 180; then
     deadline=$((SECONDS + CATCHUP_SECS))

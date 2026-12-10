@@ -33,10 +33,13 @@
 # one network carries the whole matrix.
 #
 # Additions (matrix D06/D20/D21, PKG-6 remainders):
-#   wal-torn-<n> the arena WAL (arena_wal.bin) cut short by 256 KiB / 1 MiB /
-#                4 MiB after a kill -9 -> the torn tail is discarded at open
-#                (pulsevm_arena scan_wal), the node starts, rejoins and logs
-#                no refusal. a552 §6 measured exactly these sizes.
+#   wal-torn-<n> the arena WAL (arena_wal.bin) cut short after a kill -9 ->
+#                the torn tail is discarded at open (pulsevm_arena scan_wal),
+#                the node starts, rejoins and logs no refusal. The live cut is
+#                capped at one quarter of the current WAL and reports its
+#                actual byte count; the helper self-test separately covers
+#                exact 256 KiB / 1 MiB / 4 MiB truncations, as measured in
+#                a552 §6.
 #   summary-damaged  a damaged, never-requested summary planted in a
 #                provider's summary store -> deleted at open with a
 #                "deleted state summary" line (quarantined out of the store,
@@ -243,13 +246,22 @@ run_case() {
 wal_file_of() { find "$NETDIR/node$1" -name arena_wal.bin -print 2>/dev/null | head -1; }
 summaries_dir_of() { find "$NETDIR/node$1" -type d -name summaries -print 2>/dev/null | head -1; }
 run_wal_case() { # bytes label
-    local bytes="$1" label="$2" wal before=() r j
+    local requested="$1" label="$2" wal before=() r j size bytes
     say "---- case wal-torn-$label (D06)"
     wait_node_serving "$VICTIM" 180 || fail "wal-torn-$label: node$VICTIM was not serving before the kill"
     for r in "${REFUSALS[@]}"; do before+=("$(node_log_count "$VICTIM" "$r")"); done
     node_kill9 "$VICTIM"
     wal="$(wal_file_of "$VICTIM")"
     [[ -n "$wal" && -f "$wal" ]] || fail "wal-torn-$label: no arena_wal.bin under node$VICTIM after a kill -9: there is no WAL to tear"
+    # A live compat fixture often has only tens of KiB in its WAL. Keep the
+    # exact 256 KiB/1 MiB/4 MiB cases in the helper self-test, but scale the
+    # real tail cut to at most one quarter of this WAL so the recovery path is
+    # exercised without deleting the checkpoint-era prefix. Report the actual
+    # byte count; this live leg does not claim the larger synthetic sizes.
+    size="$(python3 -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$wal")"
+    bytes=$((requested < size / 4 ? requested : size / 4))
+    (( bytes >= 1024 )) || fail "wal-torn-$label: WAL is only $size bytes; cannot make a meaningful >=1 KiB tail cut"
+    say "wal-torn-$label: scaling requested $requested-byte cut to $bytes bytes for $size-byte WAL"
     torn_wal "$wal" "$bytes" || fail "wal-torn-$label: the WAL is too small to tear $bytes bytes (grow history first)"
     node_start "$VICTIM"
     wait_node_serving "$VICTIM" 300 || { explain_node "$VICTIM"; fail "wal-torn-$label: node$VICTIM refused a WAL torn by $bytes bytes"; }
@@ -259,7 +271,7 @@ run_wal_case() { # bytes label
         [[ "$(node_log_count "$VICTIM" "$r")" -le "${before[$j]}" ]] || { explain_node "$VICTIM"; fail "wal-torn-$label: node$VICTIM logged '$r'"; }
         j=$((j + 1))
     done
-    say "wal-torn-$label: ok (torn tail discarded, rejoined at head $(node_head "$VICTIM"))"
+    say "wal-torn-$label: ok (discarded $bytes-byte torn tail, rejoined at head $(node_head "$VICTIM"))"
 }
 
 run_summary_damaged() {

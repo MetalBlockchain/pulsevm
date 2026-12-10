@@ -99,26 +99,6 @@ const waitIncluded = async (txid) => {
     await new Promise((r) => setTimeout(r, 2000));
   }
 };
-if (args.includes('--warmup')) {
-  try {
-    let head = Number((await rpc.get_info()).head_block_num);
-    for (let attempt = 0; attempt < 10 && head < 8; attempt += 1) {
-      // The fixture starts at block 2. Build enough history before the idle
-      // window so eosjs blocksBehind:3 cannot select nonexistent block 0.
-      const result = await api.transact({ actions: actions() }, {
-        blocksBehind: 1, expireSeconds: 300,
-      });
-      await waitIncluded(result.transaction_id);
-      head = Number((await rpc.get_info()).head_block_num);
-    }
-    if (head < 8) throw new Error(`warmup stopped at head ${head}; need at least 8`);
-    console.log(`idle warmup: reached head ${head} for the blocksBehind:3 capture`);
-    process.exit(0);
-  } catch (error) {
-    console.error(`idle warmup failed: ${error.message}`);
-    process.exit(1);
-  }
-}
 const attempt = async (label, fn) => {
   try {
     const txid = await fn();
@@ -157,6 +137,29 @@ async function manualPush(refBlockNum, refBlockId, expiration) {
   return String(pushed.transaction_id);
 }
 const plusSeconds = (iso, secs) => new Date(Date.parse(`${iso}Z`) + secs * 1000).toISOString().slice(0, 19);
+
+if (args.includes('--warmup')) {
+  try {
+    let info = await rpc.get_info();
+    let head = Number(info.head_block_num);
+    for (let attempt = 0; attempt < 10 && head < 8; attempt += 1) {
+      // The fixture has a fixed 2023 chain clock, which can differ from the
+      // runner's wall clock by years. Anchor expiration to the chain head just
+      // as the idle-expiry cases do; eosjs expireSeconds would use wall time.
+      const txid = await manualPush(info.head_block_num, info.head_block_id,
+        plusSeconds(info.head_block_time, 300));
+      await waitIncluded(txid);
+      info = await rpc.get_info();
+      head = Number(info.head_block_num);
+    }
+    if (head < 8) throw new Error(`warmup stopped at head ${head}; need at least 8`);
+    console.log(`idle warmup: reached head ${head} for the blocksBehind:3 capture`);
+    process.exit(0);
+  } catch (error) {
+    console.error(`idle warmup failed: ${error.message}`);
+    process.exit(1);
+  }
+}
 
 try {
   const outcomes = {};
