@@ -93,7 +93,10 @@ def transfer_packed(sender, permission, memo):
     for i, ch in enumerate(code):
         symbol |= ord(ch) << (8 * (i + 1))
     memo_bytes = memo.encode()
-    data = (struct.pack("<QQqQ", name(sender), name("eosio"), 1, symbol)
+    # Keep the acceptance probe an ordinary token transfer. Sending to eosio
+    # invokes the system contract's stake-transfer notification, which rejects
+    # an arbitrary test memo with "Wrong memo" before it can prove R1/WA auth.
+    data = (struct.pack("<QQqQ", name(sender), name("vtra"), 1, symbol)
             + varuint(len(memo_bytes)) + memo_bytes)
     action = (struct.pack("<QQ", name("eosio.token"), name("transfer"))
               + varuint(1) + struct.pack("<QQ", name(sender), name(permission))

@@ -13,10 +13,11 @@ name: Cutover end to end
 # its step below). A real power cut, replayed at every write, is not reproducible
 # on a hosted runner (it needs a recording block device) and stays Paul's check.
 #
-# What it does not cover: the table compare against a real mainnet snapshot, the
-# deferred-transaction sidecar and the mainnet provenance checks (the fixture
-# chain has no deferred activity and no mainnet pins), and a power loss. Those
-# stay manual; see docs/xpr-handover-rehearsal.md.
+# Every real-XPR scenario exports/imports through the deferred-transaction
+# sidecar; only the separate synthetic multikey scenario uses the SHiP-only
+# smoke path. What this does not cover is the table compare against a real
+# mainnet snapshot, mainnet provenance (the fixture has no mainnet pins), or a
+# true power loss. Those remain separate checks.
 
 on:
   push:
@@ -34,6 +35,8 @@ on:
       - 'scripts/verify-five-node-replay.sh'
       - 'contracts/cutover/**'
       - 'tools/xpr-chainbase-export/localnet/**'
+      - 'tools/xpr-chainbase-export/deferred-sidecar-plugin/**'
+      - 'tools/xpr-chainbase-export/install-deferred-sidecar-plugin.sh'
       - 'scripts/ci/**'
       - 'crates/pulsevm/**'
       - 'crates/pulsevm_core/**'
@@ -63,6 +66,7 @@ env:
   RUNNER_COMMIT: 869d8a0cd62dac3a0fd1c503a36bdd6dfabda025
   # Builds MetalGo and the runner on a cache miss, and is part of their cache key.
   GO_VERSION: '1.26.10'
+  LEAP_REVISION: d133c6413ce8ce2e96096a0513ec25b4a8dbe837
 
 jobs:
   cutover:
@@ -85,6 +89,7 @@ jobs:
       TERMINAL_HEIGHT: '150'
       HANDOVER_WORK_DIR: /tmp/pulsevm-handover
       HANDOVER_FIXTURE: xpr
+      HANDOVER_SIDECAR: ${{ matrix.scenario == 'multikey' && '0' || '1' }}
       # B07: four Leap producers with distinct keys (memo vehicle only).
       HANDOVER_PRODUCERS: ${{ matrix.scenario == 'multikey' && '4' || '' }}
       # B04: pre-boot hook boots the successor with an unregistered key.
@@ -137,6 +142,18 @@ jobs:
       - name: Checkout source code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      - name: Checkout pinned Leap source for the sidecar image
+        if: ${{ matrix.scenario != 'multikey' }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: AntelopeIO/leap
+          ref: ${{ env.LEAP_REVISION }}
+          path: antelope-leap
+
+      - name: Install deferred transaction sidecar plugin
+        if: ${{ matrix.scenario != 'multikey' }}
+        run: tools/xpr-chainbase-export/install-deferred-sidecar-plugin.sh --xpr-core antelope-leap
+
       - name: Set up Node for the SHiP follower
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -186,6 +203,16 @@ jobs:
       - name: Build the pinned Leap image
         run: docker build -t "$XPR_NODEOS_IMAGE" -f tools/xpr-chainbase-export/localnet/Dockerfile.leap-amd64 tools/xpr-chainbase-export/localnet
 
+      - name: Prepare the sidecar-capable Leap image
+        if: ${{ matrix.scenario != 'multikey' }}
+        id: sidecar
+        run: |
+          set -euo pipefail
+          docker build --platform linux/amd64 -t pulsevm-leap-sidecar:pr \
+            -f tools/xpr-chainbase-export/localnet/Dockerfile.leap-sidecar-amd64 \
+            tools/xpr-chainbase-export
+          echo "image=pulsevm-leap-sidecar:pr" >> "$GITHUB_OUTPUT"
+
 
       # Pinned upstream builds (1-2.5 min per leg); cached by version, runner
       # commit, patch contents and Go version, built only on a miss.
@@ -223,6 +250,8 @@ jobs:
           METAL_NETWORK_RUNNER_PATH: ${{ github.workspace }}/metal-network-runner/bin/metal-network-runner
           BIOS_WASM: ${{ runner.temp }}/bios-out/eosio.bios.wasm
           BIOS_ABI: ${{ runner.temp }}/bios-out/eosio.bios.abi
+          XPR_SIDECAR_NODEOS_IMAGE: ${{ steps.sidecar.outputs.image }}
+          XPR_CORE_DIR: ${{ github.workspace }}/antelope-leap
         run: |
           set -o pipefail
           # Empty-string fallback with `&& ... || ...` is falsey in Actions

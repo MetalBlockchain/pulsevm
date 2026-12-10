@@ -272,12 +272,11 @@ function decodeTraces(encoded, height) {
   }
   for (const receipt of orderedReceiptsByGlobalSequence(committedReceipts)) {
     const sequenceCheck = checkGlobalSequence(state.lastGlobalSequence, receipt.global, height,
-      state.lastSequenceGapBlock, state.expectedFirstBlock + 1, state.handoffDiscontinuityUsed);
+      state.lastSequenceGapBlock);
     if (sequenceCheck.onblockGap) {
       state.onblockGaps += 1;
       state.lastSequenceGapBlock = height;
     }
-    if (sequenceCheck.handoffDiscontinuity) state.handoffDiscontinuityUsed = true;
     state.lastGlobalSequence = receipt.global;
     state.receiptSequences.push({ block: height, ...receipt });
   }
