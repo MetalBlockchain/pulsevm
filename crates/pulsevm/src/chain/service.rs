@@ -84,7 +84,9 @@ use crate::{
     chain::{
         GossipType,
         Gossipable,
+        MAX_TRANSACTION_FAILURE_GOSSIP_IDS,
         NetworkManager,
+        TransactionFailureNotice,
     },
 };
 
@@ -355,6 +357,30 @@ impl TransactionStatusStore {
         self.evict_oldest();
     }
 
+    /// Apply a peer's execution-failure hint only to transactions this node
+    /// already admitted. The hint is local status metadata: accepted inclusion
+    /// remains authoritative and replaces it in `note_accepted_block`.
+    fn note_peer_execution_failures(&mut self, ids: impl Iterator<Item = Id>) -> Vec<Id> {
+        let mut newly_failed = Vec::new();
+        for id in ids {
+            if !self
+                .entries
+                .get(&id)
+                .is_some_and(|status| status.status == TransactionStatus::Admitted)
+            {
+                continue;
+            }
+            self.insert(GetTransactionStatusResponse {
+                tx_id: id.clone(),
+                status: TransactionStatus::ExecutionFailed,
+                block_num: None,
+                error: Some("a peer reported that transaction execution failed".into()),
+            });
+            newly_failed.push(id);
+        }
+        newly_failed
+    }
+
     fn admit(&mut self, tx_id: Id, expiration: TimePoint) {
         // An included transaction stays included: a late duplicate must not
         // rewrite history. Failed and expired ones may be resubmitted.
@@ -418,9 +444,11 @@ impl TransactionStatusStore {
     /// would let the next accepted block past its expiration report `expired`
     /// for a transaction that executed, and a client that re-signs on
     /// `expired` pays twice. So those entries are forgotten and read `unknown`
-    /// (or `admitted` while still pooled), which claims nothing. `Included`,
-    /// `failed` and `expired` entries were decided by blocks this node did
-    /// accept and stay true. The synced block itself is recorded as accepted.
+    /// (or `admitted` while still pooled), which claims nothing. Peer-reported
+    /// `ExecutionFailed` is also forgotten because a state sync changes the
+    /// state against which that advisory result was observed. `Included` and
+    /// `Expired` entries remain valid decisions from blocks this node accepted.
+    /// The synced block itself is recorded as accepted.
     fn note_state_synced(
         &mut self,
         block_num: u32,
@@ -428,7 +456,12 @@ impl TransactionStatusStore {
         timestamp: TimePoint,
     ) {
         let entries = &mut self.entries;
-        entries.retain(|_, status| status.status != TransactionStatus::Admitted);
+        entries.retain(|_, status| {
+            !matches!(
+                status.status,
+                TransactionStatus::Admitted | TransactionStatus::ExecutionFailed
+            )
+        });
         self.order.retain(|id| entries.contains_key(id));
         self.admitted_expiry.clear();
         self.note_accepted_block(block_num, included, timestamp);
@@ -543,6 +576,15 @@ impl RpcService {
             .write()
             .expect("transaction status lock poisoned")
             .insert(status);
+    }
+
+    /// Record peer-reported execution failures for locally admitted ids and
+    /// return the ids newly changed so the caller can relay them once.
+    pub fn note_peer_transaction_failures(&self, ids: &[Id]) -> Vec<Id> {
+        self.transaction_statuses
+            .write()
+            .expect("transaction status lock poisoned")
+            .note_peer_execution_failures(ids.iter().cloned())
     }
 
     /// Record transactions from a block accepted by this node. Status is
@@ -786,12 +828,47 @@ impl RpcService {
         self.mempool.write().await.finish_batch(batch);
         match result {
             Ok(outcome) => {
+                let failed_ids = outcome
+                    .failed_transactions
+                    .iter()
+                    .map(|failure| failure.id.clone())
+                    .collect::<Vec<_>>();
                 for failure in outcome.failed_transactions {
                     self.remember_transaction_status(GetTransactionStatusResponse {
                         tx_id: failure.id,
                         status: TransactionStatus::ExecutionFailed,
                         block_num: None,
                         error: Some(bounded_transaction_error(failure.error)),
+                    });
+                }
+                if !failed_ids.is_empty() {
+                    let network = Arc::clone(&self.network_manager);
+                    tokio::spawn(async move {
+                        for ids in failed_ids.chunks(MAX_TRANSACTION_FAILURE_GOSSIP_IDS) {
+                            let notice = TransactionFailureNotice {
+                                transaction_ids: ids.to_vec(),
+                            };
+                            let gossipable = match Gossipable::new(
+                                GossipType::TransactionExecutionFailures,
+                                notice,
+                            ) {
+                                Ok(message) => message,
+                                Err(error) => {
+                                    spdlog::warn!(
+                                        "failed to encode transaction failure gossip: {error}"
+                                    );
+                                    continue;
+                                }
+                            };
+                            if let Err(error) =
+                                NetworkManager::gossip_transaction_failures(&network, gossipable)
+                                    .await
+                            {
+                                spdlog::warn!(
+                                    "failed to gossip transaction execution failures: {error}"
+                                );
+                            }
+                        }
                     });
                 }
                 Ok(outcome.block)
@@ -1230,9 +1307,8 @@ impl RpcService {
             .await
             .map_err(admission_error)?;
         if newly_added {
-            let nm = self.network_manager.read().await;
             let gossipable_msg = Gossipable::new(GossipType::Transaction, packed_trx.clone())?;
-            nm.gossip(gossipable_msg).await?;
+            NetworkManager::gossip(&self.network_manager, gossipable_msg).await?;
         }
 
         Ok(IssueTxResponse {
@@ -2957,6 +3033,34 @@ mod tests {
         assert_eq!(store.entries[&id].status, TransactionStatus::Included);
     }
 
+    #[test]
+    fn peer_failure_hints_only_mark_admitted_transactions_and_inclusion_wins() {
+        let mut store = TransactionStatusStore::default();
+        let admitted = tx_id(1);
+        let included = tx_id(2);
+        let unknown = tx_id(3);
+        store.admit(admitted.clone(), at_sec(100));
+        store.note_accepted_block(9, [included.clone()].into_iter(), at_sec(50));
+
+        let newly_failed = store.note_peer_execution_failures(
+            [admitted.clone(), included.clone(), unknown].into_iter(),
+        );
+        assert_eq!(newly_failed, vec![admitted.clone()]);
+        assert_eq!(
+            store.entries[&admitted].status,
+            TransactionStatus::ExecutionFailed
+        );
+        assert_eq!(store.entries[&included].status, TransactionStatus::Included);
+        assert!(
+            store
+                .note_peer_execution_failures([admitted.clone()].into_iter())
+                .is_empty()
+        );
+
+        store.note_accepted_block(10, [admitted.clone()].into_iter(), at_sec(60));
+        assert_eq!(store.entries[&admitted].status, TransactionStatus::Included);
+    }
+
     fn tx_id(byte: u8) -> Id {
         Id::new([byte; 32])
     }
@@ -2969,15 +3073,24 @@ mod tests {
     #[test]
     fn a_state_sync_forgets_admitted_entries_and_keeps_decided_ones() {
         let mut store = TransactionStatusStore::default();
-        let (skipped, included, synced, later) = (tx_id(1), tx_id(2), tx_id(3), tx_id(4));
+        let (skipped, included, synced, later, failed) =
+            (tx_id(1), tx_id(2), tx_id(3), tx_id(4), tx_id(5));
         store.admit(skipped.clone(), at_sec(100));
         store.admit(included.clone(), at_sec(100));
+        store.admit(failed.clone(), at_sec(100));
         store.note_accepted_block(5, [included.clone()].into_iter(), at_sec(50));
+        store.insert(GetTransactionStatusResponse {
+            tx_id: failed.clone(),
+            status: TransactionStatus::ExecutionFailed,
+            block_num: None,
+            error: Some("local failure".into()),
+        });
 
         store.note_state_synced(900, [synced.clone()].into_iter(), at_sec(90));
 
         assert!(!store.entries.contains_key(&skipped));
         assert!(!store.order.contains(&skipped));
+        assert!(!store.entries.contains_key(&failed));
         assert!(store.admitted_expiry.is_empty());
         assert_eq!(store.entries[&included].block_num, Some(5));
         assert_eq!(store.entries[&synced].status, TransactionStatus::Included);

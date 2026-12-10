@@ -744,6 +744,25 @@ struct BlockLog {
     offsets: BlockOffsets,
     effective_log_len: u64,
     next_offset: Option<u64>,
+    last_live_tail_error: Option<(u32, u64, Instant)>,
+}
+
+const LIVE_TAIL_RETRY_WINDOW: Duration = Duration::from_secs(5);
+
+impl BlockLog {
+    fn note_live_tail_error(&mut self, block_num: u32, log_len: u64, now: Instant) -> (bool, bool) {
+        match self.last_live_tail_error {
+            Some((previous_block, previous_len, since))
+                if previous_block == block_num && previous_len == log_len =>
+            {
+                (false, now.duration_since(since) >= LIVE_TAIL_RETRY_WINDOW)
+            }
+            _ => {
+                self.last_live_tail_error = Some((block_num, log_len, now));
+                (true, false)
+            }
+        }
+    }
 }
 
 enum BlockOffsets {
@@ -904,6 +923,32 @@ mod block_offset_tests {
         let mut offsets = BlockOffsets::Scanned(vec![126, 200]);
         assert_eq!(offsets.pair(2, 275).unwrap(), (200, 267));
     }
+
+    #[test]
+    fn follow_mode_only_retries_a_stable_invalid_tail_for_five_seconds() {
+        let file = tempfile::tempfile().unwrap();
+        let mut source = BlockLog {
+            log: BufReader::new(file),
+            offsets: indexed(&[]),
+            effective_log_len: 0,
+            next_offset: None,
+            last_live_tail_error: None,
+        };
+        let start = Instant::now();
+        assert_eq!(source.note_live_tail_error(12, 4096, start), (true, false));
+        assert_eq!(
+            source.note_live_tail_error(12, 4096, start + Duration::from_secs(4)),
+            (false, false)
+        );
+        assert_eq!(
+            source.note_live_tail_error(12, 4096, start + LIVE_TAIL_RETRY_WINDOW),
+            (false, true)
+        );
+        assert_eq!(
+            source.note_live_tail_error(12, 8192, start + LIVE_TAIL_RETRY_WINDOW),
+            (true, false)
+        );
+    }
 }
 
 impl BlockLog {
@@ -957,6 +1002,7 @@ impl BlockLog {
             offsets,
             effective_log_len,
             next_offset: None,
+            last_live_tail_error: None,
         })
     }
 
@@ -1062,9 +1108,30 @@ impl BlockLog {
                         *cached = None;
                     }
                     self.next_offset = None;
+                    let (first_seen, timed_out) = self.note_live_tail_error(
+                        block_num,
+                        self.effective_log_len,
+                        Instant::now(),
+                    );
+                    if first_seen {
+                        eprintln!(
+                            "waiting for live source block {block_num} to finish at log length {}: {error:#}",
+                            self.effective_log_len
+                        );
+                    }
+                    if timed_out {
+                        return Err(error).with_context(|| {
+                            format!(
+                                "live source block {block_num} remained invalid for at least {} seconds at log length {}",
+                                LIVE_TAIL_RETRY_WINDOW.as_secs(),
+                                self.effective_log_len
+                            )
+                        });
+                    }
                     return Ok(block_num - 1);
                 }
             }
+            self.last_live_tail_error = None;
         }
         Ok(new_blocks)
     }

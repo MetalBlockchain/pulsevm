@@ -194,6 +194,8 @@ def main():
                         help="also require each included txid in exactly one block after this height")
     parser.add_argument("--ship-evidence", default=None,
                         help="SHiP follower evidence JSON; included blocks must lie in its window")
+    parser.add_argument("--require-all-included", action="store_true",
+                        help="require every submitted transaction to be admitted and included")
     args = parser.parse_args()
     if args.self_test:
         return self_test()
@@ -254,7 +256,7 @@ def main():
     sys.path.insert(0, str(pathlib.Path(__file__).parent / "lib"))
     from post_cut_judge import judge_ledger, JudgeError
     try:
-        verdict = judge_ledger(rows)
+        verdict = judge_ledger(rows, require_all_included=args.require_all_included)
     except JudgeError as error:
         print(f"ledger cross-check failed: {error}", file=sys.stderr)
         return 1

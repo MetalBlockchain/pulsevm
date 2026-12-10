@@ -511,6 +511,12 @@ equivalents.
 5. **Confirmation set published.** The full confirmation set (one per
    rostered signer) is archived with the manifest so any node can
    re-verify the gate decision offline later.
+6. **Action-sequence continuity.** The production import path must use the
+   chainbase sidecar export (`HANDOVER_SIDECAR=1`) and its source transaction
+   rows. The SHiP-only export omits the rows needed to restore the prior
+   action counters; a SHiP-only import can restart `global_sequence`,
+   `recv_sequence`, and `auth_sequence` at 1. It is not an approved production
+   cutover path. Verify all three continue from their source values.
 
 ## A node that is killed
 

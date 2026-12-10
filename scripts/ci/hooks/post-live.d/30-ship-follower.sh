@@ -42,6 +42,25 @@ if [[ "${HANDOVER_FIXTURE:-}" == "xpr" ]]; then
     required_deltas="${required_deltas:-contract_index_double,contract_index_long_double,generated_transaction}"
 fi
 
+# The sidecar records the source's final global action sequence. Seed the
+# follower with it so the first successor receipt proves continuity across
+# the import boundary. Without the sidecar (legacy SHiP-only smoke legs), the
+# evidence explicitly says source continuity was not verified.
+source_global_sequence=""
+if [[ "${HANDOVER_SIDECAR:-0}" == 1 ]]; then
+    sidecar="${SIDECAR_JSON:-${EXPORT_DIR:-}/deferred-transactions.json}"
+    [[ -s "$sidecar" ]] || { echo "SHiP follower: sidecar mode has no source sequence evidence" >&2; exit 1; }
+    source_global_sequence="$(python3 -I - "$sidecar" <<'PYEOF'
+import json, pathlib, sys
+with pathlib.Path(sys.argv[1]).open() as source:
+    value = json.load(source).get("global_action_sequence")
+if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+    raise SystemExit("sidecar has no valid global_action_sequence")
+print(value)
+PYEOF
+)" || { echo "SHiP follower: invalid source sequence in sidecar" >&2; exit 1; }
+fi
+
 # SHIP_FORCE_RECONNECT=1: exercise one forced reconnect live (C36/C37); the
 # follower must resume at last+1 with no gap or duplicate. Set by the nightly
 # api-conformance leg; off by default so PR rehearsals keep the plain follow.
@@ -50,7 +69,8 @@ if [[ "${SHIP_FORCE_RECONNECT:-0}" == 1 ]]; then
     resume_args+=(--resume --force-reconnect-after 1)
 fi
 
-PULSEVM_CHAIN_ID="$chain" SHIP_REQUIRE_DELTAS="$required_deltas" node scripts/ci/clients/ship-follower.mjs \
+PULSEVM_CHAIN_ID="$chain" SHIP_REQUIRE_DELTAS="$required_deltas" \
+SHIP_SOURCE_GLOBAL_SEQUENCE="$source_global_sequence" node scripts/ci/clients/ship-follower.mjs \
     --url "ws://127.0.0.1:$port" \
     --timeout "${SHIP_TIMEOUT_MS:-120000}" \
     ${resume_args[@]+"${resume_args[@]}"} \

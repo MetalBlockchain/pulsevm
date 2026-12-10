@@ -674,25 +674,46 @@ run_hooks() { # $1=phase
         run_hook_script "$phase" "$(basename "$f")" "$f"
     done < <(find "$dir" -mindepth 1 -maxdepth 1 ! -name '.*' | LC_ALL=C sort)
 }
-# Fixture mode only: keep submitting cheap transactions while the Leap head
-# approaches H, so the cut block itself carries receipts (B05; Paul's H had 6,
-# #112). Stop two blocks early: a submission racing the producer at H can sit
-# pending and contaminate H+1, which must be empty for the source attach proof.
-# The final submitted transactions still have time to land in H-1 or H.
+# Fixture mode only: submit one transaction at H-1 and prove it is in H. The
+# source attach proof allows transactions in H but requires every later source
+# block through P to be empty, so never leave a request pending across H.
 xpr_fixture_burst() { # $1=H $2=eosio wif
-    local target="$1" wif="$2" head chain head_id prefix nonce=0
+    local target="$1" wif="$2" head chain head_id prefix txid="" nonce
     for _ in $(seq 1 1200); do
         read -r chain head head_id <<<"$(leap_chain_head "$LEAP_API" 2>/dev/null || echo "x 0 0")"
-        [[ "$head" -ge "$((target - 2))" ]] && return 0
-        if [[ "$head" -ge $((target - 4)) && "${#head_id}" == 64 ]]; then
+        if [[ "$head" -ge "$target" ]]; then
+            [[ -n "$txid" ]] || { echo "handover: B05 missed H=$target before submitting" >&2; return 1; }
+            python3 - "$LEAP_API" "$target" "$txid" <<'PYEOF'
+import json, sys, urllib.request
+api, height, wanted = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+request = urllib.request.Request(api + "/v1/chain/get_block",
+    data=json.dumps({"block_num_or_id": height}).encode(),
+    headers={"Content-Type": "application/json", "Host": "0.0.0.0:8888"})
+with urllib.request.urlopen(request, timeout=15) as response:
+    block = json.load(response)
+ids = set()
+for row in block.get("transactions", []):
+    trx = row.get("trx", {}) if isinstance(row, dict) else {}
+    txid = trx if isinstance(trx, str) else trx.get("id")
+    if isinstance(txid, str):
+        ids.add(txid.lower())
+if wanted.lower() not in ids:
+    raise SystemExit(f"B05 transaction {wanted} was not included in H={height}")
+print(f"handover: B05 transaction {wanted} is included in H={height}")
+PYEOF
+            return $?
+        fi
+        if [[ "$head" -eq $((target - 1)) && "${#head_id}" == 64 ]]; then
             prefix="$(python3 -c "print(int.from_bytes(bytes.fromhex('$head_id')[8:12], 'little'))")"
-            nonce=$((nonce + 1))
-            leap_send "$("$PROBE_BIN" raw "$chain" "$wif" "$((head & 0xffff))" "$prefix" "$(($(date +%s) + 1800))" \
-                xprfixtest note eosio "$(printf '%08x%08x' "$(date +%s)" "$(( (RANDOM << 15 | RANDOM) + nonce ))")")" >/dev/null 2>&1 || true
+            nonce="$(printf '%08x%08x' "$(date +%s)" "$(( (RANDOM << 15 | RANDOM) + $$ ))")"
+            txid="$(leap_send "$("$PROBE_BIN" raw "$chain" "$wif" "$((head & 0xffff))" "$prefix" "$(($(date +%s) + 1800))" \
+                xprfixtest note eosio "$nonce")")" || return 1
         else
-            sleep 0.1
+            sleep 0.05
         fi
     done
+    echo "handover: B05 did not reach H=$target before its deadline" >&2
+    return 1
 }
 
 # Both Leap's disk monitor and MetalGo's node health gate refuse below
@@ -1033,7 +1054,7 @@ two_step_ceremony_and_freeze() {
     # producer exactly at H. Retries (new H, new memo names) on freeze
     # overshoot; earlier rounds stay on-chain as superseded history.
     # Leaves the producer paused, H/H_ID/block-H.json/snapshot staged.
-    local halt_key
+    local halt_key fixture_burst_pid=""
     halt_key="${DEV_KEY:-${PULSEVM_PRODUCER_KEY:-5KQwrPbwdL6PhXujxW37FSSQZ1JiwsST4cqQzDeyXtP79zkvFD3}}"
     PROBE_BIN="${PROBE_BIN:-$REPO_ROOT/target/release/examples/make_probe_tx}"
     CEREMONY_BIN="${CEREMONY_BIN:-$REPO_ROOT/target/release/examples/xpr_halt_ceremony}"
@@ -1386,7 +1407,8 @@ PYEOF
         if xpr_fixture_enabled; then
             # B05: transactions in the cut block itself. Stops on its own at H.
             xpr_fixture_burst "$H" "$halt_key" &
-            echo "handover: fixture burst toward H=$H started (pid $!)"
+            fixture_burst_pid=$!
+            echo "handover: fixture B05 transaction toward H=$H started (pid $fixture_burst_pid)"
         fi
         local snap_info snap_code
         snap_code=0
@@ -1474,10 +1496,24 @@ PYEOF
 )" || snap_code=$?
         if [[ "$snap_code" == 2 ]]; then
             echo "handover: round $round snapshot missed H=$H; superseded, retrying..."
+            if [[ -n "${fixture_burst_pid:-}" ]]; then
+                kill "$fixture_burst_pid" 2>/dev/null || true
+                wait "$fixture_burst_pid" 2>/dev/null || true
+                fixture_burst_pid=""
+            fi
             H=""
             continue
         fi
         [[ "$snap_code" == 0 && -n "$snap_info" ]] || fail "producer snapshot failed"
+        if [[ -n "${fixture_burst_pid:-}" ]]; then
+            if ! wait "$fixture_burst_pid"; then
+                echo "handover: round $round B05 transaction did not land in H=$H; superseding round..."
+                fixture_burst_pid=""
+                H=""
+                continue
+            fi
+            fixture_burst_pid=""
+        fi
         SNAP_NAME="${snap_info%% *}"
         SNAP_HID="${snap_info##* }"
         # ASYNC: the snapshot is still being written by a detached child;

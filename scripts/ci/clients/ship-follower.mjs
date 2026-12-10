@@ -17,14 +17,16 @@ const target = Number(option('target', process.env.SHIP_TARGET_BLOCK || '0'));
 const out = option('out', process.env.SHIP_EVIDENCE_OUT || 'ship-follow.json');
 const timeoutMs = Number(option('timeout', process.env.SHIP_TIMEOUT_MS || '60000'));
 const expectedChainId = (process.env.PULSEVM_CHAIN_ID || '').toLowerCase();
+const sourceGlobalSequence = !process.env.SHIP_SOURCE_GLOBAL_SEQUENCE
+  ? null : Number(process.env.SHIP_SOURCE_GLOBAL_SEQUENCE);
 const requiredDeltas = new Set((option('require-delta', process.env.SHIP_REQUIRE_DELTAS || '')).split(',').filter(Boolean));
 // Resume (C36/C37): with --resume a socket that closes before the target is
 // re-opened and the follower re-requests from last+1. Block order and the
 // global_sequence stream are judged across the reconnect with the same pure
-// checks as within one connection, so a duplicate, a gap, or an onblock
-// receipt lost at the restart fails. The imported-chain boundary can omit one
-// additional sequence in its first successor block; that allowance is limited
-// to that block. --force-reconnect-after N closes the socket once after
+// checks as within one connection, so a duplicate or unexpected gap fails.
+// Set SHIP_SOURCE_GLOBAL_SEQUENCE when a sidecar-backed export supplies the
+// source cursor; SHiP-only imports cannot prove source-to-successor continuity.
+// --force-reconnect-after N closes the socket once after
 // N blocks so a live run exercises the resume path on purpose.
 const forceReconnectAfter = Number(option('force-reconnect-after', process.env.SHIP_FORCE_RECONNECT_AFTER || '0'));
 const resumeEnabled = args.includes('--resume') || forceReconnectAfter > 0;
@@ -38,19 +40,12 @@ function verifyRequiredDeltas(tables, required) {
 }
 
 // One documented onblock hole (gap of 2) per block is tolerated (A08/#101).
-// Across the first two served successor blocks, imported history can expose one
-// bounded sequence discontinuity: a forward gap of 3 or a backward step of 2.
-// Other wider or repeated gaps and duplicates fail.
-function checkGlobalSequence(prev, global, height, gapBlock, handoffBlock = 0, handoffDiscontinuityUsed = false) {
+function checkGlobalSequence(prev, global, height, gapBlock) {
   if (prev === null) return { onblockGap: false };
   const gap = global - prev;
   if (gap === 1) return { onblockGap: false };
-  const inHandoffWindow = height >= handoffBlock && height <= handoffBlock + 1;
   if (gap === 2 && gapBlock !== height) {
-    return { onblockGap: true, handoffDiscontinuity: false };
-  }
-  if ((gap === 3 || gap === -2) && inHandoffWindow && !handoffDiscontinuityUsed && gapBlock !== height) {
-    return { onblockGap: true, handoffDiscontinuity: true };
+    return { onblockGap: true };
   }
   throw new Error(`SHiP global_sequence gap ${gap} before ${global} at block ${height}`);
 }
@@ -107,15 +102,17 @@ if (args.includes('--self-test')) {
   red('a skipped block fails', () => verifyBlockOrder([101], 103, 101));
   red('a duplicate block fails', () => verifyBlockOrder([101], 101, 101));
   checkGlobalSequence(null, 7, 101, 0); checkGlobalSequence(7, 8, 101, 0);
+  checkGlobalSequence(100, 101, 101, 0);
+  if (!checkGlobalSequence(100, 102, 101, 0).onblockGap) throw new Error('self-test regression: source boundary onblock gap not counted');
+  red('source sequence gap greater than the documented onblock hole fails', () => checkGlobalSequence(100, 103, 101, 0));
+  red('source sequence backstep fails at the import boundary', () => checkGlobalSequence(100, 99, 101, 0));
   if (!checkGlobalSequence(8, 10, 101, 0).onblockGap) throw new Error('self-test regression: onblock gap not counted');
   console.log('self-test ok: contiguous sequences and one onblock gap pass');
   red('a sequence hole wider than the onblock gap fails', () => checkGlobalSequence(8, 11, 101, 0));
-  if (!checkGlobalSequence(8, 11, 101, 0, 101).handoffDiscontinuity) throw new Error('self-test regression: first post-cut block gap not counted');
-  if (!checkGlobalSequence(8, 11, 102, 0, 101).handoffDiscontinuity) throw new Error('self-test regression: second post-cut block gap not counted');
-  if (!checkGlobalSequence(8, 6, 101, 0, 101).handoffDiscontinuity) throw new Error('self-test regression: bounded handoff backstep not counted');
-  red('a second handoff discontinuity fails', () => checkGlobalSequence(8, 6, 102, 0, 101, true));
-  red('a gap of three outside the handoff window fails', () => checkGlobalSequence(8, 11, 103, 0, 101));
-  red('a backstep outside the handoff window fails', () => checkGlobalSequence(8, 6, 103, 0, 101));
+  red('a gap of three at the import boundary fails', () => checkGlobalSequence(8, 11, 101, 0));
+  red('a backstep at the import boundary fails', () => checkGlobalSequence(8, 6, 101, 0));
+  red('a gap of three after the import boundary fails', () => checkGlobalSequence(8, 11, 103, 0));
+  red('a backstep after the import boundary fails', () => checkGlobalSequence(8, 6, 103, 0));
   red('a second onblock gap in one block fails', () => checkGlobalSequence(10, 12, 101, 101));
   red('a duplicate global_sequence fails', () => checkGlobalSequence(8, 8, 101, 0));
   if (!hasCommittedActionReceipts(0) || !hasCommittedActionReceipts(1)
@@ -148,7 +145,9 @@ if (args.includes('--self-test')) {
   process.exit(0);
 }
 
-if (!url || !/^wss?:\/\//.test(url) || !Number.isSafeInteger(target) || target < 0) {
+if (!url || !/^wss?:\/\//.test(url) || !Number.isSafeInteger(target) || target < 0
+    || (sourceGlobalSequence !== null
+      && (!Number.isSafeInteger(sourceGlobalSequence) || sourceGlobalSequence < 0))) {
   console.error('usage: ship-follower.mjs --url ws://host:port [--target block] [--out file]');
   process.exit(2);
 }
@@ -192,9 +191,8 @@ const state = {
   blocks: [],
   deltaTables: {},
   receiptSequences: [],
-  lastGlobalSequence: null,
+  lastGlobalSequence: sourceGlobalSequence,
   lastSequenceGapBlock: 0,
-  handoffDiscontinuityUsed: false,
   onblockGaps: 0,
   lastBlock: 0,
   lastId: '',
@@ -325,6 +323,8 @@ async function finish() {
     delta_tables: state.deltaTables,
     receipt_sequences: state.receiptSequences,
     onblock_sequence_gaps: state.onblockGaps,
+    source_global_sequence: sourceGlobalSequence,
+    source_sequence_verified: sourceGlobalSequence !== null,
     reconnects: state.reconnects,
     resume_from: state.resumeFrom,
     errors: state.errors,

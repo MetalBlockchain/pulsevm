@@ -56,7 +56,7 @@ def _require(condition, message):
         raise JudgeError(message)
 
 
-def judge_ledger(records):
+def judge_ledger(records, require_all_included=False):
     _require(isinstance(records, list), "ledger must be a JSON array")
     admitted = {}
     for index, row in enumerate(records):
@@ -100,6 +100,12 @@ def judge_ledger(records):
         len(admitted) == sum(counts.values()),
         "admitted count does not equal included + execution_failed + expired",
     )
+    if require_all_included:
+        _require(bool(records), "execution ledger is empty")
+        _require(len(admitted) == len(records),
+                 f"only {len(admitted)}/{len(records)} submitted transactions were admitted")
+        _require(counts["included"] == len(admitted),
+                 f"only {counts['included']}/{len(admitted)} admitted transactions were included")
     return {"passed": True, "submitted": len(records), "admitted": len(admitted), **counts}
 
 
@@ -120,6 +126,8 @@ def judge_cpu_burst(doc):
     block_counts = doc.get("block_transfer_counts")
     _require(isinstance(block_counts, list) and block_counts, "cpu burst evidence needs block_transfer_counts")
     _require(sum(block_counts) == 200, f"block counts sum to {sum(block_counts)}, not the 200 submitted")
+    _require(max(block_counts) >= 100,
+             f"no block carried at least 100 of the 200 burst transfers: {block_counts!r}")
     limit = doc.get("payer_cpu_limit")
     _require(isinstance(limit, dict), "cpu burst evidence needs payer_cpu_limit")
     used = limit.get("used")
@@ -160,6 +168,11 @@ def judge_election(doc):
     _require(isinstance(doc, dict), "election evidence must be a JSON object")
     blocks = doc.get("blocks_in_2min_after_boundary")
     _require(isinstance(blocks, int), "election evidence needs blocks_in_2min_after_boundary")
+    versions = doc.get("schedule_versions")
+    _require(isinstance(versions, list) and versions,
+             "election evidence needs schedule_versions proving an election ran")
+    _require(max(versions) > min(versions),
+             f"no election occurred: schedule versions did not advance ({versions!r})")
     # B03: >=10 blocks in the 2 min after the election boundary, or a WARN
     # refusing the promotion while the chain still produces.
     if blocks >= 10:
@@ -281,6 +294,11 @@ def self_test():
         {"txid": "d" * 64, "http_status": 400, "status": "rejected"},
     ]
     check("admitted equals terminal outcomes", lambda: judge_ledger(good), True)
+    check("execution proof requires every transaction included",
+          lambda: judge_ledger(good, require_all_included=True), False)
+    failed_only = [dict(good[1]), dict(good[2]), dict(good[3])]
+    check("all terminal failures do not prove execution",
+          lambda: judge_ledger(failed_only, require_all_included=True), False)
     bad = json.loads(json.dumps(good)); bad[0]["status"] = "unknown"
     check("acknowledged but unknown (lost tx) fails", lambda: judge_ledger(bad), False)
     bad = json.loads(json.dumps(good)); bad[0].pop("status")
@@ -307,6 +325,9 @@ def self_test():
         "payer_cpu_limit": {"used": 90_000, "max": 200_000},
     }
     check("200-transfer burst within caps passes", lambda: judge_cpu_burst(burst), True)
+    low_density = dict(burst, block_transfer_counts=[1] * 200)
+    check("one transfer per block fails the capacity proof",
+          lambda: judge_cpu_burst(low_density), False)
     bad = json.loads(json.dumps(burst)); bad["transfers"] = bad["transfers"][:199]
     check("199 transfers (count mismatch) fails", lambda: judge_cpu_burst(bad), False)
     bad = json.loads(json.dumps(burst)); bad["cpu_limit_zero_errors"] = 1
@@ -315,8 +336,9 @@ def self_test():
     check("one receipt over the tx cap fails", lambda: judge_cpu_burst(bad), False)
     bad = json.loads(json.dumps(burst)); bad["block_transfer_counts"] = []
     check("missing block distribution fails", lambda: judge_cpu_burst(bad), False)
-    slow_blocks = json.loads(json.dumps(burst)); slow_blocks["block_transfer_counts"] = [2] * 100
-    check("200-transfer burst spread across blocks passes", lambda: judge_cpu_burst(slow_blocks), True)
+    slow_blocks = json.loads(json.dumps(burst)); slow_blocks["block_transfer_counts"] = [10] * 20
+    check("ten transfers per block do not satisfy the capacity proof",
+          lambda: judge_cpu_burst(slow_blocks), False)
     bad = json.loads(json.dumps(burst)); bad["block_transfer_counts"] = [150, 49]
     check("block counts not summing to submitted fails", lambda: judge_cpu_burst(bad), False)
     bad = json.loads(json.dumps(burst)); bad["payer_cpu_limit"]["used"] = 200_000
@@ -339,15 +361,21 @@ def self_test():
     check("protocol_version 2 after the cut fails", lambda: judge_liveness(bad), False)
 
     check("election with 10 blocks after boundary passes",
-          lambda: judge_election({"blocks_in_2min_after_boundary": 10}), True)
+          lambda: judge_election({"blocks_in_2min_after_boundary": 10,
+                                  "schedule_versions": [0, 1]}), True)
     check("election halt (0 blocks, no WARN) fails",
           lambda: judge_election({"blocks_in_2min_after_boundary": 0,
+                                   "schedule_versions": [0, 1],
                                    "warn_refused_promotion": False,
                                    "still_producing": False}), False)
     check("WARN refusing promotion while producing passes",
           lambda: judge_election({"blocks_in_2min_after_boundary": 4,
+                                   "schedule_versions": [0, 1],
                                    "warn_refused_promotion": True,
                                    "still_producing": True}), True)
+    check("evidence without an election fails",
+          lambda: judge_election({"blocks_in_2min_after_boundary": 120,
+                                  "schedule_versions": [0, 0]}), False)
     check("WARN but chain stopped anyway fails",
           lambda: judge_election({"blocks_in_2min_after_boundary": 0,
                                    "warn_refused_promotion": True,

@@ -96,19 +96,28 @@ Notes on individual routes:
   and confirm with `get_transaction_status`.
 - `get_transaction_status` answers `{tx_id, status, block_num, error}` with
   `status` one of `admitted`, `included`, `execution_failed`, `expired` or
-  `unknown`, as known to this node. `expired` is final: it is reported only
+  `unknown`, as known to this node. An execution producer gossips a bounded
+  failure hint; other nodes that admitted the transaction return a generic
+  `execution_failed` error. This hint is advisory and not part of a block; a
+  later accepted inclusion overrides it. The network gossip has no sender
+  identity at this API boundary, so treat a peer-reported failure as a hint;
+  use an accepted block or a trusted validator's result for a final decision.
+  `expired` is final: it is reported only
   after this node has accepted a block stamped at or after the transaction's
   expiration that did not include it, since no later block may (validation
   allows a block stamped T only for expirations at or after T). It is not
   decided by wall clock, so a transaction past its expiration reads `admitted`
   while a block stamped before it could still be accepted, and a client that
-  re-signs on `expired` cannot pay twice. That holds across a state sync too:
-  the blocks a sync skips are never accepted by this node, so it cannot know
-  what they included, and when the sync installs it forgets every `admitted`
-  entry (they then read `unknown`, or `admitted` while still in this node's
-  pool) instead of later reading them `expired`. `included`, `execution_failed`
-  and `expired` entries were decided by blocks this node accepted and are kept.
-  Not tested: transactions gossiped into a node while it is still syncing.
+  re-signs on `expired` cannot pay twice when this node observed the decisive
+  blocks. A state sync is an exception to that guarantee: skipped blocks are
+  never accepted by this node, so it cannot know what they included. Sync drops
+  `admitted` entries (they then read `unknown`, or `admitted` while still in
+  this node's pool) instead of later reading them `expired`. Treat either
+  status after a sync as inconclusive and check trusted history before retrying.
+  State sync also clears peer
+  `execution_failed` hints because they were observed against the previous
+  state. `included` and `expired` entries remain because accepted blocks decided
+  them. Not tested: transactions gossiped into a node while it is still syncing.
   Details in
   [mempool admission](mempool-admission.md#submission-and-execution-status).
 - `get_transaction_status` is a short-lived, node-local cache, not a record:

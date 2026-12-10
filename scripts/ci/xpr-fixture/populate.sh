@@ -498,13 +498,19 @@ for i, (account, wif, _pub) in enumerate(voter_rows, start=1):
 # One payer with cpu_weight 200000 (#106): a 20.0000 core CPU stake through
 # delegatebw is 200000 smallest units of userres cpu_weight (the real stake
 # path; the ABI also carries setalimits/setacctcpu with an int64 cpu_weight
-# for the privileged form). One large stake for scale contrast.
+# for the privileged form). A large voting stake activates the producer
+# schedule: 15% of this fixture's issued 2B XPR supply is 300M.
 bpa_wif = producer_rows[0][1]
 transfer("eosio", "bpa", 20 * UNIT, eosio_key)
 delegate("bpa", "bpa", 0, 20 * UNIT, bpa_wif)
 bpb_wif = producer_rows[1][1]
-transfer("eosio", "bpb", 1_000_000 * UNIT, eosio_key)
-delegate("bpb", "bpb", 500_000 * UNIT, 500_000 * UNIT, bpb_wif)
+transfer("eosio", "bpb", 400_000_000 * UNIT, eosio_key)
+delegate("bpb", "bpb", 200_000_000 * UNIT, 200_000_000 * UNIT, bpb_wif)
+bpb_votes = sorted_producers
+bpb_vote_data = (pack_name("bpb") + struct.pack("<Q", 0)
+                 + varuint(len(bpb_votes))
+                 + b"".join(pack_name(p) for p in bpb_votes))
+raw_action("eosio", "voteproducer", "bpb", bpb_vote_data, bpb_wif)
 
 
 def p256_keypair(stem):
@@ -722,6 +728,7 @@ os.chmod(work / "code-hashes.json", 0o600)
     "cpu_weight_payer": "bpa",
     "cpu_weight_units": 200000,
     "large_stake_account": "bpb",
+    "large_stake_xpr": 400_000_000,
     "activated_features": activated_features,
     "deferred_feature_active": deferred_feature_active,
     "registration_head": reg_head,

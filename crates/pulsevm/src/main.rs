@@ -1705,20 +1705,48 @@ impl Vm for VirtualMachine {
                         // Already known: don't relay again, or gossip would loop.
                         Ok(false) => {}
                         // New and valid: relay onward so it reaches beyond one hop.
-                        Ok(true) => {
-                            let nm = self.network_manager.read().await;
-                            match Gossipable::new(GossipType::Transaction, tx) {
-                                Ok(msg) => {
-                                    if let Err(e) = nm.gossip(msg).await {
-                                        warn!("failed to relay gossiped transaction: {}", e);
-                                    }
-                                }
-                                Err(e) => {
-                                    warn!("failed to build relay gossip: {}", e);
+                        Ok(true) => match Gossipable::new(GossipType::Transaction, tx) {
+                            Ok(msg) => {
+                                if let Err(e) =
+                                    chain::NetworkManager::gossip(&self.network_manager, msg).await
+                                {
+                                    warn!("failed to relay gossiped transaction: {}", e);
                                 }
                             }
+                            Err(e) => {
+                                warn!("failed to build relay gossip: {}", e);
+                            }
+                        },
+                    }
+                }
+            }
+        } else if gossipable.gossip_type == GossipType::TransactionExecutionFailures {
+            let notice = match gossipable.to_type::<chain::TransactionFailureNotice>() {
+                Err(error) => {
+                    warn!("failed to parse transaction failure gossip: {error}");
+                    return Ok(Response::new(()));
+                }
+                Ok(notice) => notice,
+            };
+            let newly_failed = self
+                .rpc_service
+                .note_peer_transaction_failures(&notice.transaction_ids);
+            for ids in newly_failed.chunks(chain::MAX_TRANSACTION_FAILURE_GOSSIP_IDS) {
+                let relay = chain::TransactionFailureNotice {
+                    transaction_ids: ids.to_vec(),
+                };
+                match Gossipable::new(GossipType::TransactionExecutionFailures, relay) {
+                    Ok(message) => {
+                        if let Err(error) = chain::NetworkManager::gossip_transaction_failures(
+                            &self.network_manager,
+                            message,
+                        )
+                        .await
+                        {
+                            warn!("failed to relay transaction failure gossip: {error}");
                         }
                     }
+                    Err(error) => warn!("failed to encode transaction failure relay: {error}"),
                 }
             }
         }

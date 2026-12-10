@@ -78,13 +78,16 @@ CASES = {
 }
 
 
-def judge_case(case_id, status, body):
+def judge_case(case_id, status, body, transaction_status=None):
     if case_id not in CASES:
         raise JudgeError(f"unknown R1/WebAuthn case {case_id}")
     want_accept, allowed = CASES[case_id]
     outcome = classify(status, body)
     if want_accept and outcome != "accepted":
         raise JudgeError(f"{case_id}: expected acceptance, got {outcome} (HTTP {status})")
+    if want_accept and transaction_status != "included":
+        raise JudgeError(
+            f"{case_id}: accepted at admission but terminal status is {transaction_status!r}, expected included")
     if not want_accept and outcome not in allowed:
         raise JudgeError(
             f"{case_id}: expected refusal {sorted(allowed)}, got {outcome} (HTTP {status})")
@@ -100,7 +103,8 @@ def judge_results(results):
         if not isinstance(entry, dict) or "http_status" not in entry:
             raise JudgeError(f"{case_id}: malformed result entry")
         verdicts.append(judge_case(case_id, int(entry["http_status"]),
-                                   entry.get("body") or {}))
+                                   entry.get("body") or {},
+                                   entry.get("transaction_status")))
     return {"passed": True, "cases": verdicts}
 
 
@@ -155,27 +159,29 @@ def self_test():
     origin = {"error": {"name": "tx_validation_exception",
                         "what": "WebAuthn RP-ID hash does not match origin"}}
     checks = [
-        ("r1 accept passes", "r1-accept", 200, accepted, True),
-        ("r1 accept refused fails", "r1-accept", 500, authority, False),
-        ("wa accept passes", "wa-accept", 200, accepted, True),
-        ("wa accept challenged fails", "wa-accept", 500, challenge, False),
-        ("unauthorized r1 refused passes", "neg-unauthorized-r1", 500, authority, True),
+        ("r1 accept passes", "r1-accept", 200, accepted, "included", True),
+        ("r1 admission without inclusion fails", "r1-accept", 200, accepted, None, False),
+        ("r1 accept refused fails", "r1-accept", 500, authority, None, False),
+        ("wa accept passes", "wa-accept", 200, accepted, "included", True),
+        ("wa admission without inclusion fails", "wa-accept", 200, accepted, "admitted", False),
+        ("wa accept challenged fails", "wa-accept", 500, challenge, None, False),
+        ("unauthorized r1 refused passes", "neg-unauthorized-r1", 500, authority, None, True),
         ("nested nodeos authorization refusal passes",
-         "neg-unauthorized-r1", 500, nested_authority, True),
-        ("unauthorized r1 accepted fails", "neg-unauthorized-r1", 200, accepted, False),
-        ("wrong key type refused passes", "neg-wrong-key-type", 500, authority, True),
+         "neg-unauthorized-r1", 500, nested_authority, None, True),
+        ("unauthorized r1 accepted fails", "neg-unauthorized-r1", 200, accepted, None, False),
+        ("wrong key type refused passes", "neg-wrong-key-type", 500, authority, None, True),
         ("wrong key type duplicate does not prove the gate",
          "neg-wrong-key-type", 500,
-         {"error": {"name": "duplicate_transaction", "what": "duplicate transaction"}}, False),
-        ("tampered challenge refused passes", "neg-wa-challenge", 500, challenge, True),
-        ("tampered challenge as authority does not pass", "neg-wa-challenge", 500, authority, False),
-        ("wrong origin refused passes", "neg-wa-origin", 500, origin, True),
-        ("wrong origin accepted fails", "neg-wa-origin", 200, accepted, False),
-        ("no answer proves nothing", "neg-wa-origin", 0, {}, False),
+         {"error": {"name": "duplicate_transaction", "what": "duplicate transaction"}}, None, False),
+        ("tampered challenge refused passes", "neg-wa-challenge", 500, challenge, None, True),
+        ("tampered challenge as authority does not pass", "neg-wa-challenge", 500, authority, None, False),
+        ("wrong origin refused passes", "neg-wa-origin", 500, origin, None, True),
+        ("wrong origin accepted fails", "neg-wa-origin", 200, accepted, None, False),
+        ("no answer proves nothing", "neg-wa-origin", 0, {}, None, False),
     ]
-    for label, case_id, status, body, want_pass in checks:
+    for label, case_id, status, body, transaction_status, want_pass in checks:
         try:
-            judge_case(case_id, status, body)
+            judge_case(case_id, status, body, transaction_status)
             actual_pass = True
         except JudgeError:
             actual_pass = False

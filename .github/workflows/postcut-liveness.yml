@@ -27,6 +27,8 @@ on:
       - 'scripts/verify-five-node-replay.sh'
       - 'contracts/cutover/**'
       - 'tools/xpr-chainbase-export/localnet/**'
+      - 'tools/xpr-chainbase-export/deferred-sidecar-plugin/**'
+      - 'tools/xpr-chainbase-export/install-deferred-sidecar-plugin.sh'
       - 'scripts/ci/**'
       - 'crates/pulsevm/**'
       - 'crates/pulsevm_core/**'
@@ -43,6 +45,7 @@ on:
 
 permissions:
   contents: read
+  packages: read
 
 concurrency:
   group: postcut-liveness-${{ github.ref }}
@@ -52,6 +55,7 @@ env:
   METALGO_VERSION: v1.14.2-tahoe
   RUNNER_COMMIT: 869d8a0cd62dac3a0fd1c503a36bdd6dfabda025
   GO_VERSION: '1.26.10'
+  LEAP_REVISION: d133c6413ce8ce2e96096a0513ec25b4a8dbe837
 
 jobs:
   liveness:
@@ -76,6 +80,7 @@ jobs:
       TERMINAL_HEIGHT: '150'
       HANDOVER_WORK_DIR: /tmp/pulsevm-handover
       HANDOVER_FIXTURE: xpr
+      HANDOVER_SIDECAR: '1'
       LIVENESS_CASE: ${{ matrix.case }}
       PULSEVM_SIGNING_CHAIN_ID: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
       PULSEVM_LOG_LEVEL: debug
@@ -92,13 +97,25 @@ jobs:
       - name: Checkout source code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      - name: Checkout pinned Leap source for the sidecar image
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: AntelopeIO/leap
+          ref: ${{ env.LEAP_REVISION }}
+          path: antelope-leap
+
+      - name: Install deferred transaction sidecar plugin
+        run: tools/xpr-chainbase-export/install-deferred-sidecar-plugin.sh --xpr-core antelope-leap
+
       - name: Judge self-tests (offline, fail fast)
         run: |
           python3 scripts/ci/lib/post_cut_judge.py --self-test
+          python3 scripts/ci/lib/r1_judge.py --self-test
           python3 scripts/ci/ledger-crosscheck.py --self-test
           bash scripts/ci/known-failing.sh check-list
           bash -n scripts/ci/hooks/pre-boot.d/20-wrong-key.sh
           bash -n scripts/ci/hooks/post-live.d/20-liveness.sh
+          bash -n scripts/ci/hooks/post-live.d/12-r1-webauthn.sh
           bash -n scripts/ci/hooks/post-live.d/22-precut-dedupe.sh
           bash -n scripts/ci/hooks/post-live.d/25-transfer-burst.sh
           bash -n scripts/ci/postcut-transfer-burst.sh
@@ -139,6 +156,26 @@ jobs:
       - name: Build the pinned Leap image
         run: docker build -t "$XPR_NODEOS_IMAGE" -f tools/xpr-chainbase-export/localnet/Dockerfile.leap-amd64 tools/xpr-chainbase-export/localnet
 
+      - name: Prepare the sidecar-capable Leap image
+        id: sidecar
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          key="$(find tools/xpr-chainbase-export/deferred-sidecar-plugin -type f -print0 \
+            | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/pulsevm-leap-sidecar:$key"
+          if [[ "$GITHUB_EVENT_NAME" != schedule ]]; then
+            image=pulsevm-leap-sidecar:pr
+            docker build --platform linux/amd64 -t "$image" \
+              -f tools/xpr-chainbase-export/localnet/Dockerfile.leap-sidecar-amd64 \
+              tools/xpr-chainbase-export
+          else
+            printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+            docker pull "$image"
+          fi
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
       - name: MetalGo and the patched metal-network-runner
         uses: ./.github/actions/metal-binaries
         with:
@@ -152,6 +189,8 @@ jobs:
         env:
           METALGO_EXEC_PATH: ${{ github.workspace }}/metalgo/build/metalgo
           METAL_NETWORK_RUNNER_PATH: ${{ github.workspace }}/metal-network-runner/bin/metal-network-runner
+          XPR_SIDECAR_NODEOS_IMAGE: ${{ steps.sidecar.outputs.image }}
+          XPR_CORE_DIR: ${{ github.workspace }}/antelope-leap
         run: |
           set -o pipefail
           ./docker/handover/run-handover.sh start 2>&1 | tee "$RUNNER_TEMP/handover.log"
@@ -167,6 +206,8 @@ jobs:
         env:
           METALGO_EXEC_PATH: ${{ github.workspace }}/metalgo/build/metalgo
           METAL_NETWORK_RUNNER_PATH: ${{ github.workspace }}/metal-network-runner/bin/metal-network-runner
+          XPR_SIDECAR_NODEOS_IMAGE: ${{ steps.sidecar.outputs.image }}
+          XPR_CORE_DIR: ${{ github.workspace }}/antelope-leap
         run: |
           set -o pipefail
           timeout 2700 ./docker/handover/run-handover.sh start 2>&1 | tee "$RUNNER_TEMP/handover.log" || true
@@ -188,11 +229,21 @@ jobs:
         env:
           METALGO_EXEC_PATH: ${{ github.workspace }}/metalgo/build/metalgo
           METAL_NETWORK_RUNNER_PATH: ${{ github.workspace }}/metal-network-runner/bin/metal-network-runner
+          XPR_SIDECAR_NODEOS_IMAGE: ${{ steps.sidecar.outputs.image }}
+          XPR_CORE_DIR: ${{ github.workspace }}/antelope-leap
         run: |
           set -o pipefail
           ./docker/handover/run-handover.sh start 2>&1 | tee "$RUNNER_TEMP/handover.log" || true
           election="$HANDOVER_WORK_DIR/hooks/post-live--20-liveness.sh.election.json"
           if [ -f "$election" ]; then
+            python3 -I - "$election" <<'PY'
+          import json, pathlib, sys
+          evidence = json.loads(pathlib.Path(sys.argv[1]).read_text())
+          versions = evidence.get("schedule_versions")
+          if (not isinstance(versions, list) or not versions
+                  or max(versions) <= min(versions)):
+              raise SystemExit(f"B03 setup invalid: no producer election occurred; schedule_versions={versions!r}")
+          PY
             bash scripts/ci/known-failing.sh run post-cut-liveness:election-halt -- \
               python3 scripts/ci/lib/post_cut_judge.py election "$election"
           else

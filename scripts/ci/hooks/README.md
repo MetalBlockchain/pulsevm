@@ -21,6 +21,15 @@ handover runs cannot import that row honestly. The dedicated sidecar workflow
 tests the pending source row; SHiP-only runs still create a post-cut deferred
 row when exercising SHiP deltas.
 
+Production cutovers must use the chainbase sidecar path as well. SHiP-only
+exports omit source input-transaction rows needed to restore action sequence
+counters, and can restart action counters at 1. SHiP-only rehearsal legs are
+smoke coverage only; they do not prove action-sequence continuity. In sidecar
+mode, the SHiP follower seeds its sequence check from the exported
+`global_action_sequence` and rejects a gap or backstep at the import boundary
+apart from the documented single onblock hole. Its evidence records whether
+that source baseline was present.
+
 ## Verdict
 
 Each hook is judged by `scripts/ci/known-failing.sh run hook:<phase>/<file-name>`:

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Send 200 fixture-token transfers from the capped payer at 4/s and require all
-# acknowledgements to reach a terminal status. Paul used this burst for the
-# post-cut CPU/liveness check; the exact count is a count threshold.
+# Prepare 200 uniquely memoed fixture-token transfers against one head and
+# submit them concurrently. This drives block packing instead of pacing a
+# low-rate stream that cannot exercise per-block capacity.
 set -euo pipefail
 
 repo="${REPO_ROOT:?run-handover hook is missing REPO_ROOT}"
@@ -22,6 +22,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 url, expected_chain, probe, accounts_path, output = sys.argv[1:6]
 count = int(sys.argv[6])
@@ -90,22 +91,21 @@ def post(path, body):
         except (json.JSONDecodeError, UnicodeDecodeError):
             return error.code, {}
 
-rows = []
-started = time.monotonic()
+status, info = post("/v1/chain/get_info", {})
+if status != 200:
+    fail(f"get_info returned HTTP {status}")
+chain = info.get("chain_id", "").lower()
+if chain != expected_chain.lower():
+    fail("get_info chain id differs from the signing id")
+try:
+    head = int(info["head_block_num"])
+    block_id = bytes.fromhex(info["head_block_id"])
+    prefix = int.from_bytes(block_id[8:12], "little")
+except (KeyError, TypeError, ValueError) as error:
+    fail(f"malformed get_info head: {error}")
+expiration = int(time.time()) + 1800
+prepared = []
 for index in range(count):
-    status, info = post("/v1/chain/get_info", {})
-    if status != 200:
-        fail(f"get_info returned HTTP {status}")
-    chain = info.get("chain_id", "").lower()
-    if chain != expected_chain.lower():
-        fail("get_info chain id differs from the signing id")
-    try:
-        head = int(info["head_block_num"])
-        block_id = bytes.fromhex(info["head_block_id"])
-        prefix = int.from_bytes(block_id[8:12], "little")
-    except (KeyError, TypeError, ValueError) as error:
-        fail(f"malformed get_info head: {error}")
-
     memo = f"ci-{index + 1:03d}"
     action_data = (
         struct.pack("<QQqQ", name("bpa"), name("vtra"), 1, symbol)
@@ -113,23 +113,31 @@ for index in range(count):
     )
     issue = subprocess.run(
         [probe, "raw", chain, key, str(head & 0xffff), str(prefix),
-         str(int(time.time()) + 1800), "eosio.token", "transfer", "bpa", action_data.hex()],
+         str(expiration), "eosio.token", "transfer", "bpa", action_data.hex()],
         check=True, capture_output=True, text=True,
     )
     params = json.loads(issue.stdout)["params"]
     txid = hashlib.sha256(bytes.fromhex(params["packed_trx"])).hexdigest()
-    http, result = post("/v1/chain/push_transaction", {
+    prepared.append((index, txid, {
         "signatures": params["signatures"],
         "compression": "none",
         "packed_context_free_data": params["packed_context_free_data"],
         "packed_trx": params["packed_trx"],
-    })
+    }))
+
+def submit(item):
+    index, txid, body = item
+    http, result = post("/v1/chain/push_transaction", body)
     if http != 200 or result.get("transaction_id") != txid:
         fail(f"transfer {index + 1}/200 was not acknowledged with its transaction id (HTTP {http})")
-    rows.append({"txid": txid, "http_status": http, "expiration_ms": (int(time.time()) + 1800) * 1000})
-    if index + 1 < count:
-        deadline = started + (index + 1) * 0.25
-        time.sleep(max(0.0, deadline - time.monotonic()))
+    return index, {"txid": txid, "http_status": http, "expiration_ms": expiration * 1000}
+
+rows = [None] * count
+with ThreadPoolExecutor(max_workers=32) as pool:
+    futures = [pool.submit(submit, item) for item in prepared]
+    for future in as_completed(futures):
+        index, row = future.result()
+        rows[index] = row
 
 pathlib.Path(output).write_text(json.dumps(rows, indent=2) + "\n")
 print(f"post-cut transfers: admitted exactly {len(rows)} signed transfers")
@@ -155,9 +163,8 @@ PY
 # max_transaction_cpu_usage, transfers per block, and the payer's remaining
 # CPU window. Paul's failure mode was exhaustion after 17 transfers (#106);
 # the judge requires 0 zero-limit errors, every receipt at or under the
-# converted cap, all 200 included across the observed block distribution, and
-# used < max at the end. The scripted 4/s rate is not expected to place 100
-# transfers in one block.
+# converted cap, all 200 included, at least 100 in one block, and used < max
+# at the end. Concurrent submission makes that capacity assertion meaningful.
 python3 -I - "$PULSEVM_V1_URL" "$evidence.submitted.json" "$evidence.cpu.json" \
     "${H:-0}" "${POSTCUT_TX_CPU_CAP:-}" <<'PY'
 import json
@@ -376,8 +383,11 @@ if not isinstance(error.get("code"), int):
 # produces only one empty block and does not measure transaction-path liveness.
 healthy_txids = []
 for index in range(12):
+    # Distinct signed bytes prevent duplicate transaction ids from making
+    # repeated pushes look like twelve healthy admissions.
+    memo = f"c07-{index + 1:02d}".encode()
     healthy_transfer = (struct.pack("<QQqQ", name("bpa"), name("vtra"),
-                                    1, symbol) + b"\x00")
+                                    1, symbol) + bytes([len(memo)]) + memo)
     healthy_status, healthy_body, healthy_txid = push(
         "eosio.token", "transfer", "bpa", healthy_transfer, bpa_key)
     if healthy_status != 200 or healthy_body.get("transaction_id") != healthy_txid:
@@ -388,6 +398,8 @@ for index in range(12):
         time.sleep(0.4)
 for index, healthy_txid in enumerate(healthy_txids, start=1):
     wait_included(healthy_txid, f"healthy transfer {index}/12")
+if len(set(healthy_txids)) != 12:
+    raise SystemExit("post-cut transfers C07: healthy transfer ids were not unique")
 blocks = head_now() - start_head
 elapsed = max(1.0, time.monotonic() - start_time)
 if blocks < elapsed:

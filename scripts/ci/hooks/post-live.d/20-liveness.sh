@@ -136,6 +136,7 @@ print(f"post-cut ledger: submitted {len(rows)} transactions; HTTP 200 admissions
 PYEOF
 
 ledger_args=(--url "$url" --input "$submitted" --output "$terminal" --timeout-seconds 15)
+ledger_args+=(--require-all-included)
 if [[ "${H:-}" =~ ^[0-9]+$ ]]; then
     ledger_args+=(--block-scan-from "$H")
 fi
@@ -403,10 +404,7 @@ doc = {"observed_seconds": elapsed,
        "protocol_version": end.get("protocol_version"),
        "schedule_versions": versions,
        "new_producers_seen": new_producers_seen,
-       # This 180 s liveness sample observed only 36 blocks in CI. Record
-       # schedule evidence for diagnosis, but do not require a full election
-       # transition from this short liveness window.
-       "require_schedule_advance": False}
+       "require_schedule_advance": case_name == "normal"}
 write_evidence("liveness.json", doc)
 run_judge(judge_liveness, doc, "B18+B02 head-rate/protocol" if case_name != "normal"
           else "B02 normal 3-minute liveness")
@@ -484,7 +482,8 @@ if case_name == "normal":
         result = subprocess.run(
             [sys.executable, "-I", str(ledger_bin), "--url", base,
              "--input", c13_ledger, "--output", f"{evidence}.c13-terminal.json",
-             "--timeout-seconds", "15"], capture_output=True, text=True)
+             "--timeout-seconds", "15", "--require-all-included"],
+            capture_output=True, text=True)
         print(result.stdout.strip())
         if result.returncode != 0:
             fail(f"C13: {result.stderr.strip()}")
@@ -611,17 +610,31 @@ if case_name == "election-halt":
     if not real_system:
         blocked("B03 unregprod")
         raise SystemExit(43)
-    status, _b, _t, _e = push("eosio", "unregprod", "eosio",
+    before_unreg = info()
+    initial_version = schedule_version(int(before_unreg["head_block_num"]))
+    status, _b, unreg_txid, _e = push("eosio", "unregprod", "eosio",
                               struct.pack("<Q", name("eosio")), eosio_key)
     if status != 200:
         fail(f"B03: unregprod returned HTTP {status}")
+    wait_included(unreg_txid, "B03 unregprod")
     print("post-cut liveness: B03 unregprod pushed; waiting past the next "
           "60 s election boundary")
     time.sleep(75)
     boundary_head = int(info()["head_block_num"])
-    time.sleep(120)
+    schedule_versions = [v for v in (initial_version,
+                                      schedule_version(boundary_head))
+                         if v is not None]
+    observation_start = time.monotonic()
+    while time.monotonic() - observation_start < 120:
+        time.sleep(min(10, max(0, 120 - (time.monotonic() - observation_start))))
+        current_head = int(info()["head_block_num"])
+        version = schedule_version(current_head)
+        if version is not None and (not schedule_versions or
+                                    schedule_versions[-1] != version):
+            schedule_versions.append(version)
     after_head = int(info()["head_block_num"])
     election = {"blocks_in_2min_after_boundary": after_head - boundary_head,
+                "schedule_versions": schedule_versions,
                 "warn_refused_promotion": False,
                 "still_producing": after_head > boundary_head}
     write_evidence("election.json", election)

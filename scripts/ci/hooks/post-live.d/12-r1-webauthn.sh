@@ -104,12 +104,30 @@ def transfer_packed(sender, permission, memo):
 
 
 def submit(packed, signature):
+    txid = hashlib.sha256(packed).hexdigest()
     status, body = post("/v1/chain/push_transaction", {
         "signatures": [signature],
         "packed_context_free_data": "",
         "packed_trx": packed.hex(),
     })
-    return {"http_status": status, "body": body}
+    return {"http_status": status, "body": body, "txid": txid,
+            "expiration_ms": int(time.time() + 1800) * 1000}
+
+
+def wait_included(entry, label):
+    if entry["http_status"] != 200 or entry["body"].get("transaction_id") != entry["txid"]:
+        fail(f"{label}: admission did not return its transaction id")
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        status, body = post("/v1/chain/get_transaction_status", {"id": entry["txid"]})
+        state = body.get("status") if status == 200 else None
+        if state == "included":
+            entry["transaction_status"] = state
+            return
+        if state in ("execution_failed", "expired"):
+            fail(f"{label}: transaction ended {state}: {body.get('error')}")
+        time.sleep(1)
+    fail(f"{label}: transaction did not become included")
 
 
 def tx_digest(packed):
@@ -122,11 +140,13 @@ results = {}
 packed = transfer_packed(spec["r1_account"], spec["r1_permission"], "a11 r1")
 digest = tx_digest(packed)
 results["r1-accept"] = submit(packed, signer.sig_r1_string(signer.sign_prehash(r1_scalar, digest)))
+wait_included(results["r1-accept"], "R1 acceptance")
 
 packed = transfer_packed(spec["wa_account"], spec["wa_permission"], "a11 wa")
 digest = tx_digest(packed)
 results["wa-accept"] = submit(
     packed, signer.webauthn_assertion(wa_scalar, digest, spec["wa_rpid"]))
+wait_included(results["wa-accept"], "WebAuthn acceptance")
 
 # Negative: a P-256 key that was never granted the permission.
 packed = transfer_packed(spec["r1_account"], spec["r1_permission"], "a11 r1 other")
@@ -157,8 +177,18 @@ results["neg-wa-origin"] = submit(packed, signer.webauthn_assertion(
     wa_scalar, digest, "evil.invalid"))
 
 pathlib.Path(out_path).write_text(json.dumps(results, indent=2) + "\n")
+pathlib.Path(out_path + ".ledger.json").write_text(json.dumps([
+    {"txid": results[case]["txid"], "http_status": results[case]["http_status"],
+     "expiration_ms": results[case]["expiration_ms"]}
+    for case in ("r1-accept", "wa-accept")
+], indent=2) + "\n")
 print("r1-webauthn: submitted 2 acceptance and 4 negative cases")
 PYEOF
+
+python3 -I "$repo/scripts/ci/ledger-crosscheck.py" \
+    --url "$PULSEVM_V1_URL" --input "$results.ledger.json" \
+    --output "$results.inclusion.json" --block-scan-from "${H:?missing cut height}" \
+    --require-all-included
 
 if ! python3 -I "$judge" results "$results" >"$evidence.verdict.json"; then
     echo "r1-webauthn: response records for diagnosis:"

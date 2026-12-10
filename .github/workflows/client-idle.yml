@@ -11,8 +11,7 @@ name: Client idle and status ageing
 #                 >=10,000 later ones are tracked, then `unknown`, and
 #                 `unknown` after a node restart (status-ageing-drive.sh).
 # Both are slow and timing-shaped, so they run nightly, on dispatch, and on
-# a pull request carrying the `run-clients` label when the client code
-# changes; the cheap self-test (every judge red on canned regressions,
+# every pull request touching the client code; the cheap self-test (every judge red on canned regressions,
 # lockfile install, npm audit) also runs on those pull requests. No cache
 # entries beyond the shared release rust-cache the other workflows use.
 
@@ -53,7 +52,7 @@ jobs:
       - name: Decide which legs run
         id: scope
         env:
-          HEAVY: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'run-clients')) }}
+          HEAVY: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request' }}
         run: |
           echo "idle and status-ageing legs: $HEAVY"
           echo "heavy=$HEAVY" >> "$GITHUB_OUTPUT"

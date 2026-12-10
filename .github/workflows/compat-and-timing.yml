@@ -26,17 +26,15 @@ name: Compatibility and timing
 # Every verdict is shown to fail on canned regressions first (self-test job),
 # so a broken judge cannot call a real run a pass.
 #
-# When it runs (mirrors scale-faults.yml's `run-scale`):
-#   push, pull_request  self-test, build, previous-build and upgrade only, when
-#                       the paths below change. heartbeat, sidecar and expiry
-#                       (and the heartbeat table) are skipped.
-#   schedule            nightly, every job
-#   workflow_dispatch   every job
-#   pull_request label   `run-compat`: every job, on that pull request
-# The upgrade check is the one a pull request can break most directly (a data
-# dir from the previous build must start on the new one); heartbeat timing, the
-# sidecar damage matrix and the expiry race are slower, timing-dependent
-# behaviour that the nightly run and the label cover.
+# When it runs:
+#   push to main, pull_request   all jobs when the paths below change,
+#                                including heartbeat, sidecar, expiry and
+#                                kill-9 recovery (these are intentionally
+#                                heavier than their self-test legs).
+#   schedule                     nightly, every job
+#   workflow_dispatch            every job
+# The separate powercut.yml cut-point replay remains dispatch-only because
+# hosted runners do not provide dm-log-writes or LazyFS.
 #
 # Not covered: replaying recorded block-device writes to every flush mark
 # (needs dm-log-writes or LazyFS on the runner; the powercut leg is the
@@ -118,7 +116,7 @@ jobs:
       - name: Decide which legs run
         id: scope
         env:
-          HEAVY: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'run-compat')) }}
+          HEAVY: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request' }}
         run: |
           echo "heartbeat, sidecar, expiry: $HEAVY"
           echo "heavy=$HEAVY" >> "$GITHUB_OUTPUT"
