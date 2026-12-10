@@ -1320,14 +1320,20 @@ PYEOF
         m_exp="$(($(date +%s) + 1800))"
         m_ref="$((m_head & 0xffff))"
         : >"$WORK_DIR/memo-txids"
-        local i mname
+        local i mname memo_pid
+        local -a memo_pids=()
         i=0
         for mname in $memo_names; do
             i="$((i + 1))"
             (txid="$(leap_send "$("$PROBE_BIN" newaccount-ram "$m_chain" "$halt_key" "$m_ref" "$m_prefix" "$m_exp" "$mname")")" \
                 && echo "$i $mname $txid" >>"$WORK_DIR/memo-txids") &
+            memo_pids+=("$!")
         done
-        wait
+        # Do not use bare `wait`: the fixture B05 worker is also our child and
+        # must remain waitable until its H inclusion result is joined below.
+        for memo_pid in "${memo_pids[@]}"; do
+            wait "$memo_pid" || fail "memo transaction worker failed"
+        done
         # 64 hex nibbles at 10 per name: always exactly 7 memo accounts.
         # NOTE: wc pads its count with spaces, so compare numerically.
         [[ "$(wc -l <"$WORK_DIR/memo-txids" | tr -d ' ')" == 7 ]] || fail "memo submission lost transactions"
