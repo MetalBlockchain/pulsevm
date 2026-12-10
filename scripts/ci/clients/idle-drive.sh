@@ -37,10 +37,12 @@ node "$DIR/required-keys.mjs" --url "$v1_url" --account eosio --out "$ev/require
 
 say "warming the 60 s chain to block 8 so blocksBehind:3 has a valid TAPOS block"
 node "$DIR/idle-capture.mjs" --warmup --url "$v1_url" --account eosio
+say "capturing the head time clients will cache before the idle gap"
+node "$DIR/idle-capture.mjs" --head-snapshot --url "$v1_url" --account eosio --out "$ev/idle-head.json"
 
 say "idling 70 s at the 60000 ms heartbeat"
 sleep 70
-node "$DIR/idle-capture.mjs" --url "$v1_url" --account eosio --out "$ev/idle-outcomes.json"
+node "$DIR/idle-capture.mjs" --url "$v1_url" --account eosio --head-json "$ev/idle-head.json" --out "$ev/idle-outcomes.json"
 
 say "C22 after 300 s idle: no traffic, then get_required_keys again"
 sleep 300

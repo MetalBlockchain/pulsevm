@@ -33,13 +33,13 @@
 # one network carries the whole matrix.
 #
 # Additions (matrix D06/D20/D21, PKG-6 remainders):
-#   wal-torn-<n> the arena WAL (arena_wal.bin) cut short after a kill -9 ->
-#                the torn tail is discarded at open (pulsevm_arena scan_wal),
-#                the node starts, rejoins and logs no refusal. The live cut is
-#                capped at one quarter of the current WAL and reports its
-#                actual byte count; the helper self-test separately covers
-#                exact 256 KiB / 1 MiB / 4 MiB truncations, as measured in
-#                a552 §6.
+#   wal-torn-<n> after a kill -9, append a deliberately incomplete WAL record
+#                claiming 256 KiB / 1 MiB / 4 MiB, with 90% of its payload.
+#                The valid WAL prefix must survive, the incomplete record is
+#                discarded at open (pulsevm_arena scan_wal), and the node
+#                starts and rejoins. This mirrors the arena's any-size torn
+#                record regression, without deleting previously committed WAL
+#                frames.
 #   summary-damaged  a damaged, never-requested summary planted in a
 #                provider's summary store -> deleted at open with a
 #                "deleted state summary" line (quarantined out of the store,
@@ -62,19 +62,26 @@ CHECK_NAME=sidecar
 # shellcheck source=scripts/ci/lib/compat-cluster.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib/compat-cluster.sh"
 
-# Cut the last $2 bytes off file $1 (a torn WAL tail). Refuses to cut away
-# more than half the file: a "torn record" that eats the checkpoint-era
-# frames would test data loss, not recovery.
-torn_wal() { # file bytes
+# Append one realistic torn WAL record without removing any prior committed
+# record. The length claims the requested payload size; 90% of a stream of
+# plausible u64 row lengths follows, but the payload and digest are incomplete.
+append_torn_wal() { # file claimed-payload-bytes
     python3 -c '
 import os, sys
-path, cut = sys.argv[1], int(sys.argv[2])
-size = os.path.getsize(path)
-if cut >= size or cut * 2 > size:
-    sys.exit(f"refusing to tear {cut} of {size} bytes: the WAL is too small for this case")
-with open(path, "r+b") as f:
-    f.truncate(size - cut)
-print(f"tore the last {cut} bytes of {path} ({size} -> {size - cut})")' "$1" "$2"
+path, claimed = sys.argv[1], int(sys.argv[2])
+partial = (claimed * 9) // 10
+word = 7
+with open(path, "ab") as f:
+    f.write(claimed.to_bytes(8, "little"))
+    remaining = partial
+    while remaining >= 8:
+        word = 16 + (word * 6364136223846793005 + 1 >> 33) % 40000
+        f.write(word.to_bytes(8, "little"))
+        remaining -= 8
+    if remaining:
+        f.write(bytes([0xA5]) * remaining)
+print(f"appended incomplete WAL record: claimed {claimed} payload bytes, wrote {partial} of them")
+' "$1" "$2"
 }
 # Flip every byte in [offset, offset+len) of file $1 (a damaged snapshot chunk).
 damage_range() { # file offset len
@@ -119,19 +126,24 @@ open(sys.argv[1], "wb").write(out)' "$tmp/s"
     judge sidecar-damage "$tmp/s" torn >/dev/null
     if judge sidecar-damage "$tmp/s" torn >/dev/null 2>&1; then echo "self-test FAIL: damaged twice" >&2; exit 1; fi
     echo "self-test ok: a sidecar that is not clean is not damaged again"
-    # D06 torn-WAL helper: exact tear sizes, and a WAL too small is refused.
+    # D06 torn-WAL helper: each appended partial record preserves the file's
+    # prior bytes and claims exactly the requested payload size.
     python3 -c 'import sys; open(sys.argv[1], "wb").write(b"w" * (9 * 1024 * 1024))' "$tmp/wal"
     for spec in "256k 262144" "1m 1048576" "4m 4194304"; do
         read -r label bytes <<<"$spec"
         cp "$tmp/wal" "$tmp/w"
-        torn_wal "$tmp/w" "$bytes" >/dev/null
-        got="$(python3 -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$tmp/w")"
-        [[ "$got" == $((9 * 1024 * 1024 - bytes)) ]] || { echo "self-test FAIL: wal-torn-$label left $got bytes" >&2; exit 1; }
-        echo "self-test ok: wal-torn-$label tears exactly $bytes bytes"
+        append_torn_wal "$tmp/w" "$bytes" >/dev/null
+        python3 -c '
+import sys
+path, original, claimed = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+data = open(path, "rb").read()
+assert len(data) == original + 8 + (claimed * 9) // 10, len(data)
+assert data[:original] == b"w" * original
+assert int.from_bytes(data[original:original + 8], "little") == claimed
+' "$tmp/w" "$((9 * 1024 * 1024))" "$bytes" \
+            || { echo "self-test FAIL: wal-torn-$label did not append the requested incomplete frame" >&2; exit 1; }
+        echo "self-test ok: wal-torn-$label appends a $bytes-byte incomplete record without touching the WAL prefix"
     done
-    python3 -c 'import sys; open(sys.argv[1], "wb").write(b"w" * 1000)' "$tmp/small"
-    if torn_wal "$tmp/small" 262144 >/dev/null 2>&1; then echo "self-test FAIL: tearing most of a tiny WAL was allowed" >&2; exit 1; fi
-    echo "self-test ok: a WAL too small for the tear is refused, not silently shrunk"
     # D21 chunk-damage helper: only the named range changes.
     python3 -c 'import sys; open(sys.argv[1], "wb").write(bytes(range(256)) * 64)' "$tmp/chunk"
     cp "$tmp/chunk" "$tmp/chunk.good"
@@ -245,24 +257,15 @@ run_case() {
 
 wal_file_of() { find "$NETDIR/node$1" -name arena_wal.bin -print 2>/dev/null | head -1; }
 summaries_dir_of() { find "$NETDIR/node$1" -type d -name summaries -print 2>/dev/null | head -1; }
-run_wal_case() { # bytes label
-    local requested="$1" label="$2" wal before=() r j size bytes
+run_wal_case() { # claimed payload bytes label
+    local bytes="$1" label="$2" wal before=() r j
     say "---- case wal-torn-$label (D06)"
     wait_node_serving "$VICTIM" 180 || fail "wal-torn-$label: node$VICTIM was not serving before the kill"
     for r in "${REFUSALS[@]}"; do before+=("$(node_log_count "$VICTIM" "$r")"); done
     node_kill9 "$VICTIM"
     wal="$(wal_file_of "$VICTIM")"
     [[ -n "$wal" && -f "$wal" ]] || fail "wal-torn-$label: no arena_wal.bin under node$VICTIM after a kill -9: there is no WAL to tear"
-    # A live compat fixture often has only tens of KiB in its WAL. Keep the
-    # exact 256 KiB/1 MiB/4 MiB cases in the helper self-test, but scale the
-    # real tail cut to at most one quarter of this WAL so the recovery path is
-    # exercised without deleting the checkpoint-era prefix. Report the actual
-    # byte count; this live leg does not claim the larger synthetic sizes.
-    size="$(python3 -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$wal")"
-    bytes=$((requested < size / 4 ? requested : size / 4))
-    (( bytes >= 1024 )) || fail "wal-torn-$label: WAL is only $size bytes; cannot make a meaningful >=1 KiB tail cut"
-    say "wal-torn-$label: scaling requested $requested-byte cut to $bytes bytes for $size-byte WAL"
-    torn_wal "$wal" "$bytes" || fail "wal-torn-$label: the WAL is too small to tear $bytes bytes (grow history first)"
+    append_torn_wal "$wal" "$bytes" || fail "wal-torn-$label: could not append an incomplete WAL record"
     node_start "$VICTIM"
     wait_node_serving "$VICTIM" 300 || { explain_node "$VICTIM"; fail "wal-torn-$label: node$VICTIM refused a WAL torn by $bytes bytes"; }
     wait_caught_up "$VICTIM" 300
@@ -271,7 +274,7 @@ run_wal_case() { # bytes label
         [[ "$(node_log_count "$VICTIM" "$r")" -le "${before[$j]}" ]] || { explain_node "$VICTIM"; fail "wal-torn-$label: node$VICTIM logged '$r'"; }
         j=$((j + 1))
     done
-    say "wal-torn-$label: ok (discarded $bytes-byte torn tail, rejoined at head $(node_head "$VICTIM"))"
+    say "wal-torn-$label: ok (discarded incomplete $bytes-byte record, kept the valid WAL prefix, rejoined at head $(node_head "$VICTIM"))"
 }
 
 run_summary_damaged() {

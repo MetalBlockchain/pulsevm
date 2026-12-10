@@ -12,7 +12,7 @@
 // Test: node idle-capture.mjs --self-test   (outcome classification only)
 import { createRequire } from 'node:module';
 import { randomInt } from 'node:crypto';
-import { writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 
 export function classifyOutcome(errorText) {
   if (!errorText) return 'included';
@@ -73,6 +73,18 @@ const signatureProvider = new JsSignatureProvider([wif]);
 const api = new Api({ rpc, signatureProvider, textEncoder: new TextEncoder(), textDecoder: new TextDecoder() });
 api.cachedAbis.set('eosio', { rawAbi: api.jsonToRawAbi(NEWACCOUNT_ABI), abi: NEWACCOUNT_ABI });
 const [availableKey] = await signatureProvider.getAvailableKeys();
+if (args.includes('--head-snapshot')) {
+  const info = await rpc.get_info();
+  await writeFile(out, `${JSON.stringify({
+    head_block_num: info.head_block_num,
+    head_block_id: info.head_block_id,
+    head_block_time: info.head_block_time,
+  }, null, 2)}\n`, { mode: 0o600 });
+  console.log(`idle head snapshot captured at block ${info.head_block_num}`);
+  process.exit(0);
+}
+const staleHeadPath = opt('head-json', '');
+const staleHead = staleHeadPath ? JSON.parse(await readFile(staleHeadPath, 'utf8')) : null;
 const freshName = () => `ic${Array.from({ length: 10 }, () => 'abcdefghijklmnopqrstuvwxyz12345'[randomInt(31)]).join('')}`;
 const actions = () => {
   const auth = { threshold: 1, keys: [{ key: availableKey, weight: 1 }], accounts: [], waits: [] };
@@ -168,7 +180,9 @@ try {
     return r.transaction_id;
   });
   outcomes.head_plus_30s = await attempt('head_plus_30s', async () => {
-    const info = await rpc.get_info();
+    // This transaction models a client which cached head time before the idle
+    // gap, then tried to use a 30 s expiry against that stale head afterwards.
+    const info = staleHead || await rpc.get_info();
     return manualPush(info.head_block_num, info.head_block_id, plusSeconds(info.head_block_time, 30));
   });
   outcomes.lib_anchored = await attempt('lib_anchored', async () => {
