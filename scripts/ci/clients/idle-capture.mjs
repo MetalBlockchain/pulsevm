@@ -130,7 +130,7 @@ async function manualPush(refBlockNum, refBlockId, expiration) {
     transaction_extensions: [],
   });
   const key = antelope.PrivateKey.from(wif);
-  const signature = key.sign(tx.signingDigest(info.chain_id));
+  const signature = key.signDigest(tx.signingDigest(info.chain_id));
   const client = new antelope.APIClient({ url: base });
   const signed = antelope.SignedTransaction.from({ ...tx, signatures: [signature] });
   const pushed = await client.v1.chain.push_transaction(signed);
