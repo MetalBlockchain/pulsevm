@@ -192,7 +192,6 @@ else
 fi
 say "node$VICTIM re-tracks subnet $SUBNET_ID with no stake; runner restarting it $BEHIND_BLOCKS+ blocks behind"
 head_sampler_start "$TRACE" "${survivors[@]}"
-sample_started=$SECONDS
 "$RUNNER_BIN" control restart-node "node$VICTIM" --endpoint="$(runner_endpoint)" \
     "$restart_node_flag" "$METALGO_BIN" --plugin-dir "$WORK/plugins" \
     --whitelisted-subnets "$SUBNET_ID" --request-timeout=3m \
@@ -215,8 +214,13 @@ say "the removed node completed a snapshot state sync; holding the survivor trac
 # recovery. A very short successful sync still contributes to a complete
 # window; stopping at the first caught-up RPC would make the no-stall result
 # inconclusive by construction.
-sample_elapsed=$((SECONDS - sample_started))
-if (( sample_elapsed < 11 )); then sleep $((11 - sample_elapsed)); fi
+while [[ ! -s "$TRACE" ]]; do sleep 0.1; done
+sample_first_ms="$(awk 'NR == 1 {print $1}' "$TRACE")"
+while :; do
+    sample_last_ms="$(tail -1 "$TRACE" | awk '{print $1}')"
+    (( sample_last_ms - sample_first_ms >= 10000 )) && break
+    sleep 0.2
+done
 head_sampler_stop "$TRACE"
 tx_load_stop
 say "the removed node caught up; survivor windows from $TRACE:"
