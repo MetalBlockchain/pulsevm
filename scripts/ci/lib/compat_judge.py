@@ -353,11 +353,15 @@ def judge_status_sequence_sync(expiration_ms, samples):
 
     A syncing node may return 503 while bootstrapping, then `unknown` after
     installing a snapshot because it intentionally forgets admissions from
-    blocks it skipped. For this path, count the case as exercised only when a
-    pre-expiry inclusion is first observed after expiration and the node gave
-    an inconclusive (`unknown` or still-pooled `admitted`) answer after
-    expiration before that inclusion. An `expired` -> `included` sequence is
-    always a failure, as in the ordinary status judge.
+    blocks it skipped. Here `error` means the target RPC did not answer during
+    bootstrap; the shell harness must separately prove that the target applied
+    a snapshot before invoking this judge. Count the case as exercised only
+    when a pre-expiry inclusion is first observed after expiration and the
+    target either answered inconclusively (`unknown`/`admitted`) or was
+    unavailable (`error`) after expiration before that inclusion. An
+    `expired` -> `included` sequence is always a failure, as in the ordinary
+    status judge. This does not claim an `unknown` answer was observable while
+    the target's RPC was unavailable.
     """
     failures, _, notes = judge_status_sequence(expiration_ms, samples)
     if failures:
@@ -373,7 +377,7 @@ def judge_status_sequence_sync(expiration_ms, samples):
     if inc_wall <= expiration_ms:
         return failures, False, notes + ["the inclusion was observed before expiration passed"]
     waited = any(
-        status in ("unknown", "admitted") and expiration_ms < wall < inc_wall
+        status in ("unknown", "admitted", "error") and expiration_ms < wall < inc_wall
         for wall, status, _, _ in samples
     )
     if not waited:
@@ -726,6 +730,10 @@ def self_test():
            (115_000, "included", 7, 95_000)]
     f, ex, _ = judge_status_sequence_sync(E, seq)
     check("syncing node stays inconclusive after E, then sees a pre-E inclusion", not f and ex)
+    seq = [(90_000, "error", None, None), (101_000, "error", None, None),
+           (115_000, "included", 7, 95_000)]
+    f, ex, _ = judge_status_sequence_sync(E, seq)
+    check("syncing RPC unavailable after E, then sees a pre-E inclusion", not f and ex)
     seq = [(90_000, "error", None, None), (101_000, "expired", None, None),
            (115_000, "included", 7, 95_000)]
     f, ex, _ = judge_status_sequence_sync(E, seq)

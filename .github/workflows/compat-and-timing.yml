@@ -504,9 +504,14 @@ jobs:
           PULSEVM_PROBE_BIN: ${{ runner.temp }}/bin/make_probe_tx
           COMPAT_WORK_DIR: ${{ runner.temp }}/work-syncing
           EXPIRY_VARIANT: syncing
-          # Keep expiry just beyond the peers' block inclusion delay but
-          # within the target's observed state-sync RPC catch-up window.
-          EXPIRY_LEAD_SECS: '4'
+          # Exercise the actual snapshot-install path in a short compat chain;
+          # 120 blocks is below the production 1024-block threshold.
+          PULSEVM_STATE_SUMMARY_INTERVAL: '16'
+          PULSEVM_STATE_SUMMARY_MIN_AGE: '2'
+          PULSEVM_STATE_SYNC_MIN_BLOCKS_BEHIND: '64'
+          # Allow peers to commit the transaction before expiry; the syncing
+          # target's API remains unavailable while it installs the snapshot.
+          EXPIRY_LEAD_SECS: '30'
         run: |
           set -o pipefail
           scripts/ci/expired-never-included.sh 2>&1 | tee "$RUNNER_TEMP/expiry-syncing.log"

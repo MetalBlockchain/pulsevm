@@ -34,7 +34,9 @@
 # run EXPIRY_SYNC_BEHIND_BLOCKS (default 120) ahead under load, a short-
 # expiry transaction is submitted to a peer (never to the target), and the
 # target is restarted so it catches up through the blocks that decide the
-# transaction's fate. The target's getTransactionStatus is polled from
+# transaction's fate. The C15 workflow lowers the summary interval and
+# state-sync threshold so this short chain actually takes the snapshot path.
+# The target's getTransactionStatus is polled from
 # before its restart (errors while down are recorded as `error`; the judge
 # ignores them). Since the syncing RPC can be unavailable until the block is
 # replayed, this variant counts `unknown` or `admitted` after wall-clock
@@ -181,6 +183,10 @@ attempt_syncing() { # n -> 0 exercised, 3 not exercised; exits on failure
     url="$saved_url"
     tx_load_stop
     cp "$timeline" "$WORK/evidence/"
+    if ! node_logs "$target" | grep -q 'state sync applied at height'; then
+        fail "syncing attempt $a: target node$target did not apply a state snapshot; C15 was not exercised"
+    fi
+    say "syncing attempt $a: target node$target applied a state snapshot"
     awk -v e="$exp_ms" '$2 " " $3 != last {printf "  %+8.1f s  %s%s\n", ($1 - e) / 1000, $2, ($3 == "-" ? "" : " in block " $3); last = $2 " " $3}' "$timeline"
     judge status-sequence-sync "$exp_ms" "$timeline" || rc=$?
     case "$rc" in
