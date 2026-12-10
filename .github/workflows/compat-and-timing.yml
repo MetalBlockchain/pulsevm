@@ -504,6 +504,9 @@ jobs:
           PULSEVM_PROBE_BIN: ${{ runner.temp }}/bin/make_probe_tx
           COMPAT_WORK_DIR: ${{ runner.temp }}/work-syncing
           EXPIRY_VARIANT: syncing
+          # Keep expiry just beyond the peers' block inclusion delay but
+          # within the target's observed state-sync RPC catch-up window.
+          EXPIRY_LEAD_SECS: '4'
         run: |
           set -o pipefail
           scripts/ci/expired-never-included.sh 2>&1 | tee "$RUNNER_TEMP/expiry-syncing.log"

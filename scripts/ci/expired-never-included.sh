@@ -36,9 +36,10 @@
 # target is restarted so it catches up through the blocks that decide the
 # transaction's fate. The target's getTransactionStatus is polled from
 # before its restart (errors while down are recorded as `error`; the judge
-# ignores them) until the status is final. The same judge rule applies: the
-# sequence must never go expired -> included, on the syncing node either
-# (#129: the store-level gap this variant exists to catch).
+# ignores them). Since the syncing RPC can be unavailable until the block is
+# replayed, this variant counts `unknown` or `admitted` after wall-clock
+# expiration as inconclusive, provided a pre-expiry inclusion is first seen
+# after expiration. It still rejects any `expired` -> `included` sequence.
 #
 # Usage: scripts/ci/expired-never-included.sh | --self-test
 #   EXPIRY_VARIANT=slowblock (default) | syncing
@@ -59,13 +60,13 @@ if [[ "${1:-}" == "--self-test" ]]; then
     echo "self-test ok: an attempt that never built the slow block is inconclusive, not a pass"
     # C15 syncing-target sequences: the target is unreachable, then syncs.
     printf '90000 error - -\n101000 expired - -\n115000 included 7 95000\n' >"$tmp/syncbad"
-    if judge status-sequence 100000 "$tmp/syncbad" >/dev/null 2>&1; then echo "self-test FAIL: syncing target expired->included passed" >&2; exit 1; fi
+    if judge status-sequence-sync 100000 "$tmp/syncbad" >/dev/null 2>&1; then echo "self-test FAIL: syncing target expired->included passed" >&2; exit 1; fi
     echo "self-test ok: a syncing target that says expired then included fails"
-    printf '90000 error - -\n101000 admitted - -\n115000 included 7 95000\n120000 included 7 95000\n' >"$tmp/syncgood"
-    judge status-sequence 100000 "$tmp/syncgood" >/dev/null || { echo "self-test FAIL: a clean syncing-target sequence did not pass" >&2; exit 1; }
-    echo "self-test ok: a syncing target that never says expired first passes and is exercised"
+    printf '90000 error - -\n101000 unknown - -\n115000 included 7 95000\n120000 included 7 95000\n' >"$tmp/syncgood"
+    judge status-sequence-sync 100000 "$tmp/syncgood" >/dev/null || { echo "self-test FAIL: a clean syncing-target sequence did not pass" >&2; exit 1; }
+    echo "self-test ok: a syncing target that stays unknown after expiration then sees a pre-expiry inclusion passes and is exercised"
     printf '90000 error - -\n130000 expired - -\n' >"$tmp/syncnothing"
-    rc=0; judge status-sequence 100000 "$tmp/syncnothing" >/dev/null 2>&1 || rc=$?
+    rc=0; judge status-sequence-sync 100000 "$tmp/syncnothing" >/dev/null 2>&1 || rc=$?
     [[ "$rc" == 3 ]] || { echo "self-test FAIL: a syncing attempt with no inclusion was not inconclusive (rc $rc)" >&2; exit 1; }
     echo "self-test ok: a syncing attempt that never included the tx is inconclusive, not a pass"
     echo "self-test passed"
@@ -145,8 +146,8 @@ attempt() { # n -> 0 exercised, 3 not exercised; exits on failure
 # C15 syncing-target attempt: like attempt(), but the judged node learns of
 # the transaction by gossip while it catches up from far behind. Polls the
 # target from before its restart; `error` rows while it is down are honest
-# (the judge ignores them, and its `exercised` rule still demands an
-# admitted poll past the expiration before an inclusion stamped before it).
+# (the judge ignores them). The syncing-specific judge requires an
+# inconclusive poll after expiration before the late-observed inclusion.
 attempt_syncing() { # n -> 0 exercised, 3 not exercised; exits on failure
     local a="$1" target="${EXPIRY_TARGET_NODE:-5}" behind="${EXPIRY_SYNC_BEHIND_BLOCKS:-120}"
     local tx exp_s exp_ms timeline="$WORK/expiry-syncing-attempt-$1.txt" rc=0 now end_at peer_url target_url stopped_head
@@ -181,7 +182,7 @@ attempt_syncing() { # n -> 0 exercised, 3 not exercised; exits on failure
     tx_load_stop
     cp "$timeline" "$WORK/evidence/"
     awk -v e="$exp_ms" '$2 " " $3 != last {printf "  %+8.1f s  %s%s\n", ($1 - e) / 1000, $2, ($3 == "-" ? "" : " in block " $3); last = $2 " " $3}' "$timeline"
-    judge status-sequence "$exp_ms" "$timeline" || rc=$?
+    judge status-sequence-sync "$exp_ms" "$timeline" || rc=$?
     case "$rc" in
         0) return 0 ;;
         3) return 3 ;;

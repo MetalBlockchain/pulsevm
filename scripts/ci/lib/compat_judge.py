@@ -20,6 +20,8 @@ Subcommands (all read files the shell wrote; exit 0 = pass, 1 = fail,
   heartbeat-table ROW_JSON...   the table Paul's report used
   status-sequence EXPIRATION_MS FILE
                                 FILE: "wall_ms status block_num block_ts_ms"
+  status-sequence-sync EXPIRATION_MS FILE
+                                state-sync path: unknown/admitted is inconclusive
   stall FILE WINDOW_S MIN_BLOCKS GRACE_S
                                 FILE: "t_ms head head ..." (0 = no answer)
   sidecar-inspect FILE          JSON description of a checksum sidecar
@@ -344,6 +346,41 @@ def judge_status_sequence(expiration_ms, samples):
         else:
             exercised = True
     return failures, exercised, notes
+
+
+def judge_status_sequence_sync(expiration_ms, samples):
+    """Judge a transaction crossing the state-sync boundary.
+
+    A syncing node may return 503 while bootstrapping, then `unknown` after
+    installing a snapshot because it intentionally forgets admissions from
+    blocks it skipped. For this path, count the case as exercised only when a
+    pre-expiry inclusion is first observed after expiration and the node gave
+    an inconclusive (`unknown` or still-pooled `admitted`) answer after
+    expiration before that inclusion. An `expired` -> `included` sequence is
+    always a failure, as in the ordinary status judge.
+    """
+    failures, _, notes = judge_status_sequence(expiration_ms, samples)
+    if failures:
+        return failures, False, notes
+    included = next((sample for sample in samples if sample[1] == "included"), None)
+    if included is None:
+        return failures, False, notes + ["never included: no state-sync inclusion was observed"]
+    inc_wall, _, inc_block, inc_ts = included
+    if inc_ts is None:
+        return failures, False, notes + [f"block {inc_block}'s timestamp was not read"]
+    if inc_ts > expiration_ms:
+        return failures, False, notes + [f"block {inc_block} was not stamped before expiration"]
+    if inc_wall <= expiration_ms:
+        return failures, False, notes + ["the inclusion was observed before expiration passed"]
+    waited = any(
+        status in ("unknown", "admitted") and expiration_ms < wall < inc_wall
+        for wall, status, _, _ in samples
+    )
+    if not waited:
+        return failures, False, notes + ["no inconclusive status was observed between expiration and inclusion"]
+    return failures, True, notes + [
+        "syncing node stayed inconclusive after wall-clock expiration until it observed the pre-expiry inclusion"
+    ]
 
 
 # ---------------------------------------------------------------- stall
@@ -685,6 +722,14 @@ def self_test():
     seq = [(90_000, "admitted", None, None), (110_000, "included", 7, 105_000)]
     f, _, _ = judge_status_sequence(E, seq)
     check("included in a block stamped after E fails (validation let it through)", bool(f))
+    seq = [(90_000, "error", None, None), (101_000, "unknown", None, None),
+           (115_000, "included", 7, 95_000)]
+    f, ex, _ = judge_status_sequence_sync(E, seq)
+    check("syncing node stays inconclusive after E, then sees a pre-E inclusion", not f and ex)
+    seq = [(90_000, "error", None, None), (101_000, "expired", None, None),
+           (115_000, "included", 7, 95_000)]
+    f, ex, _ = judge_status_sequence_sync(E, seq)
+    check("syncing node expired then included still fails", bool(f) and not ex)
 
     # Stall windows: three survivors sampled each second.
     def samples(per_second):
@@ -853,6 +898,23 @@ def main(argv):
         if failures:
             return 1
         print("status-sequence: exercised" if exercised else "status-sequence: not exercised")
+        return 0 if exercised else 3
+    if cmd == "status-sequence-sync" and len(args) == 2:
+        expiration = int(args[0])
+        samples = []
+        for parts in read_rows(args[1]):
+            wall, status = int(parts[0]), parts[1]
+            block = int(parts[2]) if len(parts) > 2 and parts[2] != "-" else None
+            block_ts = int(parts[3]) if len(parts) > 3 and parts[3] != "-" else None
+            samples.append((wall, status, block, block_ts))
+        failures, exercised, notes = judge_status_sequence_sync(expiration, samples)
+        for n in notes:
+            print(f"status-sequence-sync: note: {n}")
+        for f in failures:
+            print(f"status-sequence-sync: {f}", file=sys.stderr)
+        if failures:
+            return 1
+        print("status-sequence-sync: exercised" if exercised else "status-sequence-sync: not exercised")
         return 0 if exercised else 3
     if cmd == "stall" and len(args) == 4:
         samples = [(int(p[0]), [int(x) for x in p[1:]]) for p in read_rows(args[0])]
