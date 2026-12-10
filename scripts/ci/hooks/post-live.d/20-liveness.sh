@@ -113,7 +113,7 @@ for index in range(count):
     if len(name) != 12:
         raise SystemExit(f"post-cut ledger: generated account name is not 12 characters: {name}")
     issue = subprocess.run(
-        [probe, "newaccount", chain, key, str(head & 0xFFFF), str(prefix), str(expiration), name],
+        [probe, "newaccount-ram", chain, key, str(head & 0xFFFF), str(prefix), str(expiration), name],
         check=True, capture_output=True, text=True,
     )
     params = json.loads(issue.stdout)["params"]
