@@ -18,9 +18,11 @@
 #   - 0 acknowledged transactions lost. "Acknowledged" is strict: the victim
 #     itself reported the transaction `included` in a block before the kill
 #     (a client was told it is in the chain). After recovery every one of
-#     them must still read `included` on a surviving peer AND on the victim.
-#     A merely-admitted mempool transaction is not counted either way: losing
-#     it across a kill is not data loss and keeping it proves nothing.
+#     them must still be present in the victim's recovered block at the
+#     acknowledged height and report `included` on a surviving peer. The
+#     victim's status cache is process-local and may read `unknown` after a
+#     restart; block history is the durable source of truth. A merely-admitted
+#     mempool transaction is not counted either way.
 #   - 0 refusals to start across all cuts (the node logs no damaged-store /
 #     could-not-initialize line and serves). Paul's bound is a count: 0.
 #   - The victim catches up to within 2 blocks of the best peer, at a head
@@ -70,12 +72,23 @@ if [[ "${1:-}" == "--self-test" ]]; then
     durability_judge powercut "$tmp/acked" "$tmp/after" 120000 >/dev/null \
         || { echo "self-test FAIL: a clean recovery did not pass through the shell path" >&2; exit 1; }
     echo "self-test ok: a clean recovery passes through the shell path"
-    # The regression this check exists for: recovery un-tells a client.
+    # A restart clears the in-memory status cache; persisted block history is
+    # the durability proof and must still satisfy the gate.
+    printf 'txaaa included unknown included\ntxbbb included unknown included\ncut 1 recovery_ms=8000 refusals=0 caught_up=1 head_before=110 head_after=125\n' >"$tmp/after"
+    durability_judge powercut "$tmp/acked" "$tmp/after" 120000 >/dev/null \
+        || { echo "self-test FAIL: cleared status cache masked durable block inclusion" >&2; exit 1; }
+    echo "self-test ok: a cleared status cache passes with recovered block proof"
+    # The regression this check exists for: recovery loses durable inclusion.
     printf 'txaaa included unknown\ntxbbb included included\ncut 1 recovery_ms=8000 refusals=0 caught_up=1 head_before=110 head_after=125\n' >"$tmp/after"
     if durability_judge powercut "$tmp/acked" "$tmp/after" 120000 >/dev/null 2>&1; then
-        echo "self-test FAIL: recovery that loses an acknowledged tx passed" >&2; exit 1
+        echo "self-test FAIL: recovery that loses a durable acknowledged tx passed" >&2; exit 1
     fi
     echo "self-test ok: recovery that loses an acknowledged tx fails through the shell path"
+    printf 'txaaa included unknown missing\ntxbbb included unknown included\ncut 1 recovery_ms=8000 refusals=0 caught_up=1 head_before=110 head_after=125\n' >"$tmp/after"
+    if durability_judge powercut "$tmp/acked" "$tmp/after" 120000 >/dev/null 2>&1; then
+        echo "self-test FAIL: a missing transaction from recovered block history passed" >&2; exit 1
+    fi
+    echo "self-test ok: a missing transaction from recovered block history fails"
     printf 'txaaa included included\ntxbbb included included\ncut 1 recovery_ms=8000 refusals=1 caught_up=1 head_before=110 head_after=125\n' >"$tmp/after"
     if durability_judge powercut "$tmp/acked" "$tmp/after" 120000 >/dev/null 2>&1; then
         echo "self-test FAIL: a refusal to start passed" >&2; exit 1
@@ -305,6 +318,16 @@ tx_status() { # node tx -> "status block_num"
     jq -r '"\(.result.status // "error") \(.result.block_num // "-")"' <<<"$out"
 }
 
+node_block_has_tx() { # node block tx -> true iff recovered block contains tx
+    local response
+    response="$(RPC_TIMEOUT=5 rpc "$(node_url "$1")" pulsevm.getBlock \
+        "{\"block_num_or_id\":\"$2\"}" 2>/dev/null)" || return 1
+    jq -e --arg tx "${3,,}" '
+        any(.result.transactions[]?;
+            ((.trx.id? // .trx? // "") | tostring | ascii_downcase) == $tx)
+    ' <<<"$response" >/dev/null
+}
+
 wait_included_on() { # node tx timeout-s -> echoes block num
     local deadline=$((SECONDS + $3)) st block
     while [[ $SECONDS -lt $deadline ]]; do
@@ -359,11 +382,15 @@ done
 tx_load_stop
 # Final statuses are read once every cut has recovered: a tx acknowledged in
 # cut 1 must survive cuts 2..N as well.
-while read -r tx _block; do
+while read -r tx block_num; do
     [[ -n "$tx" ]] || continue
     read -r peer_st _ <<<"$(tx_status "$PEER" "$tx")"
     read -r victim_st _ <<<"$(tx_status "$VICTIM" "$tx")"
-    echo "$tx $peer_st $victim_st" >>"$AFTER"
+    victim_block="missing"
+    if node_block_has_tx "$VICTIM" "$block_num" "$tx"; then
+        victim_block="included"
+    fi
+    echo "$tx $peer_st $victim_st $victim_block" >>"$AFTER"
 done <"$ACKED"
 cp "$ACKED" "$AFTER" "$WORK/evidence/"
 

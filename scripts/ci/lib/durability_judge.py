@@ -20,11 +20,15 @@ Subcommands (exit 0 = pass, 1 = fail, 3 = ran but proved nothing,
         victim itself reported `included` in that block before the kill.
         That is the acknowledgement: a client was told the transaction is in
         the chain, so recovery may never un-tell it.
-      AFTER_FILE: "tx_id peer_status victim_status" per line, read after the
-        victim restarted and caught up, plus one summary line per cut:
+      AFTER_FILE: "tx_id peer_status victim_status victim_block_status" per
+        line, read after the victim restarted and caught up. The transaction
+        status cache is process-local, so `unknown` is allowed after restart;
+        victim_block_status is derived from the recovered durable block at the
+        acknowledged height. Legacy three-field rows use victim_status as the
+        durable assertion. A summary line per cut is also required:
         "cut <n> recovery_ms=<ms> refusals=<n> caught_up=<0|1> head_before=<n> head_after=<n>"
-      Rules: every acknowledged tx is still `included` on a surviving peer
-        AND on the recovered victim (0 lost, exact: Paul's power-cut work,
+      Rules: every acknowledged tx is `included` on a surviving peer and is
+        still in the recovered victim's block history (0 lost, exact: Paul's power-cut work,
         matrix D10, is a refusal/loss count, never a rate); 0 refusals to
         start across all cuts (Paul: 0 of 230 cut points refused on pebbledb,
         99 of 155 on leveldb); every cut caught up with head_after >=
@@ -105,18 +109,20 @@ def judge_powercut(acked, after_rows, max_recovery_ms):
                 fields[k] = int(v)
             cuts.append((parts[1], fields))
         elif len(parts) == 3:
-            final[parts[0]] = (parts[1], parts[2])
+            final[parts[0]] = (parts[1], parts[2], parts[2])
+        elif len(parts) == 4:
+            final[parts[0]] = (parts[1], parts[2], parts[3])
         else:
             raise Usage(f"bad after-recovery row: {' '.join(parts)!r}")
 
     lost = []
     for tx, block in acked.items():
-        peer, victim = final.get(tx, ("missing", "missing"))
-        if peer != "included" or victim != "included":
+        peer, victim_status, victim_block = final.get(tx, ("missing", "missing", "missing"))
+        if peer != "included" or victim_block != "included":
             lost.append(
                 f"tx {tx} was included in block {block} before the kill but after "
-                f"recovery reads peer={peer} victim={victim}: an acknowledged "
-                "transaction was lost"
+                f"recovery reads peer={peer}, victim_status={victim_status}, "
+                f"victim_block={victim_block}: an acknowledged transaction was lost"
             )
     failures.extend(lost)
     notes.append(f"acknowledged transactions checked: {len(acked)}, lost: {len(lost)} (bound: exactly 0)")
@@ -333,6 +339,20 @@ def self_test():
     ]
     f, inc, _ = judge_powercut(acked, good, 120_000)
     check("powercut: acknowledged txs still included after a clean recovery passes", not f and not inc)
+    cache_cleared = [
+        ["txaaa", "included", "unknown", "included"],
+        ["txbbb", "included", "unknown", "included"],
+        *good[2:],
+    ]
+    f, inc, _ = judge_powercut(acked, cache_cleared, 120_000)
+    check("powercut: a cleared status cache passes when recovered blocks prove inclusion", not f and not inc)
+    block_missing = [
+        ["txaaa", "included", "unknown", "missing"],
+        ["txbbb", "included", "unknown", "included"],
+        *good[2:],
+    ]
+    f, _, _ = judge_powercut(acked, block_missing, 120_000)
+    check("powercut: a missing transaction from recovered block history fails", any("victim_block=missing" in x for x in f))
     lost = [["txaaa", "included", "unknown"], ["txbbb", "included", "included"]] + good[2:]
     f, _, _ = judge_powercut(acked, lost, 120_000)
     check("powercut: recovery that loses an acknowledged tx fails", any("acknowledged" in x for x in f))
