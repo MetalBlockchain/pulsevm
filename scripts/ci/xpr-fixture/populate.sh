@@ -506,7 +506,15 @@ delegate("bpa", "bpa", 0, 20 * UNIT, bpa_wif)
 bpb_wif = producer_rows[1][1]
 transfer("eosio", "bpb", 400_000_000 * UNIT, eosio_key)
 delegate("bpb", "bpb", 200_000_000 * UNIT, 200_000_000 * UNIT, bpb_wif)
-bpb_votes = sorted_producers
+# The pinned Proton system contract caps one voteproducer action at 20
+# producers (the standard EOSIO fixture's 30-vote allowance does not apply).
+# Every producer already receives ordinary voter weight above, so leave the
+# final row out of this concentrated stake vote instead of making population
+# fail after the schedule is otherwise fully seeded.
+MAX_PRODUCERS_PER_VOTE = 20
+bpb_votes = sorted_producers[:MAX_PRODUCERS_PER_VOTE]
+if len(bpb_votes) != MAX_PRODUCERS_PER_VOTE:
+    fail(f"fixture needs at least {MAX_PRODUCERS_PER_VOTE} producers for the concentrated vote")
 bpb_vote_data = (pack_name("bpb") + struct.pack("<Q", 0)
                  + varuint(len(bpb_votes))
                  + b"".join(pack_name(p) for p in bpb_votes))
