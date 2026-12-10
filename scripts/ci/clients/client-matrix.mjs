@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 // Client-visible /v1 matrix on the XPR-shaped fixture (matrix C08, C09, C29,
 // C30, C31). Every entry is an exact Paul/Leap expectation, not a shape check:
-// PulseVM admits pushes asynchronously, so the fixture captures their
-// terminal get_transaction_status results: overdraft must fail with
-// "overdrawn balance"; the three
-// linkauth/deleteauth refusals carry the exact #75 messages, pinned from the
+// PulseVM admits pushes asynchronously, so the fixture captures terminal
+// get_transaction_status results. Peer failure gossip carries transaction IDs
+// but not error text, so linkauth statuses must be execution_failed at every
+// validator and the exact #75 reason must appear in at least one API response.
+// Overdraft and deleteauth retain their exact terminal API
+// errors. The #75 messages are pinned from the
 // sources in this repo: "failed to retrieve permission: <name>" and "failed
 // to retrieve code for account: <name>"
 // (crates/pulsevm_core/src/chain/pulse_contract/pulse_contract.rs, linkauth)
@@ -29,15 +31,19 @@ export const CHECKS = {
     if (body.status !== 'execution_failed') throw new Error(`overdraft: terminal status ${body.status}, expected execution_failed`);
     if (!String(body.error || '').includes('overdrawn balance')) throw new Error('overdraft: execution error message "overdrawn balance" missing');
   },
-  linkauth_missing_permission({ status, body }) {
+  linkauth_missing_permission(response) {
+    const { status, body } = response;
     if (status !== 200 || body.status !== 'execution_failed') throw new Error('linkauth to a missing permission did not reach execution_failed');
-    if (!String(body.error || '').includes('failed to retrieve permission:')) {
+    if (!everyNodeFailed(response)) throw new Error('linkauth missing-permission status was not execution_failed on every validator');
+    if (!hasErrorEvidence(response, 'failed to retrieve permission:')) {
       throw new Error('linkauth refusal is not the exact #75 message "failed to retrieve permission: <name>"');
     }
   },
-  linkauth_missing_code({ status, body }) {
+  linkauth_missing_code(response) {
+    const { status, body } = response;
     if (status !== 200 || body.status !== 'execution_failed') throw new Error('linkauth to a missing code account did not reach execution_failed');
-    if (!String(body.error || '').includes('failed to retrieve code for account:')) {
+    if (!everyNodeFailed(response)) throw new Error('linkauth missing-code status was not execution_failed on every validator');
+    if (!hasErrorEvidence(response, 'failed to retrieve code for account:')) {
       throw new Error('linkauth missing-code refusal is not the exact #75 message "failed to retrieve code for account: <name>"');
     }
   },
@@ -77,6 +83,16 @@ export const CHECKS = {
   },
 };
 
+function everyNodeFailed(response) {
+  const statuses = Object.values(response.node_statuses || {});
+  return statuses.length > 0 && statuses.every((status) => status === 'execution_failed');
+}
+
+function hasErrorEvidence(response, marker) {
+  return [response.body.error, ...Object.values(response.node_errors || {})]
+    .some((error) => String(error || '').includes(marker));
+}
+
 export function judgeResponses(responses, buildId = '') {
   const failures = [];
   for (const [name, response] of Object.entries(responses)) {
@@ -89,8 +105,8 @@ export function judgeResponses(responses, buildId = '') {
 
 const GOOD = {
   overdraft: { status: 200, body: { status: 'execution_failed', error: 'contract assertion failure: overdrawn balance' } },
-  linkauth_missing_permission: { status: 200, body: { status: 'execution_failed', error: 'failed to retrieve permission: nosuchperm' } },
-  linkauth_missing_code: { status: 200, body: { status: 'execution_failed', error: 'failed to retrieve code for account: nosuchcode' } },
+  linkauth_missing_permission: { status: 200, body: { status: 'execution_failed', error: 'a peer reported that transaction execution failed' }, node_statuses: { node1: 'execution_failed' }, node_errors: { node1: 'transaction error: failed to retrieve permission: nosuchperm' } },
+  linkauth_missing_code: { status: 200, body: { status: 'execution_failed', error: 'failed to retrieve code for account: nosuchcode' }, node_statuses: { node1: 'execution_failed' } },
   deleteauth_linked: { status: 200, body: { status: 'execution_failed', error: "cannot delete a linked authority; unlink it first. 'eosio@spending' is linked to eosio.token::transfer" } },
   get_block_minus_one: { status: 400, body: { error: { name: 'unknown_block_exception' } } },
   producers_by_total_votes: { status: 200, body: { rows: [{ owner: 'prod1', total_votes: '1.0' }] } },
@@ -108,6 +124,8 @@ function selfTest() {
     'linkauth to missing permission admitted': ['linkauth_missing_permission', { status: 200, body: { status: 'admitted' } }],
     'linkauth refusal with only a permission keyword (not the #75 message)': ['linkauth_missing_permission', { status: 200, body: { status: 'execution_failed', error: 'permission does not exist' } }],
     'linkauth missing-code refusal with only an account keyword': ['linkauth_missing_code', { status: 200, body: { status: 'execution_failed', error: 'code account does not exist' } }],
+    'peer execution-failed status without source error evidence': ['linkauth_missing_permission', { status: 200, body: { status: 'execution_failed', error: 'a peer reported that transaction execution failed' }, node_statuses: { node1: 'execution_failed' } }],
+    'validator log error without detailed API response': ['linkauth_missing_permission', { status: 200, body: { status: 'execution_failed', error: 'a peer reported that transaction execution failed' }, node_statuses: { node1: 'execution_failed' }, source_error_evidence: 'transaction error: failed to retrieve permission: nosuchperm', source_error_log: 'node-restart-1.log' }],
     'deleteauth of linked permission admitted': ['deleteauth_linked', { status: 200, body: { status: 'admitted' } }],
     'deleteauth refusal mentioning a link but not the #75 message': ['deleteauth_linked', { status: 200, body: { status: 'execution_failed', error: 'permission is linked' } }],
     'get_block -1 answering 500': ['get_block_minus_one', { status: 500, body: { error: { name: 'unknown_block_exception' } } }],

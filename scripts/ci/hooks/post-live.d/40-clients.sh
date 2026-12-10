@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Client, API and poller parity at LIVE (PKG-4): WharfKit reads, the
 # client-matrix live reads, get_required_keys at LIVE (C22 first half), the
-# push-side matrix captures judged by client-matrix --responses (terminal
-# overdraft and the three exact #75 linkauth/deleteauth execution failures), the B01
+# push-side matrix captures judged by client-matrix --responses: all validators
+# report execution_failed, and at least one validator's API returns the exact
+# #75 reason. Then the B01
 # chain-id pair (signed with the source chain id refused, signed with the
 # get_info id included), and the C19 exchange poller over fresh deposits.
 # Push captures and the poller need the real eosio.token, so they run only
@@ -194,9 +195,10 @@ def wait_included(txid, label):
         time.sleep(1)
     fail(f"{label}: transaction {txid} never read included")
 
-def wait_execution_failed(txid, label):
+def wait_execution_failed(txid, label, required_error=None):
     deadline = time.monotonic() + 90
     last_states = {}
+    last_errors = {}
     while time.monotonic() < deadline:
         failures = {}
         for root in status_roots:
@@ -206,16 +208,42 @@ def wait_execution_failed(txid, label):
             last_states[root] = state or f"http_{http_status}"
             if state == "execution_failed":
                 failures[root] = body
+                last_errors[root] = str(body.get("error") or "")
         verdict, detail = judge_execution_failed_poll(last_states, status_roots)
         if verdict == "fail":
             fail(f"{label}: incompatible final status for transaction {txid}: {detail}; "
                  f"last statuses: {last_states}")
         if verdict == "pass":
-            first = status_roots[0]
-            return 200, failures[first], dict(last_states)
+            if required_error is None or any(required_error in error for error in last_errors.values()):
+                return 200, failures, dict(last_states)
         time.sleep(1)
+    if required_error and all(state == "execution_failed" for state in last_states.values()):
+        fail(f"{label}: every PulseVM endpoint reported execution_failed, but none exposed "
+             f"the required error {required_error!r}; last errors: {last_errors}")
     fail(f"{label}: transaction {txid} did not reach execution_failed on every "
          f"PulseVM endpoint ({len(status_roots)} required); last statuses: {last_states}")
+
+def source_execution_error(txid):
+    # Keep the originating transaction error as diagnostic evidence if peer
+    # status gossip caused every API endpoint to expose only a generic reason.
+    work_dir = pathlib.Path(os.environ["HANDOVER_WORK_DIR"])
+    needle = f"transaction {txid} failed to execute, dropping:"
+    for log_path in sorted(work_dir.glob("node-restart-*.log")):
+        try:
+            with log_path.open(errors="replace") as log:
+                for line in log:
+                    if needle in line:
+                        detail = line.split(needle, 1)[1].strip()
+                        return detail[:1024], log_path.name
+        except OSError:
+            continue
+    fail(f"transaction {txid}: validator logs contain no local execution-failure detail")
+
+def failure_response(status, bodies, node_statuses):
+    errors = {root: str(body.get("error") or "") for root, body in bodies.items()}
+    selected = next(iter(bodies.values()), {})
+    return {"status": status, "body": selected, "node_statuses": node_statuses,
+            "node_errors": errors}
 
 def write_evidence(suffix, doc):
     pathlib.Path(f"{evidence}.{suffix}").write_text(json.dumps(doc, indent=2) + "\n")
@@ -280,27 +308,33 @@ if is_fixture:
         transfer_data("eosio", "vtra", balance_units + 1, symbol, b"overdraft"))
     if status != 200:
         fail(f"overdraft: push admission returned HTTP {status}: {body}")
-    terminal_status, terminal_body, node_statuses = wait_execution_failed(txid, "overdraft")
-    responses["overdraft"] = {"status": terminal_status, "body": terminal_body,
-                               "node_statuses": node_statuses}
+    terminal_status, terminal_bodies, node_statuses = wait_execution_failed(
+        txid, "overdraft", "overdrawn balance")
+    responses["overdraft"] = failure_response(terminal_status, terminal_bodies, node_statuses)
 
     status, body, txid = push_raw("eosio", "linkauth", "eosio",
         struct.pack("<QQQQ", name("eosio"), name("eosio.token"),
                     name("transfer"), name("nosuchperm")))
     if status != 200:
         fail(f"linkauth missing permission: push admission returned HTTP {status}: {body}")
-    terminal_status, terminal_body, node_statuses = wait_execution_failed(txid, "linkauth missing permission")
-    responses["linkauth_missing_permission"] = {"status": terminal_status, "body": terminal_body,
-                                                 "node_statuses": node_statuses}
+    terminal_status, terminal_bodies, node_statuses = wait_execution_failed(
+        txid, "linkauth missing permission", "failed to retrieve permission:")
+    source_error, source_log = source_execution_error(txid)
+    responses["linkauth_missing_permission"] = {**failure_response(terminal_status, terminal_bodies, node_statuses),
+                                                 "source_error_evidence": source_error,
+                                                 "source_error_log": source_log}
 
     status, body, txid = push_raw("eosio", "linkauth", "eosio",
         struct.pack("<QQQQ", name("eosio"), name("nosuchcode"),
                     name("transfer"), name("active")))
     if status != 200:
         fail(f"linkauth missing code: push admission returned HTTP {status}: {body}")
-    terminal_status, terminal_body, node_statuses = wait_execution_failed(txid, "linkauth missing code")
-    responses["linkauth_missing_code"] = {"status": terminal_status, "body": terminal_body,
-                                            "node_statuses": node_statuses}
+    terminal_status, terminal_bodies, node_statuses = wait_execution_failed(
+        txid, "linkauth missing code", "failed to retrieve code for account:")
+    source_error, source_log = source_execution_error(txid)
+    responses["linkauth_missing_code"] = {**failure_response(terminal_status, terminal_bodies, node_statuses),
+                                            "source_error_evidence": source_error,
+                                            "source_error_log": source_log}
 
     # deleteauth of a linked permission: make eosio@spending, link it, then
     # capture the refusal; unlink + delete afterwards (best effort, logged).
@@ -322,9 +356,9 @@ if is_fixture:
         struct.pack("<QQ", name("eosio"), name("spending")))
     if status != 200:
         fail(f"deleteauth linked: push admission returned HTTP {status}: {body}")
-    terminal_status, terminal_body, node_statuses = wait_execution_failed(txid, "deleteauth linked")
-    responses["deleteauth_linked"] = {"status": terminal_status, "body": terminal_body,
-                                       "node_statuses": node_statuses}
+    terminal_status, terminal_bodies, node_statuses = wait_execution_failed(
+        txid, "deleteauth linked", "cannot delete a linked authority; unlink it first.")
+    responses["deleteauth_linked"] = failure_response(terminal_status, terminal_bodies, node_statuses)
     for action, data in (
         ("unlinkauth", struct.pack("<QQQ", name("eosio"), name("eosio.token"), name("transfer"))),
         ("deleteauth", struct.pack("<QQ", name("eosio"), name("spending"))),
