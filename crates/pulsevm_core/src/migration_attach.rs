@@ -27,6 +27,12 @@ use crate::{
         SignedBlock,
         SignedBlockHeader,
     },
+    chain::transaction::{
+        PackedTransaction,
+        TransactionReceipt,
+        TransactionReceiptHeader,
+        TransactionStatus,
+    },
     crypto::Signature,
     id::Id,
     name::Name,
@@ -38,6 +44,7 @@ use pulsevm_database::{
     MigrationManifest,
     MigrationMemoAccount,
 };
+use pulsevm_serialization::VarUint32;
 
 fn required_str<'a>(value: &'a Value, field: &str) -> Result<&'a str, String> {
     value
@@ -91,6 +98,48 @@ fn parse_extensions(value: Option<&Value>) -> Result<Vec<(u16, Vec<u8>)>, String
             Ok((id, payload))
         })
         .collect()
+}
+
+fn parse_transaction_receipt(value: &Value) -> Result<TransactionReceipt, String> {
+    let status = match required_str(value, "status")? {
+        "executed" => TransactionStatus::Executed,
+        "soft_fail" => TransactionStatus::SoftFail,
+        "hard_fail" => TransactionStatus::HardFail,
+        "delayed" => TransactionStatus::Delayed,
+        "expired" => TransactionStatus::Expired,
+        status => return Err(format!("transaction receipt has unknown status {status:?}")),
+    };
+    let cpu_usage_us = required_u64(value, "cpu_usage_us")?
+        .try_into()
+        .map_err(|_| "transaction receipt cpu_usage_us does not fit u32".to_string())?;
+    let net_usage_words = required_u64(value, "net_usage_words")?
+        .try_into()
+        .map_err(|_| "transaction receipt net_usage_words does not fit u32".to_string())?;
+    let header = TransactionReceiptHeader::new(status, cpu_usage_us, VarUint32(net_usage_words));
+    let trx = value
+        .get("trx")
+        .ok_or_else(|| "transaction receipt is missing trx".to_string())?;
+    match trx {
+        Value::String(id) => {
+            let id = Id::from_str(id)
+                .map_err(|error| format!("transaction receipt id is invalid: {error}"))?;
+            Ok(TransactionReceipt::for_id(header, id))
+        }
+        Value::Object(params) => {
+            let transaction = PackedTransaction::from_push_transaction_json(params)
+                .map_err(|error| format!("packed transaction receipt is invalid: {error}"))?;
+            if let Some(claimed_id) = params.get("id").and_then(Value::as_str) {
+                let claimed_id = Id::from_str(claimed_id).map_err(|error| {
+                    format!("packed transaction receipt id is invalid: {error}")
+                })?;
+                if transaction.id() != &claimed_id {
+                    return Err("packed transaction receipt id does not match packed bytes".into());
+                }
+            }
+            Ok(TransactionReceipt::new(header, transaction))
+        }
+        _ => Err("transaction receipt trx is neither an id nor a packed transaction".into()),
+    }
 }
 
 /// One `get_block` response's timestamp as an Antelope slot: block slots
@@ -193,6 +242,13 @@ pub fn parse_boundary_block(
         return Err("source block carries unsupported block extensions".into());
     }
     let header_extensions = parse_extensions(value.get("header_extensions"))?;
+    let mut transaction_receipts = VecDeque::with_capacity(transactions.len());
+    for (index, transaction) in transactions.iter().enumerate() {
+        transaction_receipts.push_back(
+            parse_transaction_receipt(transaction)
+                .map_err(|error| format!("source block transaction receipt {index}: {error}"))?,
+        );
+    }
     Ok(SignedBlock {
         signed_block_header: SignedBlockHeader {
             header: BlockHeader {
@@ -215,7 +271,7 @@ pub fn parse_boundary_block(
             signature: Signature::from_str(required_str(value, "producer_signature")?)
                 .map_err(|error| format!("producer_signature: {error}"))?,
         },
-        transactions: VecDeque::new(),
+        transactions: transaction_receipts,
         block_extensions: Vec::new(),
     })
 }
@@ -865,9 +921,16 @@ pub fn record_halt_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chain::transaction::{
+        Transaction,
+        TransactionCompression,
+        TransactionHeader,
+    };
     use pulsevm_crypto::{
+        Bytes,
         R1Signature,
         k1::K1PrivateKey,
+        merkle,
     };
     use pulsevm_database::{
         HaltDeclaration,
@@ -876,6 +939,7 @@ mod tests {
         verify_migration_halt_block,
         verify_migration_post_chain,
     };
+    use pulsevm_serialization::Write;
 
     const VERSION: u32 = 1436;
     const HEIGHT: u32 = 8;
@@ -933,6 +997,71 @@ mod tests {
             "block_num": num,
             "id": hex::encode(id),
         })
+    }
+
+    #[test]
+    fn boundary_block_parses_packed_receipts_for_transaction_root() {
+        let transaction = Transaction::new(
+            TransactionHeader::new(
+                pulsevm_database::TimePointSec::maximum(),
+                7,
+                9,
+                VarUint32(0),
+                0,
+                VarUint32(0),
+            ),
+            Vec::new(),
+            Vec::new(),
+        );
+        let packed_bytes = transaction.pack().expect("transaction packs");
+        let signing_key = K1PrivateKey::random();
+        let packed = PackedTransaction::new(
+            vec![Signature::new(
+                signing_key.sign(&Digest::hash(&packed_bytes).0),
+            )],
+            TransactionCompression::None,
+            Bytes::default(),
+            packed_bytes.into(),
+        )
+        .expect("packed transaction parses");
+        let receipt = TransactionReceipt::new(
+            TransactionReceiptHeader::new(TransactionStatus::Executed, 123, VarUint32(4)),
+            packed.clone(),
+        );
+        let mut receipt_digests = VecDeque::from([receipt.digest().expect("receipt hashes")]);
+        let expected_root = merkle(&mut receipt_digests);
+        let mut block = block_json(
+            100,
+            "alice",
+            [0; 32],
+            VERSION,
+            &signing_key
+                .sign(&Digest::hash(b"block header").0)
+                .to_string(),
+            HEIGHT,
+            [0; 32],
+        );
+        block["transaction_mroot"] = serde_json::json!(hex::encode(expected_root.as_bytes()));
+        block["transactions"] = serde_json::json!([{
+            "status": "executed",
+            "cpu_usage_us": 123,
+            "net_usage_words": 4,
+            "trx": serde_json::to_value(&packed).expect("packed transaction serializes"),
+        }]);
+
+        let parsed = parse_boundary_block(&block, true).expect("transaction boundary parses");
+        assert_eq!(parsed.transactions.len(), 1);
+        assert_eq!(
+            parsed.transactions[0].digest().unwrap(),
+            receipt.digest().unwrap()
+        );
+        let mut parsed_digests = parsed
+            .transactions
+            .iter()
+            .map(|receipt| receipt.digest().unwrap())
+            .collect::<VecDeque<_>>();
+        assert_eq!(merkle(&mut parsed_digests), expected_root);
+        assert!(parse_boundary_block(&block, false).is_err());
     }
 
     fn schedule_json(version: u32, members: &[(&K1PrivateKey, &str)]) -> Value {
