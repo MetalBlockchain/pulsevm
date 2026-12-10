@@ -118,16 +118,28 @@ def wait_included(entry, label):
     if entry["http_status"] != 200 or entry["body"].get("transaction_id") != entry["txid"]:
         fail(f"{label}: admission did not return its transaction id")
     deadline = time.monotonic() + 60
+    last_status = "unknown"
     while time.monotonic() < deadline:
         status, body = post("/v1/chain/get_transaction_status", {"id": entry["txid"]})
         state = body.get("status") if status == 200 else None
+        last_status = state or f"HTTP {status}"
         if state == "included":
             entry["transaction_status"] = state
             return
-        if state in ("execution_failed", "expired"):
+        if state == "execution_failed" and body.get("error") == \
+                "a peer reported that transaction execution failed":
+            # Gossip failure is an advisory from an unauthenticated peer. A
+            # later accepted block must override it, so do not treat this hint
+            # as a terminal result before checking for actual inclusion.
+            entry["peer_failure_hint"] = body["error"]
+        elif state in ("execution_failed", "expired"):
             fail(f"{label}: transaction ended {state}: {body.get('error')}")
         time.sleep(1)
-    fail(f"{label}: transaction did not become included")
+    hint = entry.get("peer_failure_hint")
+    detail = f"; last status {last_status}"
+    if hint:
+        detail += f"; peer hint was {hint!r}"
+    fail(f"{label}: transaction did not become included{detail}")
 
 
 def tx_digest(packed):
