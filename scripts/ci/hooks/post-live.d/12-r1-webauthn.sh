@@ -82,7 +82,7 @@ def post(path, body):
         return 0, {}
 
 
-def transfer_packed(sender, permission, memo):
+def transfer_packed(sender, recipient, permission, memo):
     status, info = post("/v1/chain/get_info", {})
     if status != 200:
         fail(f"get_info returned HTTP {status}")
@@ -93,10 +93,14 @@ def transfer_packed(sender, permission, memo):
     for i, ch in enumerate(code):
         symbol |= ord(ch) << (8 * (i + 1))
     memo_bytes = memo.encode()
-    # Keep the acceptance probe an ordinary token transfer. Sending to eosio
-    # invokes the system contract's stake-transfer notification, which rejects
-    # an arbitrary test memo with "Wrong memo" before it can prove R1/WA auth.
-    data = (struct.pack("<QQqQ", name(sender), name("vtra"), 1, symbol)
+    # Keep the acceptance probe an ordinary token transfer to a distinct
+    # fixture account. Sending to eosio invokes the system contract's
+    # stake-transfer notification, which rejects an arbitrary test memo with
+    # "Wrong memo" before it can prove R1/WA auth; a self-transfer is rejected
+    # by eosio.token before authorization is exercised.
+    if sender == recipient:
+        fail(f"refusing self-transfer probe for {sender}")
+    data = (struct.pack("<QQqQ", name(sender), name(recipient), 1, symbol)
             + varuint(len(memo_bytes)) + memo_bytes)
     action = (struct.pack("<QQ", name("eosio.token"), name("transfer"))
               + varuint(1) + struct.pack("<QQ", name(sender), name(permission))
@@ -152,19 +156,22 @@ def tx_digest(packed):
 
 results = {}
 
-packed = transfer_packed(spec["r1_account"], spec["r1_permission"], "a11 r1")
+packed = transfer_packed(spec["r1_account"], spec["r1_recipient"],
+                         spec["r1_permission"], "a11 r1")
 digest = tx_digest(packed)
 results["r1-accept"] = submit(packed, signer.sig_r1_string(signer.sign_prehash(r1_scalar, digest)))
 wait_included(results["r1-accept"], "R1 acceptance")
 
-packed = transfer_packed(spec["wa_account"], spec["wa_permission"], "a11 wa")
+packed = transfer_packed(spec["wa_account"], spec["wa_recipient"],
+                         spec["wa_permission"], "a11 wa")
 digest = tx_digest(packed)
 results["wa-accept"] = submit(
     packed, signer.webauthn_assertion(wa_scalar, digest, spec["wa_rpid"]))
 wait_included(results["wa-accept"], "WebAuthn acceptance")
 
 # Negative: a P-256 key that was never granted the permission.
-packed = transfer_packed(spec["r1_account"], spec["r1_permission"], "a11 r1 other")
+packed = transfer_packed(spec["r1_account"], spec["r1_recipient"],
+                         spec["r1_permission"], "a11 r1 other")
 digest = tx_digest(packed)
 other = secrets.randbelow(signer.N - 1) + 1
 results["neg-unauthorized-r1"] = submit(
@@ -172,21 +179,24 @@ results["neg-unauthorized-r1"] = submit(
 
 # Negative: the WebAuthn key presented as a plain R1 signature (wrong
 # signature variant for the planted key type).
-packed = transfer_packed(spec["wa_account"], spec["wa_permission"], "a11 wa as r1")
+packed = transfer_packed(spec["wa_account"], spec["wa_recipient"],
+                         spec["wa_permission"], "a11 wa as r1")
 digest = tx_digest(packed)
 results["neg-wrong-key-type"] = submit(
     packed, signer.sig_r1_string(signer.sign_prehash(wa_scalar, digest)))
 
 # Negative: a WebAuthn assertion whose challenge is not the transaction
 # digest (signed consistently over the wrong challenge).
-packed = transfer_packed(spec["wa_account"], spec["wa_permission"], "a11 wa challenge")
+packed = transfer_packed(spec["wa_account"], spec["wa_recipient"],
+                         spec["wa_permission"], "a11 wa challenge")
 digest = tx_digest(packed)
 results["neg-wa-challenge"] = submit(packed, signer.webauthn_assertion(
     wa_scalar, digest, spec["wa_rpid"], challenge=hashlib.sha256(b"wrong").digest()))
 
 # Negative: a self-consistent assertion for a different relying party than
 # the planted key carries.
-packed = transfer_packed(spec["wa_account"], spec["wa_permission"], "a11 wa origin")
+packed = transfer_packed(spec["wa_account"], spec["wa_recipient"],
+                         spec["wa_permission"], "a11 wa origin")
 digest = tx_digest(packed)
 results["neg-wa-origin"] = submit(packed, signer.webauthn_assertion(
     wa_scalar, digest, "evil.invalid"))

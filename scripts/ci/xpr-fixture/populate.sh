@@ -553,10 +553,12 @@ def link_transfer_permission(account, wif, permission):
 
 
 r1_account, r1_wif, _ = voter_rows[0]
+r1_recipient = voter_rows[2][0]
 r1_point = p256_keypair("r1-key")
 add_permission(r1_account, r1_wif, "r1key", varuint(1) + r1_point)
 link_transfer_permission(r1_account, r1_wif, "r1key")
 wa_account, wa_wif, _ = voter_rows[1]
+wa_recipient = voter_rows[3][0]
 wa_point = p256_keypair("wa-key")
 wa_rpid = b"fixture.invalid"
 add_permission(wa_account, wa_wif, "wakey",
@@ -744,10 +746,12 @@ os.chmod(work / "code-hashes.json", 0o600)
     "msig_precut": {"proposer": "eosio", "proposal_name": proposal_name,
                     "executer": "eosio", "signer_role": "roster"},
     "r1_account": r1_account,
+    "r1_recipient": r1_recipient,
     "r1_permission": "r1key",
     "r1_public_point": r1_point.hex(),
     "r1_private_key_file": "r1-key.pem",
     "wa_account": wa_account,
+    "wa_recipient": wa_recipient,
     "wa_permission": "wakey",
     "wa_public_point": wa_point.hex(),
     "wa_rpid": wa_rpid.decode(),
