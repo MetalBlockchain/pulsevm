@@ -197,6 +197,16 @@ jobs:
           shared-key: release
           save-if: ${{ matrix.scenario == 'clean' }}
 
+      # The XPR import and post-LIVE hooks execute these release examples.
+      # Keep the e2e matrix in step with cutover-xpr.yml, which builds the same
+      # gate tools before starting the rehearsal.
+      - name: Build XPR gate tools
+        if: ${{ matrix.scenario != 'multikey' }}
+        run: |
+          cargo build --locked --release -p pulsevm_database \
+            --example xpr_19_table_compare --example xpr_state_fingerprint
+          cargo build --locked --release -p pulsevm_snapshot --example dump
+
       # ~12 s measured: an ADD of the checksum-pinned Leap .deb onto
       # ubuntu:22.04. Cheaper than saving and loading the image through the
       # cache, so it is still built here.
