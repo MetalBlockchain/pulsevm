@@ -509,9 +509,11 @@ jobs:
           PULSEVM_STATE_SUMMARY_INTERVAL: '16'
           PULSEVM_STATE_SUMMARY_MIN_AGE: '2'
           PULSEVM_STATE_SYNC_MIN_BLOCKS_BEHIND: '64'
-          # Keep expiry just beyond peer inclusion, but before the syncing
-          # target's RPC returns after snapshot installation.
-          EXPIRY_LEAD_SECS: '2'
+          # Let the peers include the transaction before expiry, then keep
+          # the target offline through expiry so its first snapshot-backed
+          # status is a late observation of a pre-expiry inclusion.
+          EXPIRY_LEAD_SECS: '20'
+          EXPIRY_SYNC_HOLD_PAST_SECS: '1'
         run: |
           set -o pipefail
           scripts/ci/expired-never-included.sh 2>&1 | tee "$RUNNER_TEMP/expiry-syncing.log"

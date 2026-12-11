@@ -149,10 +149,12 @@ attempt() { # n -> 0 exercised, 3 not exercised; exits on failure
 # the transaction by gossip while it catches up from far behind. Polls the
 # target from before its restart; `error` rows while it is down are honest
 # (the judge ignores them). The syncing-specific judge requires an
-# inconclusive poll after expiration before the late-observed inclusion.
+# inconclusive poll after expiration before the late-observed inclusion. Keep
+# the target down through expiration so a fast snapshot cannot report the
+# pre-expiry inclusion before the expiry boundary being tested.
 attempt_syncing() { # n -> 0 exercised, 3 not exercised; exits on failure
     local a="$1" target="${EXPIRY_TARGET_NODE:-5}" behind="${EXPIRY_SYNC_BEHIND_BLOCKS:-120}"
-    local tx exp_s exp_ms timeline="$WORK/expiry-syncing-attempt-$1.txt" rc=0 now end_at peer_url target_url stopped_head
+    local tx exp_s exp_ms timeline="$WORK/expiry-syncing-attempt-$1.txt" rc=0 now end_at peer_url target_url stopped_head saved_url hold_ms
     peer_url="$(node_url "$POLL_NODE")"; target_url="$(node_url "$target")"
     [[ "$target" != "$POLL_NODE" ]] || fail "EXPIRY_TARGET_NODE must differ from the submitting peer (node$POLL_NODE)"
     : >"$timeline"
@@ -163,13 +165,21 @@ attempt_syncing() { # n -> 0 exercised, 3 not exercised; exits on failure
     wait_head_at_least $((stopped_head + behind)) 900
     exp_s=$(( $(date +%s) + LEAD )); exp_ms=$((exp_s * 1000))
     tx="$(send_newaccount "$peer_url" exp "$LEAD")" || { tx_load_stop; fail "syncing attempt $a: peer node$POLL_NODE refused the transaction"; }
-    say "syncing attempt $a: tx $tx gossiped via peer node$POLL_NODE (expires at $exp_s); restarting syncing target node$target"
-    node_start "$target"
+    say "syncing attempt $a: tx $tx gossiped via peer node$POLL_NODE (expires at $exp_s); keeping target node$target offline through expiry"
     end_at=$((exp_ms + 180000))
     local final_since=0
     # poll_status reads the global $url (the slow-block path's node); point it
-    # at the syncing target for this attempt and restore it afterwards.
-    local saved_url="$url"; url="$target_url"
+    # at the syncing target, including honest transport errors while it is down.
+    saved_url="$url"; url="$target_url"
+    hold_ms=$(( ${EXPIRY_SYNC_HOLD_PAST_SECS:-1} * 1000 ))
+    while :; do
+        now="$(now_ms)"
+        echo "$now $(poll_status "$tx")" >>"$timeline"
+        [[ "$now" -gt $((exp_ms + hold_ms)) ]] && break
+        sleep 0.5
+    done
+    say "syncing attempt $a: expiry passed while target node$target was offline; restarting it for snapshot sync"
+    node_start "$target"
     while :; do
         now="$(now_ms)"
         echo "$now $(poll_status "$tx")" >>"$timeline"
