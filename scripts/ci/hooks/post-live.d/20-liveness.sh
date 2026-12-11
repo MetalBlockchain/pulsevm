@@ -3,7 +3,9 @@
 # post-cut batch (admitted == executed, 0 left unknown), B18
 # protocol_version == 3, and head advancing >= 1 block per 10 s while the
 # batch runs. Under LIVENESS_CASE (set by postcut-liveness.yml):
-#   normal         B02: >= 3 min observation, schedule_version advances;
+#   normal         B02: >= 3 min observation, head-rate, protocol, and
+#                  producer schedule transition (bounded wait for the real
+#                  election cadence rather than assuming it fits in 3 min);
 #                  B18 max_cpu_usage_ms=1 cap enforced as points;
 #                  C13 claimrewards/voterclaim to two DIFFERENT nodes
 #                  (PULSEVM_V1_URLS; POSTCUT_ALLOW_SINGLE_NODE=1 is the
@@ -162,6 +164,7 @@ python3 -I - "$url" "$chain" "$probe" "$key_file" "$evidence" "$case_name" \
     "${PULSEVM_V1_URLS:-}" "${POSTCUT_ALLOW_SINGLE_NODE:-}" <<'PYEOF'
 import hashlib
 import json
+import os
 import pathlib
 import struct
 import subprocess
@@ -385,11 +388,16 @@ real_msig = is_real("eosio.msig", msig_sha)
 start = info()
 start_head, start_time = int(start["head_block_num"]), time.monotonic()
 versions = [v for v in [schedule_version(start_head)] if v is not None]
-observe_until = 20 if case_name != "normal" else 180
+minimum_observe = 20 if case_name != "normal" else 180
+max_observe = minimum_observe if case_name != "normal" else int(
+    os.environ.get("POSTCUT_ELECTION_TIMEOUT_SECS", "1800"))
+if max_observe < minimum_observe or max_observe > 7200:
+    fail("POSTCUT_ELECTION_TIMEOUT_SECS must be in 180..7200")
 new_producers_seen = False
 scanned_to = start_head
-while time.monotonic() - start_time < observe_until:
-    time.sleep(max(0.0, min(10, observe_until - (time.monotonic() - start_time))))
+while time.monotonic() - start_time < max_observe:
+    elapsed_now = time.monotonic() - start_time
+    time.sleep(max(0.0, min(10, max_observe - elapsed_now)))
     current = info()
     head_now = int(current["head_block_num"])
     version = schedule_version(head_now)
@@ -401,6 +409,10 @@ while time.monotonic() - start_time < observe_until:
             if status == 200 and block.get("new_producers"):
                 new_producers_seen = True
         scanned_to = head_now
+    elapsed_now = time.monotonic() - start_time
+    schedule_advanced = (len(versions) > 1 and max(versions) > min(versions)) or new_producers_seen
+    if elapsed_now >= minimum_observe and (case_name != "normal" or schedule_advanced):
+        break
 end = info()
 elapsed = max(1, int(time.monotonic() - start_time))
 doc = {"observed_seconds": elapsed,
@@ -412,8 +424,6 @@ doc = {"observed_seconds": elapsed,
 write_evidence("liveness.json", doc)
 run_judge(judge_liveness, doc, "B18+B02 head-rate/protocol" if case_name != "normal"
           else "B02 normal 3-minute liveness")
-if case_name == "normal" and not real_system:
-    blocked("B02 schedule advance")
 
 # B18: a transaction with header max_cpu_usage_ms=1 must be capped at
 # 38,000 * 1,000 points (1 ms of reference compute), not at 1 point. A
@@ -621,13 +631,38 @@ if case_name == "election-halt":
     if status != 200:
         fail(f"B03: unregprod returned HTTP {status}")
     wait_included(unreg_txid, "B03 unregprod")
-    print("post-cut liveness: B03 unregprod pushed; waiting past the next "
-          "60 s election boundary")
-    time.sleep(75)
-    boundary_head = int(info()["head_block_num"])
-    schedule_versions = [v for v in (initial_version,
-                                      schedule_version(boundary_head))
-                         if v is not None]
+    timeout_secs = int(os.environ.get("POSTCUT_ELECTION_TIMEOUT_SECS", "1800"))
+    if not 60 <= timeout_secs <= 7200:
+        fail("POSTCUT_ELECTION_TIMEOUT_SECS must be in 60..7200")
+    schedule_versions = [initial_version] if initial_version is not None else []
+    if not schedule_versions:
+        fail("B03: could not read initial producer schedule version")
+    print("post-cut liveness: B03 unregprod included; waiting up to "
+          f"{timeout_secs}s for the scheduled producer transition")
+    election_deadline = time.monotonic() + timeout_secs
+    boundary_head = None
+    while time.monotonic() < election_deadline:
+        time.sleep(min(10, max(0, election_deadline - time.monotonic())))
+        current = info()
+        current_head = int(current["head_block_num"])
+        version = schedule_version(current_head)
+        if version is not None and version != schedule_versions[-1]:
+            schedule_versions.append(version)
+            boundary_head = current_head
+            break
+    if boundary_head is None:
+        observed_head = int(info()["head_block_num"])
+        election = {"blocks_in_2min_after_boundary": 0,
+                    "schedule_versions": schedule_versions,
+                    "warn_refused_promotion": False,
+                    "still_producing": observed_head > int(before_unreg["head_block_num"]),
+                    "schedule_transition_observed": False,
+                    "wait_timeout_seconds": timeout_secs}
+        write_evidence("election.json", election)
+        fail("B03: no producer schedule transition occurred within "
+             f"{timeout_secs}s after unregprod")
+    print(f"post-cut liveness: B03 schedule advanced to version "
+          f"{schedule_versions[-1]} at head {boundary_head}; observing 2 min")
     observation_start = time.monotonic()
     while time.monotonic() - observation_start < 120:
         time.sleep(min(10, max(0, 120 - (time.monotonic() - observation_start))))
@@ -640,7 +675,9 @@ if case_name == "election-halt":
     election = {"blocks_in_2min_after_boundary": after_head - boundary_head,
                 "schedule_versions": schedule_versions,
                 "warn_refused_promotion": False,
-                "still_producing": after_head > boundary_head}
+                "still_producing": after_head > boundary_head,
+                "schedule_transition_observed": True,
+                "wait_timeout_seconds": timeout_secs}
     write_evidence("election.json", election)
     try:
         verdict = judge_election(election)

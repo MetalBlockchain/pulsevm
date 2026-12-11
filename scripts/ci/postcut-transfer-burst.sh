@@ -133,7 +133,7 @@ def submit(item):
     return index, {"txid": txid, "http_status": http, "expiration_ms": expiration * 1000}
 
 rows = [None] * count
-with ThreadPoolExecutor(max_workers=32) as pool:
+with ThreadPoolExecutor(max_workers=count) as pool:
     futures = [pool.submit(submit, item) for item in prepared]
     for future in as_completed(futures):
         index, row = future.result()
@@ -164,7 +164,9 @@ PY
 # CPU window. Paul's failure mode was exhaustion after 17 transfers (#106);
 # the judge requires 0 zero-limit errors, every receipt at or under the
 # converted cap, all 200 included, at least 100 in one block, and used < max
-# at the end. Concurrent submission makes that capacity assertion meaningful.
+# at the end. The submits share one TAPOS head and are all sent concurrently
+# so the block-packing requirement measures a real burst rather than a paced
+# stream.
 python3 -I - "$PULSEVM_V1_URL" "$evidence.submitted.json" "$evidence.cpu.json" \
     "${H:-0}" "${POSTCUT_TX_CPU_CAP:-}" <<'PY'
 import json

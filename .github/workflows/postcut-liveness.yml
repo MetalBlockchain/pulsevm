@@ -3,7 +3,9 @@ name: Post-cut liveness
 # PKG-2: Paul's post-cut halts, reproduced on the imported fixture chain.
 # Each case boots the full handover with HANDOVER_FIXTURE=xpr and a
 # LIVENESS_CASE the hooks key off:
-#   normal         B02 schedule advance over >= 3 min, B18 protocol v3,
+#   normal         B02 head-rate liveness over >= 3 min, B18 protocol v3,
+#                  and a producer schedule transition within the observed
+#                  election cadence (bounded to 30 min at CI's block rate);
 #                  C01 200-transfer CPU burst, C07 exhausted payer,
 #                  C13 claimrewards/voterclaim, C21 msig across the cut,
 #                  A14 frozen msig point totals, G01 admitted == executed.
@@ -229,7 +231,9 @@ jobs:
           bash scripts/ci/known-failing.sh run post-cut-liveness:wrong-key -- \
             python3 scripts/ci/lib/post_cut_judge.py wrong-key-log "$RUNNER_TEMP/wrong-key.log" "${PULSEVM_PRODUCER_NAME:-pulse}"
 
-      # A reproduced halt makes the hook exit 42 and the rehearsal fail;
+      # Wait for the hook to observe the next actual schedule-version change
+      # after unregprod; the cadence can exceed three minutes at CI block
+      # rates. A reproduced halt makes the hook exit 42 and the rehearsal fail;
       # the recorded evidence is re-judged through known-failing.txt
       # (post-cut-liveness:election-halt, #122). Exit 43 (fixture still
       # deploys the synthetic stand-in) is a hard failure with its marker.

@@ -142,6 +142,9 @@ def judge_cpu_burst(doc):
                  f"transfer {row.get('txid') if isinstance(row, dict) else row!r} billed {used!r} over the tx cap {cap}")
     block_counts = doc.get("block_transfer_counts")
     _require(isinstance(block_counts, list) and block_counts, "cpu burst evidence needs block_transfer_counts")
+    _require(all(isinstance(count, int) and not isinstance(count, bool) and count > 0
+                 for count in block_counts),
+             "block_transfer_counts must contain positive integer counts")
     _require(sum(block_counts) == 200, f"block counts sum to {sum(block_counts)}, not the 200 submitted")
     _require(max(block_counts) >= 100,
              f"no block carried at least 100 of the 200 burst transfers: {block_counts!r}")
@@ -358,6 +361,9 @@ def self_test():
         "payer_cpu_limit": {"used": 90_000, "max": 200_000},
     }
     check("200-transfer burst within caps passes", lambda: judge_cpu_burst(burst), True)
+    observed_distribution = dict(burst, block_transfer_counts=[84, 35, 71, 10])
+    check("observed 84/35/71/10 packing misses the one-block threshold",
+          lambda: judge_cpu_burst(observed_distribution), False)
     low_density = dict(burst, block_transfer_counts=[1] * 200)
     check("one transfer per block fails the capacity proof",
           lambda: judge_cpu_burst(low_density), False)
@@ -374,6 +380,8 @@ def self_test():
           lambda: judge_cpu_burst(slow_blocks), False)
     bad = json.loads(json.dumps(burst)); bad["block_transfer_counts"] = [150, 49]
     check("block counts not summing to submitted fails", lambda: judge_cpu_burst(bad), False)
+    bad = json.loads(json.dumps(burst)); bad["block_transfer_counts"] = [200, 0]
+    check("empty block count entries fail", lambda: judge_cpu_burst(bad), False)
     bad = json.loads(json.dumps(burst)); bad["payer_cpu_limit"]["used"] = 200_000
     check("payer window exhausted at the end fails", lambda: judge_cpu_burst(bad), False)
     string_max = json.loads(json.dumps(burst))
@@ -384,6 +392,10 @@ def self_test():
             "require_schedule_advance": True, "schedule_versions": [1, 2],
             "new_producers_seen": False}
     check("3 min liveness with schedule advance passes", lambda: judge_liveness(live), True)
+    no_election_yet = dict(live, require_schedule_advance=False,
+                           schedule_versions=[0], new_producers_seen=False)
+    check("3 min head-rate liveness does not assume an election boundary",
+          lambda: judge_liveness(no_election_yet), True)
     bad = dict(live, blocks_observed=3)
     check("head slower than 1 block per 10s fails", lambda: judge_liveness(bad), False)
     bad = dict(live, schedule_versions=[1, 1])
