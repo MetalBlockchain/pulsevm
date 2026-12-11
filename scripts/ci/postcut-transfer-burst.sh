@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Prepare 200 uniquely memoed fixture-token transfers against one head and
-# submit them concurrently. This drives block packing instead of pacing a
-# low-rate stream that cannot exercise per-block capacity.
+# submit them concurrently across the successor validators. Distributing RPC
+# ingress exercises the shared mempool/gossip path without concentrating all
+# admission work on the first validator.
 set -euo pipefail
 
 repo="${REPO_ROOT:?run-handover hook is missing REPO_ROOT}"
@@ -12,7 +13,8 @@ if [[ "${HANDOVER_FIXTURE:-}" != "xpr" ]]; then
 fi
 
 python3 -I - "$PULSEVM_V1_URL" "$PULSEVM_CHAIN_ID" "$PROBE_BIN" \
-    "$XPR_FIXTURE_DIR/accounts.tsv" "$evidence.submitted.json" "${POST_CUT_TRANSFER_COUNT:-200}" <<'PY'
+    "$XPR_FIXTURE_DIR/accounts.tsv" "$evidence.submitted.json" "${POST_CUT_TRANSFER_COUNT:-200}" \
+    "${PULSEVM_V1_URLS:-$PULSEVM_V1_URL}" <<'PY'
 import hashlib
 import json
 import pathlib
@@ -26,8 +28,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 url, expected_chain, probe, accounts_path, output = sys.argv[1:6]
 count = int(sys.argv[6])
+endpoints = list(dict.fromkeys(item.rstrip("/") for item in sys.argv[7].split() if item))
 if count != 200:
     raise SystemExit("post-cut transfers: the planned burst is exactly 200 actions")
+if not endpoints or endpoints[0] != url.rstrip("/"):
+    raise SystemExit("post-cut transfers: successor RPC list must start with PULSEVM_V1_URL")
 key = ""
 for line in pathlib.Path(accounts_path).read_text().splitlines():
     fields = line.split("\t")
@@ -75,9 +80,9 @@ def varuint(value):
         if not value:
             return bytes(encoded)
 
-def post(path, body):
+def post(path, body, endpoint=None):
     request = urllib.request.Request(
-        base + path,
+        (endpoint or base).rstrip("/") + path,
         data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"},
         method="POST",
@@ -97,12 +102,59 @@ if status != 200:
 chain = info.get("chain_id", "").lower()
 if chain != expected_chain.lower():
     fail("get_info chain id differs from the signing id")
+# The preceding liveness and ceremony hooks may leave a transaction at the
+# head. Start the burst immediately after a quiet, empty block so all 200
+# admissions get a full producer slot before the next mempool poll. This only
+# aligns the measurement; it does not change block or CPU limits.
+deadline = time.monotonic() + 30
+last_head = int(info.get("head_block_num", 0))
+while time.monotonic() < deadline:
+    time.sleep(0.1)
+    poll_status, poll_info = post("/v1/chain/get_info", {})
+    if poll_status != 200:
+        continue
+    current_head = int(poll_info.get("head_block_num", 0))
+    if current_head <= last_head:
+        continue
+    block_status, block = post("/v1/chain/get_block", {"block_num_or_id": current_head})
+    if block_status == 200 and block.get("transactions") == []:
+        info = poll_info
+        last_head = current_head
+        print(f"post-cut transfers: aligned burst after empty block {current_head}")
+        break
+    last_head = current_head
+else:
+    fail("no empty successor block appeared within 30 seconds; refusing to "
+         "measure block packing during unrelated transaction traffic")
 try:
     head = int(info["head_block_num"])
     block_id = bytes.fromhex(info["head_block_id"])
     prefix = int.from_bytes(block_id[8:12], "little")
 except (KeyError, TypeError, ValueError) as error:
     fail(f"malformed get_info head: {error}")
+# Only send through nodes with the same chain and the exact reference block
+# used to sign this burst. A merely reachable but lagging validator can reject
+# a fresh TAPOS reference, so exclude it from ingress until it catches up.
+live_endpoints = []
+for endpoint in endpoints:
+    endpoint_status, endpoint_info = post("/v1/chain/get_info", {}, endpoint)
+    if endpoint_status != 200 or endpoint_info.get("chain_id", "").lower() != chain:
+        continue
+    try:
+        endpoint_head = int(endpoint_info["head_block_num"])
+    except (KeyError, TypeError, ValueError):
+        continue
+    if endpoint_head < head:
+        continue
+    reference_status, reference_block = post(
+        "/v1/chain/get_block", {"block_num_or_id": head}, endpoint)
+    reference_id = reference_block.get("id")
+    if (reference_status == 200 and isinstance(reference_id, str) and
+            reference_id.lower() == info["head_block_id"].lower()):
+        live_endpoints.append(endpoint)
+if len(live_endpoints) < min(2, len(endpoints)):
+    fail(f"only {len(live_endpoints)} successor RPCs share the burst TAPOS block; "
+         f"need {min(2, len(endpoints))} before measuring block packing")
 expiration = int(time.time()) + 1800
 prepared = []
 for index in range(count):
@@ -125,22 +177,32 @@ for index in range(count):
         "packed_trx": params["packed_trx"],
     }))
 
-def submit(item):
+def submit(item, endpoint_index):
     index, txid, body = item
-    http, result = post("/v1/chain/push_transaction", body)
+    http, result = post("/v1/chain/push_transaction", body, live_endpoints[endpoint_index])
     if http != 200 or result.get("transaction_id") != txid:
         fail(f"transfer {index + 1}/200 was not acknowledged with its transaction id (HTTP {http})")
-    return index, {"txid": txid, "http_status": http, "expiration_ms": expiration * 1000}
+    return index, {"txid": txid, "http_status": http, "expiration_ms": expiration * 1000,
+                   "successor_rpc_index": endpoint_index}
 
 rows = [None] * count
+submit_started = time.monotonic()
 with ThreadPoolExecutor(max_workers=count) as pool:
-    futures = [pool.submit(submit, item) for item in prepared]
+    futures = [pool.submit(submit, item, index % len(live_endpoints))
+               for index, item in enumerate(prepared)]
     for future in as_completed(futures):
         index, row = future.result()
         rows[index] = row
+submit_seconds = time.monotonic() - submit_started
+endpoint_counts = [sum(row["successor_rpc_index"] == index for row in rows)
+                   for index in range(len(live_endpoints))]
+if any(count == 0 for count in endpoint_counts):
+    fail(f"successor RPC distribution left a live endpoint unused: {endpoint_counts!r}")
 
 pathlib.Path(output).write_text(json.dumps(rows, indent=2) + "\n")
-print(f"post-cut transfers: admitted exactly {len(rows)} signed transfers")
+print(f"post-cut transfers: admitted exactly {len(rows)} signed transfers across "
+      f"{len(live_endpoints)} successor RPCs in {submit_seconds:.3f}s "
+      f"(per-node counts {endpoint_counts})")
 PY
 
 ledger_result="$(python3 -I "$repo/scripts/ci/ledger-crosscheck.py" \
