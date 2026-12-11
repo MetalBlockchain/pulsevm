@@ -25,7 +25,7 @@ if [[ "${1:-}" == --self-test ]]; then
     node "$clients/required-keys.mjs" --self-test
     node "$clients/idle-expiry.mjs" --self-test
     tmp="$(mktemp -d)"
-    python3 -I -c 'import json,sys; json.dump({"overdraft":{"status":200,"body":{"status":"execution_failed","error":"contract assertion failure: overdrawn balance"}}}, open(sys.argv[1],"w"))' "$tmp/responses.json"
+    python3 -I -c 'import json,sys; json.dump({"overdraft":{"status":200,"body":{"status":"execution_failed","error":"a peer reported that transaction execution failed"},"node_statuses":{"node1":"execution_failed"},"node_errors":{"node1":"apply error: eosio assert failed: overdrawn balance"}}}, open(sys.argv[1],"w"))' "$tmp/responses.json"
     node "$clients/client-matrix.mjs" --responses "$tmp/responses.json"
     rm -rf "$tmp"
     echo "post-live clients: self-test ok (judges go red on regressions; live legs need the network)"
