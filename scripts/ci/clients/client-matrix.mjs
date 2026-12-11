@@ -26,10 +26,12 @@ import { readFile } from 'node:fs/promises';
 
 const text = (body) => JSON.stringify(body ?? {});
 export const CHECKS = {
-  overdraft({ status, body }) {
+  overdraft(response) {
+    const { status, body } = response;
     if (status !== 200) throw new Error(`overdraft status lookup: HTTP ${status}, expected 200`);
     if (body.status !== 'execution_failed') throw new Error(`overdraft: terminal status ${body.status}, expected execution_failed`);
-    if (!String(body.error || '').includes('overdrawn balance')) throw new Error('overdraft: execution error message "overdrawn balance" missing');
+    if (!everyNodeFailed(response)) throw new Error('overdraft status was not execution_failed on every validator');
+    if (!hasErrorEvidence(response, 'overdrawn balance')) throw new Error('overdraft: execution error message "overdrawn balance" missing');
   },
   linkauth_missing_permission(response) {
     const { status, body } = response;
@@ -47,9 +49,11 @@ export const CHECKS = {
       throw new Error('linkauth missing-code refusal is not the exact #75 message "failed to retrieve code for account: <name>"');
     }
   },
-  deleteauth_linked({ status, body }) {
+  deleteauth_linked(response) {
+    const { status, body } = response;
     if (status !== 200 || body.status !== 'execution_failed') throw new Error('deleteauth of a linked permission did not reach execution_failed');
-    if (!String(body.error || '').includes('cannot delete a linked authority; unlink it first.')) {
+    if (!everyNodeFailed(response)) throw new Error('deleteauth linked-permission status was not execution_failed on every validator');
+    if (!hasErrorEvidence(response, 'cannot delete a linked authority; unlink it first.')) {
       throw new Error('deleteauth refusal is not the exact #75 message "cannot delete a linked authority; unlink it first."');
     }
   },
@@ -104,10 +108,10 @@ export function judgeResponses(responses, buildId = '') {
 }
 
 const GOOD = {
-  overdraft: { status: 200, body: { status: 'execution_failed', error: 'contract assertion failure: overdrawn balance' } },
+  overdraft: { status: 200, body: { status: 'execution_failed', error: 'a peer reported that transaction execution failed' }, node_statuses: { node1: 'execution_failed' }, node_errors: { node1: 'apply error: eosio assert failed: overdrawn balance' } },
   linkauth_missing_permission: { status: 200, body: { status: 'execution_failed', error: 'a peer reported that transaction execution failed' }, node_statuses: { node1: 'execution_failed' }, node_errors: { node1: 'transaction error: failed to retrieve permission: nosuchperm' } },
   linkauth_missing_code: { status: 200, body: { status: 'execution_failed', error: 'failed to retrieve code for account: nosuchcode' }, node_statuses: { node1: 'execution_failed' } },
-  deleteauth_linked: { status: 200, body: { status: 'execution_failed', error: "cannot delete a linked authority; unlink it first. 'eosio@spending' is linked to eosio.token::transfer" } },
+  deleteauth_linked: { status: 200, body: { status: 'execution_failed', error: 'a peer reported that transaction execution failed' }, node_statuses: { node1: 'execution_failed' }, node_errors: { node1: "action validation error: cannot delete a linked authority; unlink it first. 'eosio@spending' is linked to eosio.token::transfer" } },
   get_block_minus_one: { status: 400, body: { error: { name: 'unknown_block_exception' } } },
   producers_by_total_votes: { status: 200, body: { rows: [{ owner: 'prod1', total_votes: '1.0' }] } },
   staked_voter_account: { status: 200, body: { voter_info: {}, total_resources: {}, self_delegated_bandwidth: {} } },
@@ -120,14 +124,14 @@ function selfTest() {
   console.log('self-test ok: every matrix entry accepts its expected API answer');
   const reds = {
     'overdraft admitted but not execution-failed': ['overdraft', { status: 200, body: { status: 'admitted' } }],
-    'overdraft missing the assertion message': ['overdraft', { status: 200, body: { status: 'execution_failed', error: 'assertion failed' } }],
+    'overdraft missing the assertion message': ['overdraft', { status: 200, body: { status: 'execution_failed', error: 'a peer reported that transaction execution failed' }, node_statuses: { node1: 'execution_failed' } }],
     'linkauth to missing permission admitted': ['linkauth_missing_permission', { status: 200, body: { status: 'admitted' } }],
     'linkauth refusal with only a permission keyword (not the #75 message)': ['linkauth_missing_permission', { status: 200, body: { status: 'execution_failed', error: 'permission does not exist' } }],
     'linkauth missing-code refusal with only an account keyword': ['linkauth_missing_code', { status: 200, body: { status: 'execution_failed', error: 'code account does not exist' } }],
     'peer execution-failed status without source error evidence': ['linkauth_missing_permission', { status: 200, body: { status: 'execution_failed', error: 'a peer reported that transaction execution failed' }, node_statuses: { node1: 'execution_failed' } }],
     'validator log error without detailed API response': ['linkauth_missing_permission', { status: 200, body: { status: 'execution_failed', error: 'a peer reported that transaction execution failed' }, node_statuses: { node1: 'execution_failed' }, source_error_evidence: 'transaction error: failed to retrieve permission: nosuchperm', source_error_log: 'node-restart-1.log' }],
     'deleteauth of linked permission admitted': ['deleteauth_linked', { status: 200, body: { status: 'admitted' } }],
-    'deleteauth refusal mentioning a link but not the #75 message': ['deleteauth_linked', { status: 200, body: { status: 'execution_failed', error: 'permission is linked' } }],
+    'deleteauth refusal mentioning a link but not the #75 message': ['deleteauth_linked', { status: 200, body: { status: 'execution_failed', error: 'a peer reported that transaction execution failed' }, node_statuses: { node1: 'execution_failed' }, node_errors: { node1: 'permission is linked' } }],
     'get_block -1 answering 500': ['get_block_minus_one', { status: 500, body: { error: { name: 'unknown_block_exception' } } }],
     'float64 producers query returning no rows': ['producers_by_total_votes', { status: 200, body: { rows: [] } }],
     'voter_info null': ['staked_voter_account', { status: 200, body: { voter_info: null, total_resources: {}, self_delegated_bandwidth: {} } }],
