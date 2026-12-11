@@ -155,15 +155,37 @@ attempt() { # n -> 0 exercised, 3 not exercised; exits on failure
 # pre-expiry inclusion before the expiry boundary being tested.
 attempt_syncing() { # n -> 0 exercised, 3 not exercised; exits on failure
     local a="$1" target="${EXPIRY_TARGET_NODE:-5}" behind="${EXPIRY_SYNC_BEHIND_BLOCKS:-120}"
-    local tx exp_s exp_ms timeline="$WORK/expiry-syncing-attempt-$1.txt" rc=0 now end_at peer_url target_url stopped_head saved_url hold_ms
+    local tx exp_s exp_ms timeline="$WORK/expiry-syncing-attempt-$1.txt" rc=0 now end_at peer_url target_url stopped_head saved_url hold_ms baseline summary_file peer_target
     peer_url="$(node_url "$POLL_NODE")"; target_url="$(node_url "$target")"
     [[ "$target" != "$POLL_NODE" ]] || fail "EXPIRY_TARGET_NODE must differ from the submitting peer (node$POLL_NODE)"
     : >"$timeline"
-    say "syncing attempt $a: stopping target node$target; peers run $behind blocks ahead under load"
+    say "syncing attempt $a: stopping target node$target before the baseline snapshot; peers will run at least $behind blocks ahead under load"
     stopped_head="$(node_head "$target")"
     node_stop_clean "$target"
+
+    # Stop the target before the baseline is produced. If it is already at
+    # the baseline, it can replay forward without applying a snapshot, which
+    # would leave the C15 state-sync path untested.
+    baseline="${EXPIRY_SYNC_BASE_HEIGHT:-${PULSEVM_STATE_SUMMARY_INTERVAL:-0}}"
+    if [[ "$baseline" =~ ^[1-9][0-9]*$ ]]; then
+        wait_head_at_least "$baseline" 900
+        summary_file=""
+        summary_dir="$(node_data_dir "$POLL_NODE")"
+        for _ in $(seq 1 60); do
+            summary_file="$(find "$summary_dir" -type f -name "${baseline}.summary" -print -quit 2>/dev/null)"
+            [[ -n "$summary_file" ]] && break
+            sleep 1
+        done
+        [[ -n "$summary_file" ]] || fail "syncing baseline summary at height $baseline was not built"
+        say "syncing baseline summary available at height $baseline while target node$target is offline"
+    fi
+
     tx_load_start "$POLL_NODE" 0.3
-    wait_head_at_least $((stopped_head + behind)) 900
+    peer_target=$((stopped_head + behind))
+    if [[ "$baseline" =~ ^[1-9][0-9]*$ ]] && (( baseline + behind > peer_target )); then
+        peer_target=$((baseline + behind))
+    fi
+    wait_head_at_least "$peer_target" 900
     exp_s=$(( $(date +%s) + LEAD )); exp_ms=$((exp_s * 1000))
     tx="$(send_newaccount "$peer_url" exp "$LEAD")" || { tx_load_stop; fail "syncing attempt $a: peer node$POLL_NODE refused the transaction"; }
     say "syncing attempt $a: tx $tx gossiped via peer node$POLL_NODE (expires at $exp_s); keeping target node$target offline through expiry"
@@ -208,21 +230,6 @@ attempt_syncing() { # n -> 0 exercised, 3 not exercised; exits on failure
 }
 
 VARIANT="${EXPIRY_VARIANT:-slowblock}"
-if [[ "$VARIANT" == syncing ]]; then
-    baseline="${EXPIRY_SYNC_BASE_HEIGHT:-${PULSEVM_STATE_SUMMARY_INTERVAL:-0}}"
-    if [[ "$baseline" =~ ^[1-9][0-9]*$ ]]; then
-        wait_head_at_least "$baseline" 900
-        summary_file=""
-        summary_dir="$(node_data_dir "$POLL_NODE")"
-        for _ in $(seq 1 60); do
-            summary_file="$(find "$summary_dir" -type f -name "${baseline}.summary" -print -quit 2>/dev/null)"
-            [[ -n "$summary_file" ]] && break
-            sleep 1
-        done
-        [[ -n "$summary_file" ]] || fail "syncing baseline summary at height $baseline was not built"
-        say "syncing baseline summary available at height $baseline"
-    fi
-fi
 exercised=0
 for a in $(seq 1 "$ATTEMPTS"); do
     rc=0
