@@ -34,8 +34,9 @@
 # run EXPIRY_SYNC_BEHIND_BLOCKS (default 120) ahead under load, a short-
 # expiry transaction is submitted to a peer (never to the target), and the
 # target is restarted so it catches up through the blocks that decide the
-# transaction's fate. The C15 workflow lowers the summary interval and
-# state-sync threshold so this short chain actually takes the snapshot path.
+# transaction's fate. The C15 workflow creates a summary baseline, then uses
+# an interval longer than the transaction window so the inclusion stays in
+# replay after that snapshot instead of being skipped by a newer snapshot.
 # The target's getTransactionStatus is polled from
 # before its restart (errors while down are recorded as `error`; the judge
 # ignores them). Since the syncing RPC can be unavailable until the block is
@@ -166,7 +167,7 @@ attempt_syncing() { # n -> 0 exercised, 3 not exercised; exits on failure
     exp_s=$(( $(date +%s) + LEAD )); exp_ms=$((exp_s * 1000))
     tx="$(send_newaccount "$peer_url" exp "$LEAD")" || { tx_load_stop; fail "syncing attempt $a: peer node$POLL_NODE refused the transaction"; }
     say "syncing attempt $a: tx $tx gossiped via peer node$POLL_NODE (expires at $exp_s); keeping target node$target offline through expiry"
-    end_at=$((exp_ms + 180000))
+    end_at=$((exp_ms + ${EXPIRY_SYNC_CATCHUP_SECS:-360} * 1000))
     local final_since=0
     # poll_status reads the global $url (the slow-block path's node); point it
     # at the syncing target, including honest transport errors while it is down.
@@ -207,6 +208,21 @@ attempt_syncing() { # n -> 0 exercised, 3 not exercised; exits on failure
 }
 
 VARIANT="${EXPIRY_VARIANT:-slowblock}"
+if [[ "$VARIANT" == syncing ]]; then
+    baseline="${EXPIRY_SYNC_BASE_HEIGHT:-${PULSEVM_STATE_SUMMARY_INTERVAL:-0}}"
+    if [[ "$baseline" =~ ^[1-9][0-9]*$ ]]; then
+        wait_head_at_least "$baseline" 900
+        summary_file=""
+        summary_dir="$(node_data_dir "$POLL_NODE")"
+        for _ in $(seq 1 60); do
+            summary_file="$(find "$summary_dir" -type f -name "${baseline}.summary" -print -quit 2>/dev/null)"
+            [[ -n "$summary_file" ]] && break
+            sleep 1
+        done
+        [[ -n "$summary_file" ]] || fail "syncing baseline summary at height $baseline was not built"
+        say "syncing baseline summary available at height $baseline"
+    fi
+fi
 exercised=0
 for a in $(seq 1 "$ATTEMPTS"); do
     rc=0

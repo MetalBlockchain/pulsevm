@@ -504,11 +504,14 @@ jobs:
           PULSEVM_PROBE_BIN: ${{ runner.temp }}/bin/make_probe_tx
           COMPAT_WORK_DIR: ${{ runner.temp }}/work-syncing
           EXPIRY_VARIANT: syncing
-          # Exercise the actual snapshot-install path in a short compat chain;
-          # 120 blocks is below the production 1024-block threshold.
-          PULSEVM_STATE_SUMMARY_INTERVAL: '16'
+          # Keep one summary behind the late inclusion: replay after that
+          # snapshot must see it, rather than a newer snapshot skipping its
+          # transaction-status history.
+          PULSEVM_STATE_SUMMARY_INTERVAL: '512'
           PULSEVM_STATE_SUMMARY_MIN_AGE: '2'
           PULSEVM_STATE_SYNC_MIN_BLOCKS_BEHIND: '64'
+          EXPIRY_SYNC_BASE_HEIGHT: '512'
+          EXPIRY_SYNC_CATCHUP_SECS: '360'
           # Let the peers include the transaction before expiry, then keep
           # the target offline through expiry so its first snapshot-backed
           # status is a late observation of a pre-expiry inclusion.
