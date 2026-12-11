@@ -187,6 +187,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/evidence"
           cp "$RUNNER_TEMP"/*.log "$RUNNER_TEMP/evidence/" 2>/dev/null || true
           find "$HANDOVER_WORK_DIR" -maxdepth 2 -name '*.log' -exec cp {} "$RUNNER_TEMP/evidence/" \; 2>/dev/null || true
+          find "$HANDOVER_WORK_DIR/hooks" -maxdepth 1 -name '*.json' -exec cp {} "$RUNNER_TEMP/evidence/" \; 2>/dev/null || true
           find /tmp -maxdepth 4 -path '*node[1-5]/logs/*.log' -exec sh -c 'cp "$1" "$2/$(echo "$1" | tr / _)"' _ {} "$RUNNER_TEMP/evidence" \; 2>/dev/null || true
           cp "$HANDOVER_WORK_DIR"/*.json "$RUNNER_TEMP/evidence/" 2>/dev/null || true
           docker ps -a > "$RUNNER_TEMP/evidence/docker-ps.txt" 2>&1 || true

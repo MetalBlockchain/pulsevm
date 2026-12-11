@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
-# Prepare 200 uniquely memoed fixture-token transfers against one head and
-# submit them concurrently across the successor validators. Keep all but one
-# per non-primary RPC on the primary so the scheduled producer can pack the
-# burst into a block, while still exercising shared mempool/gossip ingress on
-# every successor RPC.
+# Prepare 200 uniquely memoed fixture-token transfers against one head and push
+# every one of them to every successor validator. A validator packs a block
+# from its own mempool only, and gossip delivers a burst it was not sent at
+# roughly 100-150 transactions/s: a spread burst is therefore split across the
+# blocks the successors happen to build (observed 98/85/17, so no block reached
+# the 100-transfer packing proof). Pushing the whole burst to every live RPC
+# leaves whichever validator produces next holding all 200, so the burst is
+# packed until the block CPU budget stops it rather than until gossip catches
+# up, while every successor RPC still exercises its ingress path.
 set -euo pipefail
 
 repo="${REPO_ROOT:?run-handover hook is missing REPO_ROOT}"
@@ -182,33 +186,34 @@ def submit(item, endpoint_index):
     index, txid, body = item
     http, result = post("/v1/chain/push_transaction", body, live_endpoints[endpoint_index])
     if http != 200 or result.get("transaction_id") != txid:
-        fail(f"transfer {index + 1}/200 was not acknowledged with its transaction id (HTTP {http})")
-    return index, {"txid": txid, "http_status": http, "expiration_ms": expiration * 1000,
-                   "successor_rpc_index": endpoint_index}
+        fail(f"transfer {index + 1}/200 was not acknowledged with its transaction id "
+             f"(HTTP {http}, RPC {endpoint_index})")
+    return index, endpoint_index
 
-rows = [None] * count
+rows = [{"txid": txid, "http_status": 200, "expiration_ms": expiration * 1000,
+         "successor_rpc_indexes": []}
+        for _index, txid, _body in prepared]
 submit_started = time.monotonic()
-with ThreadPoolExecutor(max_workers=count) as pool:
-    primary_batch = count - (len(live_endpoints) - 1)
-    def endpoint_for(index):
-        if index < primary_batch or len(live_endpoints) == 1:
-            return 0
-        return 1 + (index - primary_batch) % (len(live_endpoints) - 1)
-    futures = [pool.submit(submit, item, endpoint_for(index))
-               for index, item in enumerate(prepared)]
+pushes = [(item, endpoint_index)
+          for item in prepared
+          for endpoint_index in range(len(live_endpoints))]
+with ThreadPoolExecutor(max_workers=len(pushes)) as pool:
+    futures = [pool.submit(submit, item, endpoint_index)
+               for item, endpoint_index in pushes]
     for future in as_completed(futures):
-        index, row = future.result()
-        rows[index] = row
+        index, endpoint_index = future.result()
+        rows[index]["successor_rpc_indexes"].append(endpoint_index)
 submit_seconds = time.monotonic() - submit_started
-endpoint_counts = [sum(row["successor_rpc_index"] == index for row in rows)
-                   for index in range(len(live_endpoints))]
-if any(count == 0 for count in endpoint_counts):
-    fail(f"successor RPC distribution left a live endpoint unused: {endpoint_counts!r}")
+unacknowledged = [index + 1 for index, row in enumerate(rows)
+                  if sorted(row["successor_rpc_indexes"]) != list(range(len(live_endpoints)))]
+if unacknowledged:
+    fail(f"transfers {unacknowledged[:10]} were not acknowledged by every live "
+         f"successor RPC")
 
 pathlib.Path(output).write_text(json.dumps(rows, indent=2) + "\n")
-print(f"post-cut transfers: admitted exactly {len(rows)} signed transfers across "
+print(f"post-cut transfers: admitted exactly {len(rows)} signed transfers on each of "
       f"{len(live_endpoints)} successor RPCs in {submit_seconds:.3f}s "
-      f"(per-node counts {endpoint_counts})")
+      f"({len(pushes)} pushes)")
 PY
 
 ledger_result="$(python3 -I "$repo/scripts/ci/ledger-crosscheck.py" \
