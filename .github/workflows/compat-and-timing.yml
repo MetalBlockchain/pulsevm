@@ -512,7 +512,9 @@ jobs:
           # Let the peers include the transaction before expiry, then keep
           # the target offline through expiry so its first snapshot-backed
           # status is a late observation of a pre-expiry inclusion.
-          EXPIRY_LEAD_SECS: '20'
+          # Hosted peers under the 0.3 tx/s load need a wider inclusion window
+          # before expiry; 20 seconds repeatedly ended before a block carried it.
+          EXPIRY_LEAD_SECS: '120'
           EXPIRY_SYNC_HOLD_PAST_SECS: '1'
         run: |
           set -o pipefail
