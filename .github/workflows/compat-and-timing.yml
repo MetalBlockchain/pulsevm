@@ -506,10 +506,12 @@ jobs:
           EXPIRY_VARIANT: syncing
           # Keep one summary behind the late inclusion: replay after that
           # snapshot must see it, rather than a newer snapshot skipping its
-          # transaction-status history.
+          # transaction-status history. Use the fastest supported empty-block
+          # cadence here so warming to the baseline height stays practical in CI.
           PULSEVM_STATE_SUMMARY_INTERVAL: '512'
           PULSEVM_STATE_SUMMARY_MIN_AGE: '2'
           PULSEVM_STATE_SYNC_MIN_BLOCKS_BEHIND: '64'
+          PULSEVM_EMPTY_BLOCK_INTERVAL_MS: '500'
           EXPIRY_SYNC_BASE_HEIGHT: '512'
           EXPIRY_SYNC_CATCHUP_SECS: '360'
           # Let the peers include the transaction before expiry, then keep
