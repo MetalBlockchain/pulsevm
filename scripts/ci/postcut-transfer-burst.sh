@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Prepare 200 uniquely memoed fixture-token transfers against one head and
-# submit them concurrently across the successor validators. Keep a majority on
-# the primary RPC so the scheduled producer has enough of the burst locally to
-# exercise block packing, while sending the rest through every other RPC to
-# retain coverage of the shared mempool/gossip path.
+# submit them concurrently across the successor validators. Keep all but one
+# per non-primary RPC on the primary so the scheduled producer can pack the
+# burst into a block, while still exercising shared mempool/gossip ingress on
+# every successor RPC.
 set -euo pipefail
 
 repo="${REPO_ROOT:?run-handover hook is missing REPO_ROOT}"
@@ -189,7 +189,7 @@ def submit(item, endpoint_index):
 rows = [None] * count
 submit_started = time.monotonic()
 with ThreadPoolExecutor(max_workers=count) as pool:
-    primary_batch = 120
+    primary_batch = count - (len(live_endpoints) - 1)
     def endpoint_for(index):
         if index < primary_batch or len(live_endpoints) == 1:
             return 0
