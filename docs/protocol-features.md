@@ -19,11 +19,12 @@ runtime experiments, contract-controlled activations, or a replacement for
 deploying code that implements the new rules.
 
 > **Current status:** genesis and minimum-supported protocol versions are `1`;
-> stable and `nightly` builds support through version `4`. Version `2` enables
+> stable and `nightly` builds support through version `5`. Version `2` enables
 > metered WASM start sections; version `3` separately
 > enables CPU accounting in points; version `4` makes `newaccount` refuse
-> WebAuthn authority keys unless WEBAUTHN_KEY is active. The cutover schedules
-> version `3` at H+1; see section 14 for whether to add version `4`. Each activation still
+> WebAuthn authority keys unless WEBAUTHN_KEY is active; version `5` enables
+> ML-DSA account keys, transaction signatures, and verification intrinsics.
+> The cutover schedules version `3` at H+1. Each activation still
 > requires a common `protocol_upgrades` schedule and all validators running a
 > binary that reports support for the target version.
 
@@ -53,8 +54,8 @@ safe rollout into a chain halt.
 | `PLUGIN_VERSION` | Compatibility version for the rpcchainvm connection between MetalGo and the PulseVM process. It does not select chain rules. |
 | `GENESIS_PROTOCOL_VERSION` | Protocol version used before the first scheduled upgrade. It is currently `1`. |
 | `MIN_SUPPORTED_PROTOCOL_VERSION` | Oldest chain protocol this binary can execute. It is currently `1`. |
-| `STABLE_PROTOCOL_VERSION` | Newest version compiled into a normal production build. It is currently `4`. |
-| `NIGHTLY_PROTOCOL_VERSION` | Newest version compiled when the aggregate `nightly` Cargo feature is enabled. It is currently `4`. |
+| `STABLE_PROTOCOL_VERSION` | Newest version compiled into a normal production build. It is currently `5`. |
+| `NIGHTLY_PROTOCOL_VERSION` | Newest version compiled when the aggregate `nightly` Cargo feature is enabled. It is currently `5`. |
 | `PROTOCOL_VERSION` | Newest version this particular binary can execute: stable maximum normally, nightly maximum in a `nightly` build. It is not the version active at the current head. |
 | `protocol_feature_*` Cargo feature | Temporary compile-time gate that includes one unfinished implementation. It does not activate the implementation. |
 | `nightly` Cargo feature | Aggregate compile-time gate for all unfinished protocol implementations. It is unrelated to the Rust nightly toolchain. |
@@ -802,3 +803,13 @@ chain; see `docs/xpr-cutover-operations.md`.
 Tests: the `webauthn_*` and `a_block_from_a_release_without_the_rule_*` tests in
 `controller.rs` cover below, at, and after activation, the active-feature case,
 a restart across the boundary, and a v3-only schedule.
+
+## 15. ML-DSA keys and transaction signatures (version 5)
+
+`MlDsa` enables FIPS 204 ML-DSA-44, -65, and -87 authority keys, transaction
+signature envelopes, and the `verify_mldsa` / `assert_verify_mldsa` WASM
+intrinsics. It is assigned version 5 so it does not reuse the existing v2, v3,
+or v4 consensus rules. See [ml-dsa.md](./ml-dsa.md) for wire formats, key and
+signature limits, CPU costs, and the migration constraints. Do not schedule v5
+until the pinned implementation has completed cryptographic review, the cost
+model is calibrated, and every consensus node reports support for version 5.
