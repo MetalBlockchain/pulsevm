@@ -120,8 +120,371 @@ pub(crate) fn abort_on_fatal_consistency(operation: &str, error: &ChainError) ->
     std::process::abort()
 }
 
+/// Whether a block is at or below the accepted head, so already decided.
+fn block_is_decided_history(block_height: u32, accepted_height: u32) -> bool {
+    block_height <= accepted_height
+}
+
+/// The log threshold for a `PULSEVM_LOG_LEVEL` value: info by default, and an
+/// unrecognised value also means info rather than silencing or flooding the log.
+fn log_level_filter(value: Option<&str>) -> spdlog::LevelFilter {
+    use spdlog::{
+        Level,
+        LevelFilter,
+    };
+    match value
+        .map(|text| text.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("trace") => LevelFilter::All,
+        Some("debug") => LevelFilter::MoreSevereEqual(Level::Debug),
+        Some("warn") | Some("warning") => LevelFilter::MoreSevereEqual(Level::Warn),
+        Some("error") => LevelFilter::MoreSevereEqual(Level::Error),
+        _ => LevelFilter::MoreSevereEqual(Level::Info),
+    }
+}
+
+#[cfg(test)]
+mod decided_history_tests {
+    use super::block_is_decided_history;
+
+    #[test]
+    fn only_blocks_above_the_head_are_news() {
+        assert!(block_is_decided_history(10, 10), "the head itself");
+        assert!(block_is_decided_history(3, 10), "history");
+        assert!(!block_is_decided_history(11, 10), "the next block");
+        assert!(!block_is_decided_history(500, 10), "far ahead");
+    }
+}
+
+/// Whether a state summary at `target_height` should be installed by a node at
+/// `last_accepted`. A summary at or below the node's own height gains nothing, and
+/// one within `min_blocks_behind` blocks is closer to a catch-up than a rebase.
+fn state_sync_is_worth_it(target_height: u64, last_accepted: u64, min_blocks_behind: u64) -> bool {
+    target_height > last_accepted.saturating_add(min_blocks_behind)
+}
+
+fn validate_dead_chain_shutdown_setting(config_bytes: &[u8]) -> Result<(), String> {
+    let timeout = serde_json::from_slice::<serde_json::Value>(config_bytes)
+        .ok()
+        .and_then(|config| config.get("dead_chain_shutdown_after_secs")?.as_u64())
+        .unwrap_or(0);
+    if timeout == 0 {
+        return Ok(());
+    }
+    Err("dead_chain_shutdown_after_secs is unsupported: the VM plugin cannot stop or unadvertise its MetalGo host; use a host-level health check and supervisor".into())
+}
+
+#[cfg(test)]
+mod summary_format_warning_tests {
+    use super::summary_format_mismatch_warning;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn an_old_format_summary_warns_once_naming_both_formats() {
+        let latch = AtomicBool::new(false);
+        let mut old = b"PVMSUM02".to_vec();
+        old.extend_from_slice(&[1u8; 40]);
+        let message = summary_format_mismatch_warning(&old, &latch).expect("first offer warns");
+        assert!(
+            message.contains("PVMSUM02") && message.contains("PVMSUM03"),
+            "{message}"
+        );
+        assert!(message.contains("replaying blocks"));
+        assert!(
+            summary_format_mismatch_warning(&old, &latch).is_none(),
+            "later offers are not repeated"
+        );
+    }
+
+    #[test]
+    fn a_current_or_unrelated_summary_does_not_warn() {
+        let latch = AtomicBool::new(false);
+        assert!(summary_format_mismatch_warning(b"PVMSUM03rest", &latch).is_none());
+        assert!(summary_format_mismatch_warning(&[0u8; 32], &latch).is_none());
+        assert!(
+            !latch.load(std::sync::atomic::Ordering::Relaxed),
+            "latch untouched"
+        );
+    }
+}
+
+#[cfg(test)]
+mod dead_chain_setting_tests {
+    use super::validate_dead_chain_shutdown_setting;
+
+    #[test]
+    fn refuses_the_unsafe_in_plugin_shutdown_setting() {
+        assert!(
+            validate_dead_chain_shutdown_setting(br#"{"dead_chain_shutdown_after_secs":0}"#)
+                .is_ok()
+        );
+        let error =
+            validate_dead_chain_shutdown_setting(br#"{"dead_chain_shutdown_after_secs":3600}"#)
+                .unwrap_err();
+        assert!(error.contains("cannot stop or unadvertise its MetalGo host"));
+    }
+}
+
+#[cfg(test)]
+mod state_sync_threshold_tests {
+    use super::state_sync_is_worth_it;
+
+    #[test]
+    fn a_node_a_few_blocks_behind_catches_up_instead_of_syncing() {
+        assert!(!state_sync_is_worth_it(100, 100, 1024), "already there");
+        assert!(
+            !state_sync_is_worth_it(95, 100, 1024),
+            "ahead of the summary"
+        );
+        assert!(
+            !state_sync_is_worth_it(105, 100, 1024),
+            "five blocks behind"
+        );
+        assert!(
+            !state_sync_is_worth_it(1124, 100, 1024),
+            "exactly at the limit"
+        );
+        assert!(state_sync_is_worth_it(1125, 100, 1024), "one block past it");
+        assert!(state_sync_is_worth_it(1_000_000, 0, 1024), "a fresh node");
+    }
+
+    #[test]
+    fn a_zero_threshold_syncs_whenever_a_summary_is_ahead() {
+        assert!(state_sync_is_worth_it(101, 100, 0));
+        assert!(!state_sync_is_worth_it(100, 100, 0));
+    }
+
+    #[test]
+    fn a_huge_threshold_cannot_overflow() {
+        assert!(!state_sync_is_worth_it(u64::MAX, u64::MAX - 1, u64::MAX));
+        assert!(!state_sync_is_worth_it(5, u64::MAX, 1024));
+    }
+}
+
+#[cfg(test)]
+mod engine_event_tests {
+    use super::{
+        next_engine_event,
+        vm,
+    };
+    use std::{
+        sync::{
+            Arc,
+            atomic::{
+                AtomicBool,
+                Ordering,
+            },
+        },
+        time::Duration,
+    };
+    use tokio::sync::Notify;
+
+    async fn ready_now() {}
+
+    async fn never() {
+        std::future::pending::<()>().await
+    }
+
+    // Paul's hang: transactions pending while the node state-syncs. The pool is
+    // always ready, yet the engine must only ever be told the sync finished.
+    #[tokio::test]
+    async fn a_pending_transaction_does_not_end_a_state_sync_wait() {
+        let syncing = AtomicBool::new(true);
+        let done = Arc::new(Notify::new());
+        let (idle, changed) = (AtomicBool::new(false), Notify::new());
+        let wait = next_engine_event(&syncing, &idle, &changed, ready_now, &done);
+        tokio::pin!(wait);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut wait)
+                .await
+                .is_err(),
+            "reported an event while syncing without the sync having finished"
+        );
+        done.notify_one();
+        assert_eq!(wait.await, vm::Message::StateSyncFinished);
+    }
+
+    #[tokio::test]
+    async fn a_ready_pool_builds_when_the_engine_is_not_syncing() {
+        let syncing = AtomicBool::new(false);
+        let done = Notify::new();
+        let (idle, changed) = (AtomicBool::new(false), Notify::new());
+        assert_eq!(
+            next_engine_event(&syncing, &idle, &changed, ready_now, &done).await,
+            vm::Message::BuildBlock
+        );
+    }
+
+    #[tokio::test]
+    async fn the_end_of_a_sync_is_reported_when_not_syncing_too() {
+        // A sync can finish after the host has already left the syncing state.
+        let syncing = AtomicBool::new(false);
+        let done = Notify::new();
+        done.notify_one();
+        let (idle, changed) = (AtomicBool::new(false), Notify::new());
+        assert_eq!(
+            next_engine_event(&syncing, &idle, &changed, never, &done).await,
+            vm::Message::StateSyncFinished
+        );
+    }
+
+    // The engine switches state while a wait is outstanding: a build signal that
+    // arrives after that must be held back, not reported.
+    #[tokio::test]
+    async fn a_build_signal_that_races_the_switch_to_syncing_is_held_back() {
+        let syncing = Arc::new(AtomicBool::new(false));
+        let flag = syncing.clone();
+        let done = Arc::new(Notify::new());
+        let (idle, changed) = (AtomicBool::new(false), Notify::new());
+        let build = move || {
+            let flag = flag.clone();
+            async move {
+                flag.store(true, Ordering::Release);
+            }
+        };
+        let wait = next_engine_event(&syncing, &idle, &changed, build, &done);
+        tokio::pin!(wait);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut wait)
+                .await
+                .is_err()
+        );
+        done.notify_one();
+        assert_eq!(wait.await, vm::Message::StateSyncFinished);
+    }
+    // The heartbeat keeps an idle chain building, so a node restarting into
+    // bootstrap has a build signal ready the whole time. The bootstrapper refuses
+    // it ("unexpected message from the VM"), so nothing may be reported until the
+    // engine moves on.
+    #[tokio::test]
+    async fn a_ready_pool_is_not_reported_while_the_engine_bootstraps() {
+        let syncing = AtomicBool::new(false);
+        let bootstrapping = AtomicBool::new(true);
+        let (changed, done) = (Notify::new(), Notify::new());
+        let wait = next_engine_event(&syncing, &bootstrapping, &changed, ready_now, &done);
+        tokio::pin!(wait);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut wait)
+                .await
+                .is_err(),
+            "reported an event while the engine was bootstrapping"
+        );
+        // Leaving bootstrap wakes the wait, and the pending build goes out.
+        bootstrapping.store(false, Ordering::Release);
+        changed.notify_one();
+        assert_eq!(wait.await, vm::Message::BuildBlock);
+    }
+
+    #[tokio::test]
+    async fn a_build_signal_that_races_the_switch_to_bootstrapping_is_held_back() {
+        let syncing = AtomicBool::new(false);
+        let bootstrapping = Arc::new(AtomicBool::new(false));
+        let flag = bootstrapping.clone();
+        let (changed, done) = (Notify::new(), Notify::new());
+        let build = move || {
+            let flag = flag.clone();
+            async move {
+                flag.store(true, Ordering::Release);
+            }
+        };
+        let wait = next_engine_event(&syncing, &bootstrapping, &changed, build, &done);
+        tokio::pin!(wait);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut wait)
+                .await
+                .is_err()
+        );
+    }
+}
+
+/// The chain config's `log_level`, or none (so the default applies) when it is
+/// not a level. Refusing to initialize instead would stall the chain under
+/// MetalGo over a logging typo, so the bad value is logged loudly and ignored.
+fn configured_log_level(node_config: &NodeConfig) -> Option<spdlog::LevelFilter> {
+    node_config.log_level().unwrap_or_else(|error| {
+        spdlog::error!("INVALID CHAIN CONFIG: {error}; ignoring it and using the default level. Fix the setting.");
+        None
+    })
+}
+
+/// The level to run at once the chain config is read: the config's `log_level`
+/// when it sets one, else `PULSEVM_LOG_LEVEL`, else info.
+fn resolve_log_level(
+    configured: Option<spdlog::LevelFilter>,
+    env: Option<&str>,
+) -> spdlog::LevelFilter {
+    configured.unwrap_or_else(|| log_level_filter(env))
+}
+
+#[cfg(test)]
+mod log_level_tests {
+    use super::{
+        log_level_filter,
+        resolve_log_level,
+    };
+    use spdlog::{
+        Level,
+        LevelFilter,
+    };
+
+    #[test]
+    fn info_unless_asked_and_never_a_surprise() {
+        assert_eq!(
+            log_level_filter(None),
+            LevelFilter::MoreSevereEqual(Level::Info)
+        );
+        assert_eq!(
+            log_level_filter(Some("nonsense")),
+            LevelFilter::MoreSevereEqual(Level::Info)
+        );
+        assert_eq!(
+            log_level_filter(Some(" DEBUG ")),
+            LevelFilter::MoreSevereEqual(Level::Debug)
+        );
+        assert_eq!(log_level_filter(Some("trace")), LevelFilter::All);
+        assert_eq!(
+            log_level_filter(Some("warn")),
+            LevelFilter::MoreSevereEqual(Level::Warn)
+        );
+    }
+
+    #[test]
+    fn the_chain_config_beats_the_environment() {
+        let warn = LevelFilter::MoreSevereEqual(Level::Warn);
+        assert_eq!(resolve_log_level(Some(warn), Some("debug")), warn);
+        assert_eq!(
+            resolve_log_level(None, Some("debug")),
+            LevelFilter::MoreSevereEqual(Level::Debug)
+        );
+        assert_eq!(
+            resolve_log_level(None, None),
+            LevelFilter::MoreSevereEqual(Level::Info)
+        );
+    }
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 10)]
 async fn main() {
+    // Initialize logging. Debug is opt-in (`PULSEVM_LOG_LEVEL=debug` when the
+    // binary is launched directly, `log_level` in the chain config under a host
+    // such as MetalGo, which does not pass its environment to the plugin): at debug
+    // the controller hashes the whole state after every block just to print it,
+    // which a production node should not pay for on every block.
+    spdlog::default_logger().set_level_filter(log_level_filter(
+        std::env::var("PULSEVM_LOG_LEVEL").ok().as_deref(),
+    ));
+
+    {
+        let build = crate::api::BuildInfo::current();
+        spdlog::info!(
+            "pulsevm build {} (write-ahead log {}, state hash {})",
+            build.build_id,
+            build.wal_format,
+            build.state_hash_format
+        );
+    }
+
     let cancel = CancellationToken::new();
     let cancel_ws = cancel.clone();
     let cancel_runtime = cancel.clone();
@@ -172,9 +535,35 @@ async fn main() {
         }
     });
 
+    // A window of refused blocks that ends with nothing more refused is still
+    // reported, so a count is never left unwritten.
+    {
+        let refused = vm.refused_blocks.clone();
+        let started = vm.started;
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+            loop {
+                tick.tick().await;
+                let summary = refused
+                    .lock()
+                    .ok()
+                    .and_then(|mut log| log.flush_if_due(started.elapsed()));
+                if let Some(summary) = summary {
+                    spdlog::warn!("{summary}");
+                }
+            }
+        });
+    }
+
     // Keep listening
     let _ = runtime_handle.await;
     let _ = ws_handle.await;
+
+    // The opt-in dead-chain watchdog shuts down the runtime server itself. Fold
+    // the accepted log into the database just as the host's Shutdown RPC does.
+    if let Err(error) = vm.shutdown_controller().await {
+        error!("could not shut down controller: {error}");
+    }
 
     // Gracefully shutdown
     info!("shutting down...");
@@ -225,6 +614,122 @@ async fn start_runtime_service(
         .await
 }
 
+/// Recent `block_accept` durations, reported at info level so the cost of
+/// accepting a block is visible under the default log config.
+///
+/// The debug start/end pair in `block_accept` cannot do this: debug also makes
+/// the controller hash the whole arena on every accept (see
+/// `Controller::accept_block`), which is the cost D24 measures the absence of
+/// (#128 section 1). This ring only records an `Instant` difference already
+/// bounded to the accept call; it never feeds back into execution, so it is
+/// consensus-neutral.
+///
+/// Cadence: one info line per 20 accepted blocks, i.e. about one line per
+/// 10 s at the usual 2 blocks/s, over the most recent 128 accepts.
+const ACCEPT_TIMING_RING_LEN: usize = 128;
+const ACCEPT_TIMING_REPORT_EVERY: u32 = 20;
+
+struct AcceptTimingReport {
+    count: usize,
+    p50_us: u64,
+    p99_us: u64,
+    max_us: u64,
+}
+
+#[derive(Default)]
+struct AcceptTimingRing {
+    samples_us: std::collections::VecDeque<u64>,
+    since_report: u32,
+}
+
+/// Nearest-rank percentile of an ascending slice: the smallest sample such
+/// that at least `percent` percent of samples are at or below it.
+fn accept_percentile_us(sorted_us: &[u64], percent: usize) -> u64 {
+    if sorted_us.is_empty() {
+        return 0;
+    }
+    let rank = percent.saturating_mul(sorted_us.len()).saturating_add(99) / 100;
+    sorted_us[rank.max(1).min(sorted_us.len()) - 1]
+}
+
+impl AcceptTimingRing {
+    /// Records one accept; returns a report every `ACCEPT_TIMING_REPORT_EVERY`
+    /// accepts and `None` otherwise.
+    fn record(&mut self, duration: Duration) -> Option<AcceptTimingReport> {
+        if self.samples_us.len() == ACCEPT_TIMING_RING_LEN {
+            self.samples_us.pop_front();
+        }
+        self.samples_us
+            .push_back(u64::try_from(duration.as_micros()).unwrap_or(u64::MAX));
+        self.since_report = self.since_report.saturating_add(1);
+        if self.since_report < ACCEPT_TIMING_REPORT_EVERY {
+            return None;
+        }
+        self.since_report = 0;
+        let mut sorted: Vec<u64> = self.samples_us.iter().copied().collect();
+        sorted.sort_unstable();
+        Some(AcceptTimingReport {
+            count: sorted.len(),
+            p50_us: accept_percentile_us(&sorted, 50),
+            p99_us: accept_percentile_us(&sorted, 99),
+            max_us: sorted.last().copied().unwrap_or(0),
+        })
+    }
+}
+
+#[cfg(test)]
+mod accept_timing_tests {
+    use super::{
+        ACCEPT_TIMING_REPORT_EVERY,
+        ACCEPT_TIMING_RING_LEN,
+        AcceptTimingRing,
+        accept_percentile_us,
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn percentiles_are_nearest_rank_on_exact_small_cases() {
+        assert_eq!(accept_percentile_us(&[], 99), 0);
+        assert_eq!(accept_percentile_us(&[7], 50), 7);
+        assert_eq!(accept_percentile_us(&[7], 99), 7);
+        let hundred: Vec<u64> = (1..=100).collect();
+        assert_eq!(accept_percentile_us(&hundred, 50), 50);
+        assert_eq!(accept_percentile_us(&hundred, 99), 99);
+        assert_eq!(accept_percentile_us(&[10, 20], 50), 10);
+        assert_eq!(accept_percentile_us(&[10, 20], 99), 20);
+    }
+
+    #[test]
+    fn reports_only_on_the_cadence_and_the_ring_stays_bounded() {
+        let mut ring = AcceptTimingRing::default();
+        for i in 1..ACCEPT_TIMING_REPORT_EVERY {
+            assert!(
+                ring.record(Duration::from_micros(u64::from(i))).is_none(),
+                "no report before accept {ACCEPT_TIMING_REPORT_EVERY}"
+            );
+        }
+        let report = ring
+            .record(Duration::from_micros(1_000))
+            .expect("the cadence accept reports");
+        assert_eq!(report.count, ACCEPT_TIMING_REPORT_EVERY as usize);
+        assert_eq!(report.max_us, 1_000);
+        assert!(report.p50_us <= report.p99_us && report.p99_us <= report.max_us);
+        // Far more accepts than the ring holds: the oldest are evicted, so a
+        // report never covers more than ACCEPT_TIMING_RING_LEN samples.
+        let mut last = None;
+        for _ in 0..(ACCEPT_TIMING_RING_LEN * 3) {
+            if let Some(report) = ring.record(Duration::from_micros(5)) {
+                last = Some(report);
+            }
+        }
+        let last = last.expect("later cadences keep reporting");
+        assert_eq!(last.count, ACCEPT_TIMING_RING_LEN);
+        assert_eq!(last.p50_us, 5);
+        assert_eq!(last.p99_us, 5);
+        assert_eq!(last.max_us, 5, "the 1 ms outlier was evicted");
+    }
+}
+
 #[derive(Clone)]
 pub struct VirtualMachine {
     server_addr: SocketAddr,
@@ -234,9 +739,74 @@ pub struct VirtualMachine {
     rpc_service: chain::RpcService,
     block_timer: Arc<RwLock<BlockTimer>>,
     ready_to_terminate: Arc<AtomicBool>,
+    controller_shutdown: Arc<AtomicBool>,
     // Fired when a background state sync finishes applying, so `wait_for_event`
     // can report MESSAGE_STATE_SYNC_FINISHED to the engine.
     sync_finished: Arc<tokio::sync::Notify>,
+    // True while the engine has put this VM in the state-syncing state. Read by
+    // `wait_for_event`, which must report nothing but the end of the sync then.
+    engine_state_syncing: Arc<AtomicBool>,
+    engine_state_bootstrapping: Arc<AtomicBool>,
+    engine_state_changed: Arc<tokio::sync::Notify>,
+    started: std::time::Instant,
+    // Refused blocks above the head, gathered into a summary per window.
+    refused_blocks: Arc<std::sync::Mutex<chain::RefusedBlocks>>,
+    // The state summaries this node offers, kept on disk (see chain::SummaryService).
+    summaries: Arc<chain::SummaryService>,
+    // Recent block_accept durations for the periodic info-level timing line.
+    accept_timing: Arc<std::sync::Mutex<AcceptTimingRing>>,
+}
+
+/// What `wait_for_event` reports next.
+///
+/// The host takes one notification per subscription and then waits for its own
+/// signal before subscribing again. A state syncer only accepts the end of the
+/// sync, so a "build a block" sent while it runs is ignored by it and the end of
+/// the sync is never subscribed to: the node stays in state sync until it is
+/// restarted by hand. While the engine has this VM state-syncing, the only event
+/// that may be reported is the sync finishing, whatever the mempool holds.
+///
+/// The bootstrapper refuses a "pending transactions" the same way (it logs an
+/// unexpected message and takes the one notification the host allows). That never
+/// showed while an idle chain had nothing to say, but the heartbeat builds empty
+/// blocks on an idle chain, so a restarting node was told to build while it was
+/// still bootstrapping. During bootstrap nothing is reported until the engine
+/// leaves it; `state_changed` wakes the wait when it does.
+async fn next_engine_event<Build, BuildFuture>(
+    syncing: &AtomicBool,
+    bootstrapping: &AtomicBool,
+    state_changed: &tokio::sync::Notify,
+    build_ready: Build,
+    sync_finished: &tokio::sync::Notify,
+) -> vm::Message
+where
+    Build: Fn() -> BuildFuture,
+    BuildFuture: std::future::Future<Output = ()>,
+{
+    loop {
+        if syncing.load(std::sync::atomic::Ordering::Acquire) {
+            sync_finished.notified().await;
+            return vm::Message::StateSyncFinished;
+        }
+        if bootstrapping.load(std::sync::atomic::Ordering::Acquire) {
+            state_changed.notified().await;
+            continue;
+        }
+        tokio::select! {
+            _ = build_ready() => {
+                // The state may have changed while waiting. The build signal is
+                // dropped if so; the block timer raises it again on its next tick
+                // once the sync is over and transactions are still pending.
+                if syncing.load(std::sync::atomic::Ordering::Acquire)
+                    || bootstrapping.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    continue;
+                }
+                return vm::Message::BuildBlock;
+            }
+            _ = sync_finished.notified() => return vm::Message::StateSyncFinished,
+        }
+    }
 }
 
 impl VirtualMachine {
@@ -256,8 +826,31 @@ impl VirtualMachine {
             rpc_service: rpc_service,
             block_timer,
             ready_to_terminate: Arc::new(AtomicBool::new(false)),
+            controller_shutdown: Arc::new(AtomicBool::new(false)),
             sync_finished: Arc::new(tokio::sync::Notify::new()),
+            engine_state_syncing: Arc::new(AtomicBool::new(false)),
+            engine_state_bootstrapping: Arc::new(AtomicBool::new(false)),
+            engine_state_changed: Arc::new(tokio::sync::Notify::new()),
+            started: std::time::Instant::now(),
+            refused_blocks: Arc::new(std::sync::Mutex::new(chain::RefusedBlocks::default())),
+            summaries: Arc::new(chain::SummaryService::new()),
+            accept_timing: Arc::new(std::sync::Mutex::new(AcceptTimingRing::default())),
         })
+    }
+
+    async fn shutdown_controller(&self) -> Result<(), ChainError> {
+        if self
+            .controller_shutdown
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Ok(());
+        }
+        let result = self.controller.write().await.shutdown();
+        if result.is_err() {
+            self.controller_shutdown
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+        result
     }
 }
 
@@ -414,6 +1007,7 @@ impl Vm for VirtualMachine {
         let genesis_bytes = request.get_ref().genesis_bytes.clone();
         let upgrade_bytes = request.get_ref().upgrade_bytes.clone();
         let db_path = request.get_ref().chain_data_dir.clone();
+        let node_identity = request.get_ref().node_id.clone();
         let server_addr = request.get_ref().server_addr.clone();
         let chain_id: Id = request
             .get_ref()
@@ -421,17 +1015,25 @@ impl Vm for VirtualMachine {
             .clone()
             .try_into()
             .map_err(|_| Status::invalid_argument("invalid chain id"))?;
+        // MetalGo starts the plugin with a minimal environment, so the log level
+        // an operator wants arrives in the chain config, not as a variable.
+        let node_config = NodeConfig::from_bytes(&config_bytes)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        spdlog::default_logger().set_level_filter(resolve_log_level(
+            configured_log_level(&node_config),
+            std::env::var("PULSEVM_LOG_LEVEL").ok().as_deref(),
+        ));
+        let summaries_dir = std::path::Path::new(&db_path).join("summaries");
+        validate_dead_chain_shutdown_setting(&config_bytes).map_err(Status::invalid_argument)?;
         let controller = self.controller.clone();
         // Restoring a full Arena checkpoint is CPU- and I/O-bound. Keep it off
         // the Tokio worker while MetalGo's RPC transport remains responsive.
-        let admission_state = tokio::task::spawn_blocking(move || {
-            let config = NodeConfig::from_bytes(&config_bytes)
-                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        tokio::task::spawn_blocking(move || {
             let mut controller = controller.blocking_write();
-            spdlog::default_logger().set_level_filter(config.log_level);
-            if let Err(error) = controller.initialize_with_node_config(
+            controller.set_node_identity(&node_identity);
+            if let Err(error) = controller.initialize_with_protocol_upgrades(
                 &chain_id,
-                config,
+                &config_bytes,
                 &genesis_bytes,
                 &upgrade_bytes,
                 db_path.as_str(),
@@ -439,15 +1041,42 @@ impl Vm for VirtualMachine {
                 if error.is_fatal_consistency() {
                     abort_on_fatal_consistency("controller initialization", &error);
                 }
+                // MetalGo gets this as a gRPC status and the plugin used to say
+                // nothing of its own, so a node that could not start (a damaged
+                // log, say) looked like a hang with an empty log. Say why here.
+                spdlog::error!("controller initialization failed: {error}");
                 return Err(Status::internal(format!(
                     "could not initialize controller: {error}"
                 )));
             }
-            Ok::<_, Status>(controller.mempool_admission_state())
+            Ok::<_, Status>(())
         })
         .await
         .map_err(|e| Status::internal(format!("controller initialization task failed: {e}")))??;
+        let admission_state = {
+            let controller = self.controller.clone();
+            let mut controller = controller.write().await;
+            let mempool = self.mempool.clone();
+            let mut mempool = mempool.write().await;
+            if let Err(error) = controller
+                .recover_pending_accepted_block(&mut mempool)
+                .await
+            {
+                if error.is_fatal_consistency() {
+                    abort_on_fatal_consistency("accepted-block recovery", &error);
+                }
+                spdlog::error!("accepted-block recovery failed: {error}");
+                return Err(Status::internal(format!(
+                    "could not recover accepted block: {error}"
+                )));
+            }
+            controller.mempool_admission_state()
+        };
         self.rpc_service.set_admission_state(admission_state);
+        // A node that cannot keep summaries still runs; it just offers none.
+        if let Err(error) = self.summaries.open(summaries_dir) {
+            spdlog::warn!("this node will offer no state summaries: {error}");
+        }
         let controller = self.controller.read().await;
 
         let network_manager = Arc::clone(&self.network_manager);
@@ -456,6 +1085,14 @@ impl Vm for VirtualMachine {
 
         let block_timer = self.block_timer.clone();
         let mut block_timer = block_timer.write().await;
+        block_timer.production_enabled = controller.block_production_enabled();
+        block_timer.heartbeat_interval = controller.empty_block_interval();
+        // try_read, not read: this runs every slot and must not queue behind
+        // a build or verify; a busy controller is simply asked next slot.
+        let probed = self.controller.clone();
+        block_timer.head_age = Some(Arc::new(move || {
+            probed.try_read().ok()?.preferred_head_age()
+        }));
         block_timer.start(server_addr.clone()).await;
 
         let last_accepted_block_id = controller.last_accepted_block().id().map_err(|e| {
@@ -489,10 +1126,19 @@ impl Vm for VirtualMachine {
         })?;
 
         // Update state in controller
-        controller.set_state(
-            vm::State::try_from(request.get_ref().state)
-                .map_err(|_| Status::invalid_argument("invalid state"))?,
+        let new_state = vm::State::try_from(request.get_ref().state)
+            .map_err(|_| Status::invalid_argument("invalid state"))?;
+        self.engine_state_syncing.store(
+            new_state == vm::State::StateSyncing,
+            std::sync::atomic::Ordering::Release,
         );
+        self.engine_state_bootstrapping.store(
+            new_state == vm::State::Bootstrapping,
+            std::sync::atomic::Ordering::Release,
+        );
+        // A wait outstanding in a state that reports nothing has to look again.
+        self.engine_state_changed.notify_one();
+        controller.set_state(new_state);
 
         return Ok(Response::new(vm::SetStateResponse {
             last_accepted_id: last_accepted_block_id.into(),
@@ -526,14 +1172,19 @@ impl Vm for VirtualMachine {
         let block_timer = block_timer.read().await;
 
         // Wake on whichever comes first: a block is ready to build, or a
-        // background state sync just finished.
-        let message = tokio::select! {
-            _ = block_timer.wait_for_block_build() => vm::Message::BuildBlock,
-            _ = self.sync_finished.notified() => {
-                info!("state sync finished, notifying engine");
-                vm::Message::StateSyncFinished
-            }
-        };
+        // background state sync just finished. While the engine has this VM
+        // state-syncing only the second may be reported (see next_engine_event).
+        let message = next_engine_event(
+            &self.engine_state_syncing,
+            &self.engine_state_bootstrapping,
+            &self.engine_state_changed,
+            || block_timer.wait_for_block_build(),
+            &self.sync_finished,
+        )
+        .await;
+        if message == vm::Message::StateSyncFinished {
+            info!("state sync finished, notifying engine");
+        }
 
         Ok(Response::new(vm::WaitForEventResponse {
             message: message.into(),
@@ -543,9 +1194,7 @@ impl Vm for VirtualMachine {
     async fn shutdown(&self, _request: Request<()>) -> Result<tonic::Response<()>, Status> {
         let ready_to_terminate = self.ready_to_terminate.clone();
         ready_to_terminate.store(true, std::sync::atomic::Ordering::Relaxed);
-        let controller = self.controller.clone();
-        let mut controller = controller.write().await;
-        if let Err(error) = controller.shutdown() {
+        if let Err(error) = self.shutdown_controller().await {
             if error.is_fatal_consistency() {
                 abort_on_fatal_consistency("controller shutdown", &error);
             }
@@ -569,6 +1218,14 @@ impl Vm for VirtualMachine {
                 .iter()
                 .map(|method| Handler {
                     prefix: format!("/v1/chain/{method}"),
+                    server_addr: self.server_addr.to_string(),
+                }),
+        );
+        handlers.extend(
+            crate::api::nodeos_compat::NODE_HANDLER_METHODS
+                .iter()
+                .map(|method| Handler {
+                    prefix: format!("/v1/node/{method}"),
                     server_addr: self.server_addr.to_string(),
                 }),
         );
@@ -617,7 +1274,17 @@ impl Vm for VirtualMachine {
             Err(error) if error.is_fatal_consistency() => {
                 abort_on_fatal_consistency("block building", &error)
             }
+            Err(error) if error.is_empty_block_skipped() => {
+                // Every producer that is not currently producing lands here on
+                // each wake-up, so it is debug: the real failures below stay at
+                // error level.
+                debug!("no block built: {error}");
+                return Err(Status::internal(format!("could not build block: {error}")));
+            }
             Err(error) => {
+                // A failed build is otherwise silent: MetalGo only retries on
+                // new mempool activity, so log the cause where operators look.
+                error!("could not build block: {error}");
                 return Err(Status::internal(format!("could not build block: {error}")));
             }
         };
@@ -738,12 +1405,46 @@ impl Vm for VirtualMachine {
                 if e.is_fatal_consistency() {
                     abort_on_fatal_consistency("block verification", &e);
                 }
-                warn!(
-                    "could not verify block with id {} and height {}: {:?}",
-                    block.id().unwrap_or_default(),
-                    block.block_num(),
-                    e
-                );
+                // A block at or below the accepted head is decided history: a
+                // peer's copy of a block this node already has, or a fork that
+                // lost. Refusing it is right and is not news, and at about seven
+                // a block it buried the warnings that are. A block above the head
+                // whose parent is unknown is still a warning.
+                let accepted = self
+                    .controller
+                    .read()
+                    .await
+                    .last_accepted_block()
+                    .block_num();
+                if block_is_decided_history(block.block_num(), accepted) {
+                    debug!(
+                        "refused block {} at height {} (accepted head {accepted}): {:?}",
+                        block.id().unwrap_or_default(),
+                        block.block_num(),
+                        e
+                    );
+                } else {
+                    // Above the head: a block this node cannot place yet, usually
+                    // because it is behind. Logged in full once per window, counted
+                    // after that, never hidden (see chain::RefusedBlocks).
+                    let reason = format!("{e:?}");
+                    let (decision, summary) = self
+                        .refused_blocks
+                        .lock()
+                        .map(|mut log| log.note(self.started.elapsed(), block.block_num(), &reason))
+                        .unwrap_or((chain::Refusal::LogInFull, None));
+                    if let Some(summary) = summary {
+                        warn!("{summary}");
+                    }
+                    if decision == chain::Refusal::LogInFull {
+                        warn!(
+                            "could not verify block with id {} and height {}: {:?}",
+                            block.id().unwrap_or_default(),
+                            block.block_num(),
+                            e
+                        );
+                    }
+                }
 
                 return Err(Status::internal(format!(
                     "could not verify block with id {}: {}",
@@ -763,6 +1464,7 @@ impl Vm for VirtualMachine {
         request: Request<vm::BlockAcceptRequest>,
     ) -> Result<tonic::Response<()>, Status> {
         debug!("block_accept called, accepting block...");
+        let accept_started = Instant::now();
         let mut controller = self.controller.write().await;
         let mut mempool = self.mempool.write().await;
         let block_id: Id = request
@@ -782,12 +1484,53 @@ impl Vm for VirtualMachine {
         // keeps RPC readers from observing accepted state while the transaction
         // status cache still says the now-removed transactions are unknown.
         self.rpc_service.note_accepted_block(&accepted_block);
+        // At a summary height, copy the state out now, under the lock already held
+        // (about a second at mainnet size, on every validator at the same block), and
+        // build the summary after both locks are released.
+        let staged = match controller.stage_summary_if_due() {
+            Ok(staged) => staged,
+            Err(error) => {
+                if error.is_fatal_consistency() {
+                    abort_on_fatal_consistency("state-summary staging", &error);
+                }
+                warn!("could not stage a state summary: {error}");
+                None
+            }
+        };
         drop(mempool);
         drop(controller);
+        // Logging only, after both locks are released; a poisoned timing
+        // mutex drops the sample rather than failing the accept.
+        let timing = self
+            .accept_timing
+            .lock()
+            .map(|mut ring| ring.record(accept_started.elapsed()))
+            .unwrap_or(None);
+        if let Some(report) = timing {
+            info!(
+                "block_accept timing: count={} p50_ms={:.3} p99_ms={:.3} max_ms={:.3}",
+                report.count,
+                report.p50_us as f64 / 1_000.0,
+                report.p99_us as f64 / 1_000.0,
+                report.max_us as f64 / 1_000.0,
+            );
+        }
         debug!(
             "block accepted with id {}, returning from block_accept",
             block_id
         );
+        if let Some(staged) = staged {
+            let summaries = self.summaries.clone();
+            tokio::spawn(async move {
+                let height = staged.height();
+                match summaries.build_and_keep(staged).await {
+                    Ok(height) => info!("kept the state summary for height {height}"),
+                    Err(error) => {
+                        warn!("could not build the state summary for height {height}: {error}")
+                    }
+                }
+            });
+        }
 
         Ok(Response::new(()))
     }
@@ -880,10 +1623,11 @@ impl Vm for VirtualMachine {
             }
         };
 
-        let served = {
-            let controller = self.controller.read().await;
-            controller.serve_snapshot_chunk(req.height, &req.hash, req.offset, req.len)
-        };
+        // Read from the kept snapshot's file; the controller is not involved.
+        let served = self
+            .summaries
+            .read_chunk(req.height, req.hash, req.offset, req.len)
+            .await;
         let network = self.network_manager.clone();
         match served {
             Ok(chunk) => {
@@ -961,20 +1705,48 @@ impl Vm for VirtualMachine {
                         // Already known: don't relay again, or gossip would loop.
                         Ok(false) => {}
                         // New and valid: relay onward so it reaches beyond one hop.
-                        Ok(true) => {
-                            let nm = self.network_manager.read().await;
-                            match Gossipable::new(GossipType::Transaction, tx) {
-                                Ok(msg) => {
-                                    if let Err(e) = nm.gossip(msg).await {
-                                        warn!("failed to relay gossiped transaction: {}", e);
-                                    }
-                                }
-                                Err(e) => {
-                                    warn!("failed to build relay gossip: {}", e);
+                        Ok(true) => match Gossipable::new(GossipType::Transaction, tx) {
+                            Ok(msg) => {
+                                if let Err(e) =
+                                    chain::NetworkManager::gossip(&self.network_manager, msg).await
+                                {
+                                    warn!("failed to relay gossiped transaction: {}", e);
                                 }
                             }
+                            Err(e) => {
+                                warn!("failed to build relay gossip: {}", e);
+                            }
+                        },
+                    }
+                }
+            }
+        } else if gossipable.gossip_type == GossipType::TransactionExecutionFailures {
+            let notice = match gossipable.to_type::<chain::TransactionFailureNotice>() {
+                Err(error) => {
+                    warn!("failed to parse transaction failure gossip: {error}");
+                    return Ok(Response::new(()));
+                }
+                Ok(notice) => notice,
+            };
+            let newly_failed = self
+                .rpc_service
+                .note_peer_transaction_failures(&notice.transaction_ids);
+            for ids in newly_failed.chunks(chain::MAX_TRANSACTION_FAILURE_GOSSIP_IDS) {
+                let relay = chain::TransactionFailureNotice {
+                    transaction_ids: ids.to_vec(),
+                };
+                match Gossipable::new(GossipType::TransactionExecutionFailures, relay) {
+                    Ok(message) => {
+                        if let Err(error) = chain::NetworkManager::gossip_transaction_failures(
+                            &self.network_manager,
+                            message,
+                        )
+                        .await
+                        {
+                            warn!("failed to relay transaction failure gossip: {error}");
                         }
                     }
+                    Err(error) => warn!("failed to encode transaction failure relay: {error}"),
                 }
             }
         }
@@ -1136,8 +1908,9 @@ impl Vm for VirtualMachine {
         &self,
         _request: Request<()>,
     ) -> Result<tonic::Response<vm::StateSyncEnabledResponse>, Status> {
+        let enabled = self.controller.read().await.state_sync_enabled();
         Ok(Response::new(vm::StateSyncEnabledResponse {
-            enabled: true,
+            enabled,
             err: 0,
         }))
     }
@@ -1162,34 +1935,59 @@ impl Vm for VirtualMachine {
         request: Request<()>,
     ) -> Result<tonic::Response<vm::GetLastStateSummaryResponse>, Status> {
         info!("received request: {:?}", request);
-        // Exclusive: producing a summary snapshots the arena, which briefly drops
-        // and remaps the database.
-        let mut controller = self.controller.write().await;
-        let summary = match controller.produce_state_summary() {
-            Ok(summary) => summary,
-            Err(error) if error.is_fatal_consistency() => {
-                abort_on_fatal_consistency("state-summary creation", &error)
+        let (tip, min_age) = {
+            let controller = self.controller.read().await;
+            if !controller.state_sync_enabled() {
+                return Ok(Response::new(vm::GetLastStateSummaryResponse {
+                    id: vec![],
+                    height: 0,
+                    bytes: vec![],
+                    err: vm::Error::NotFound as i32,
+                }));
             }
-            Err(error) => {
-                return Err(Status::internal(format!(
-                    "could not produce state summary: {error}"
-                )));
-            }
+            (
+                u64::from(controller.last_accepted_block().block_num()),
+                controller.state_summary_min_age(),
+            )
         };
-        Ok(Response::new(vm::GetLastStateSummaryResponse {
-            id: summary.id.into(),
-            height: summary.height,
-            bytes: summary.bytes,
-            err: 0,
-        }))
+        // Whatever is kept and old enough. Nothing is built here: a summary is built
+        // once, in the background, when a block at a summary height is accepted.
+        Ok(Response::new(
+            match self.summaries.offer_latest(tip, min_age) {
+                Some(summary) => vm::GetLastStateSummaryResponse {
+                    id: summary.id.into(),
+                    height: summary.height,
+                    bytes: summary.bytes,
+                    err: 0,
+                },
+                None => vm::GetLastStateSummaryResponse {
+                    id: vec![],
+                    height: 0,
+                    bytes: vec![],
+                    err: vm::Error::NotFound as i32,
+                },
+            },
+        ))
     }
 
     async fn parse_state_summary(
         &self,
         request: Request<vm::ParseStateSummaryRequest>,
     ) -> Result<tonic::Response<vm::ParseStateSummaryResponse>, Status> {
+        if let Some(message) = summary_format_mismatch_warning(
+            &request.get_ref().bytes,
+            &SUMMARY_FORMAT_MISMATCH_WARNED,
+        ) {
+            warn!("{message}");
+        }
         let (id, height) = Controller::parse_state_summary(&request.get_ref().bytes)
             .map_err(|e| Status::invalid_argument(format!("invalid state summary: {}", e)))?;
+        let interval = self.controller.read().await.state_summary_interval();
+        if summary_height_mismatches_interval(height, interval) {
+            warn!(
+                "received a state summary at height {height}, which is not a multiple of this node's configured state_summary_interval ({interval}): the offering peer may be configured with a different interval"
+            );
+        }
         Ok(Response::new(vm::ParseStateSummaryResponse {
             id: id.into(),
             height,
@@ -1202,33 +2000,29 @@ impl Vm for VirtualMachine {
         request: Request<vm::GetStateSummaryRequest>,
     ) -> Result<tonic::Response<vm::GetStateSummaryResponse>, Status> {
         info!("received request: {:?}", request);
-        let requested = request.get_ref().height;
-        let mut controller = self.controller.write().await;
-        // Only the last accepted height can be served: chainbase keeps a single
-        // live image, not per-height snapshots.
-        if requested != controller.last_accepted_block().block_num() as u64 {
+        if !self.controller.read().await.state_sync_enabled() {
             return Ok(Response::new(vm::GetStateSummaryResponse {
                 id: vec![],
                 bytes: vec![],
                 err: vm::Error::NotFound as i32,
             }));
         }
-        let summary = match controller.produce_state_summary() {
-            Ok(summary) => summary,
-            Err(error) if error.is_fatal_consistency() => {
-                abort_on_fatal_consistency("state-summary creation", &error)
-            }
-            Err(error) => {
-                return Err(Status::internal(format!(
-                    "could not produce state summary: {error}"
-                )));
-            }
-        };
-        Ok(Response::new(vm::GetStateSummaryResponse {
-            id: summary.id.into(),
-            bytes: summary.bytes,
-            err: 0,
-        }))
+        // The host asks for the heights it chose when it voted; this node answers
+        // for the fixed heights it keeps a summary for, and for no other.
+        Ok(Response::new(
+            match self.summaries.offer_at(request.get_ref().height) {
+                Some(summary) => vm::GetStateSummaryResponse {
+                    id: summary.id.into(),
+                    bytes: summary.bytes,
+                    err: 0,
+                },
+                None => vm::GetStateSummaryResponse {
+                    id: vec![],
+                    bytes: vec![],
+                    err: vm::Error::NotFound as i32,
+                },
+            },
+        ))
     }
 
     async fn state_summary_accept(
@@ -1237,6 +2031,19 @@ impl Vm for VirtualMachine {
     ) -> Result<tonic::Response<vm::StateSummaryAcceptResponse>, Status> {
         info!("received state summary accept request");
 
+        if !self.controller.read().await.state_sync_enabled() {
+            return Ok(Response::new(vm::StateSummaryAcceptResponse {
+                mode: vm::state_summary_accept_response::Mode::Skipped as i32,
+                err: 0,
+            }));
+        }
+
+        if let Some(message) = summary_format_mismatch_warning(
+            &request.get_ref().bytes,
+            &SUMMARY_FORMAT_MISMATCH_WARNED,
+        ) {
+            warn!("{message}");
+        }
         // Parse the commitment up front so a malformed summary is rejected here,
         // before we commit to the asynchronous DYNAMIC mode.
         let target = Controller::sync_target_from_summary(&request.get_ref().bytes)
@@ -1247,16 +2054,17 @@ impl Vm for VirtualMachine {
         // its own tip as a summary during bootstrap: accepting it would fire a
         // stray StateSyncFinished after consensus has already started, wedging
         // the wait_for_event stream so no block ever builds. Skip instead.
-        let last_accepted = self
-            .controller
-            .read()
-            .await
-            .last_accepted_block()
-            .block_num() as u64;
-        if target.height <= last_accepted {
+        let (last_accepted, min_blocks_behind) = {
+            let controller = self.controller.read().await;
+            (
+                controller.last_accepted_block().block_num() as u64,
+                controller.state_sync_min_blocks_behind(),
+            )
+        };
+        if !state_sync_is_worth_it(target.height, last_accepted, min_blocks_behind) {
             info!(
-                "skipping state summary at height {} (already at {})",
-                target.height, last_accepted
+                "skipping state summary at height {} (this node is at {}, which is within {} blocks of it: fetching them is cheaper than a snapshot install)",
+                target.height, last_accepted, min_blocks_behind
             );
             return Ok(Response::new(vm::StateSummaryAcceptResponse {
                 mode: vm::state_summary_accept_response::Mode::Skipped as i32,
@@ -1287,12 +2095,17 @@ impl Vm for VirtualMachine {
         let controller = self.controller.clone();
         let network = self.network_manager.clone();
         let sync_finished = self.sync_finished.clone();
+        let summaries = self.summaries.clone();
+        let rpc_service = self.rpc_service.clone();
         tokio::spawn(async move {
-            let net = network.clone();
             let height = target.height;
             let hash = target.hash;
-            let download =
-                pulsevm_core::state_sync::download_snapshot(&target, move |offset, len| {
+            let peers = network.read().await.connected_node_ids();
+            let net = network.clone();
+            let download = pulsevm_core::state_sync::download_snapshot_from_peers(
+                &target,
+                &peers,
+                move |peer, offset, len| {
                     let net = net.clone();
                     async move {
                         let req = pulsevm_core::state_sync::ChunkRequest {
@@ -1301,10 +2114,17 @@ impl Vm for VirtualMachine {
                             offset,
                             len,
                         };
-                        chain::NetworkManager::request_chunk(&net, &req).await
+                        chain::NetworkManager::request_chunk_from_peer(&net, peer, &req).await
                     }
-                })
-                .await;
+                },
+            )
+            .await;
+            if download.is_err() {
+                // Every peer's copy failed. If this node keeps a summary with the
+                // same hash, it may be the damaged one: check it, and stop
+                // offering it if so, so the next node is not sent the same bad file.
+                summaries.drop_if_damaged(height, hash).await;
+            }
 
             match download {
                 Ok(envelope) => {
@@ -1316,7 +2136,16 @@ impl Vm for VirtualMachine {
                         target.state_root,
                         &envelope,
                     ) {
-                        Ok(()) => info!("state sync applied at height {}", height),
+                        Ok(()) => {
+                            info!("state sync applied at height {}", height);
+                            drop(controller);
+                            // The blocks the sync skipped were never accepted here, so
+                            // the status store cannot know what they included.
+                            rpc_service.note_state_synced(&target.block);
+                            info!(
+                                "authenticated state sync succeeded; prior quarantined data is retained for operator recovery or cleanup"
+                            );
+                        }
                         Err(e) if e.is_fatal_consistency() => {
                             // The arena or its companion metadata crossed a
                             // publication boundary. Never wake MetalGo to fall
@@ -1339,6 +2168,37 @@ impl Vm for VirtualMachine {
             err: 0,
         }))
     }
+}
+
+static SUMMARY_FORMAT_MISMATCH_WARNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// What to tell the operator, once per process, when a peer offers a summary in
+/// a different format version than this build speaks. Without it the offer is
+/// rejected as "invalid" and the node quietly replays blocks instead, which on a
+/// long chain is hours and looks like a stuck sync. `already_warned` is the
+/// once-per-process latch.
+fn summary_format_mismatch_warning(
+    bytes: &[u8],
+    already_warned: &std::sync::atomic::AtomicBool,
+) -> Option<String> {
+    let other = pulsevm_core::state_sync::foreign_summary_format(bytes)?;
+    if already_warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    Some(format!(
+        "a peer offered a state summary in format {other}, but this node speaks {}: state sync from that peer is not possible, so this node will catch up by replaying blocks. The nodes are on different releases; upgrade them to the same one to use state sync",
+        pulsevm_core::state_sync::summary_format()
+    ))
+}
+
+/// A peer's offered summary height that is not a multiple of this node's own
+/// `state_summary_interval` is the cheapest local signal of a fleet-wide
+/// configuration mismatch: every node picks its own offer heights as
+/// multiples of its interval, so a different interval anywhere shows up here
+/// first. `0` (unset) never flags, since there is nothing to compare against.
+fn summary_height_mismatches_interval(height: u64, interval: u64) -> bool {
+    interval != 0 && height != 0 && height % interval != 0
 }
 
 #[tonic::async_trait]
@@ -1385,7 +2245,7 @@ impl Http for VirtualMachine {
             .map_err(|_| Status::invalid_argument("invalid utf-8"))?;
 
         // Dispatch based on URL path
-        if url.contains("/v1/chain/") {
+        if url.contains("/v1/chain/") || url.contains("/v1/node/") {
             // Handle nodeos compatibility API
             return api::nodeos_compat::handle_nodeos_request(&self.rpc_service, url, body).await;
         }
@@ -1421,9 +2281,15 @@ impl Http for VirtualMachine {
     }
 }
 
+// These tests read and set the process-wide default logger, so they must not
+// overlap; the test runner starts them on parallel threads.
+#[cfg(test)]
+static DEFAULT_LOGGER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 #[tokio::test]
 async fn initialize_applies_the_chain_config_log_level() -> Result<(), Box<dyn std::error::Error>> {
+    let _logger = DEFAULT_LOGGER_LOCK.lock().await;
     let base_config = serde_json::json!({
         "producer_name": "pulse",
         "producer_key": pulsevm_core::crypto::PrivateKey::random().to_string(),
@@ -1447,6 +2313,50 @@ async fn initialize_applies_the_chain_config_log_level() -> Result<(), Box<dyn s
         let logger = spdlog::default_logger();
         assert_eq!(logger.should_log(spdlog::Level::Debug), level.is_some());
         assert!(logger.should_log(spdlog::Level::Info));
+    }
+    Ok(())
+}
+
+// A bad `log_level` or `empty_block_interval_ms` used to fail initialize, and a
+// VM that will not initialize under a running MetalGo stalls the chain. Both
+// now start the node at the default.
+#[cfg(test)]
+#[tokio::test]
+async fn initialize_falls_back_to_defaults_for_invalid_settings()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _logger = DEFAULT_LOGGER_LOCK.lock().await;
+    for (key, value) in [
+        ("log_level", serde_json::json!("verbose")),
+        ("log_level", serde_json::json!(7)),
+        ("empty_block_interval_ms", serde_json::json!(0)),
+        ("empty_block_interval_ms", serde_json::json!(3_600_000)),
+        ("empty_block_interval_ms", serde_json::json!("fast")),
+    ] {
+        let mut config = serde_json::json!({
+            "producer_name": "pulse",
+            "producer_key": pulsevm_core::crypto::PrivateKey::random().to_string(),
+            "db_size": 64 * 1024 * 1024,
+        });
+        config[key] = value.clone();
+        let dir = tempfile::tempdir()?;
+        let vm = VirtualMachine::new("127.0.0.1:1234".parse()?)?;
+        vm.initialize(Request::new(vm::InitializeRequest {
+            chain_id: vec![0; 32],
+            chain_data_dir: dir.path().display().to_string(),
+            config_bytes: serde_json::to_vec(&config)?,
+            genesis_bytes: include_bytes!("../../../genesis.json").to_vec(),
+            ..Default::default()
+        }))
+        .await
+        .map_err(|status| format!("{key}={value} refused start: {status}"))?;
+        let logger = spdlog::default_logger();
+        assert!(logger.should_log(spdlog::Level::Info), "{key}={value}");
+        assert!(!logger.should_log(spdlog::Level::Debug), "{key}={value}");
+        assert_eq!(
+            vm.block_timer.read().await.heartbeat_interval,
+            std::time::Duration::from_secs(5),
+            "{key}={value}"
+        );
     }
     Ok(())
 }
@@ -1519,6 +2429,7 @@ mod ram_usage_metric_tests {
         assert_eq!(
             handlers.len(),
             1 + crate::api::nodeos_compat::CHAIN_HANDLER_METHODS.len()
+                + crate::api::nodeos_compat::NODE_HANDLER_METHODS.len()
         );
         assert_eq!(handlers[0].prefix, "/rpc");
         assert_eq!(handlers[1].prefix, "/v1/chain/get_info");
@@ -1608,7 +2519,7 @@ mod ram_usage_metric_tests {
         assert!(
             String::from_utf8(nodeos.body)
                 .unwrap()
-                .contains("unknown_method")
+                .contains("Unknown Endpoint")
         );
 
         let utf8_status = vm
@@ -1634,5 +2545,74 @@ mod ram_usage_metric_tests {
             .await
             .expect_err("malformed JSON-RPC should be rejected");
         assert_eq!(rpc_status.code(), tonic::Code::Internal);
+    }
+}
+
+#[cfg(test)]
+mod state_summary_rpc_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn summary_rpc_methods_only_serve_persisted_summaries() {
+        let vm = VirtualMachine::new("127.0.0.1:0".parse().unwrap()).unwrap();
+
+        let latest = vm
+            .get_last_state_summary(Request::new(()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(latest.err, vm::Error::NotFound as i32);
+        assert!(latest.bytes.is_empty());
+
+        let requested = vm
+            .get_state_summary(Request::new(vm::GetStateSummaryRequest { height: 4096 }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(requested.err, vm::Error::NotFound as i32);
+        assert!(requested.bytes.is_empty());
+    }
+
+    // Paul's rehearsal report: "the summary interval shows in getInfo, but a
+    // mismatch between nodes is still silent". A different interval across
+    // the fleet first shows up here: every node offers only at multiples of
+    // its own interval, so an accepted peer offer that isn't a multiple of
+    // this node's own interval means the two nodes disagree about it.
+    #[test]
+    fn summary_height_mismatch_detects_a_different_configured_interval() {
+        assert!(!summary_height_mismatches_interval(4096, 4096));
+        assert!(!summary_height_mismatches_interval(8192, 4096));
+        assert!(
+            !summary_height_mismatches_interval(100, 0),
+            "unset never flags"
+        );
+        assert!(
+            !summary_height_mismatches_interval(0, 4096),
+            "height 0 never flags"
+        );
+        assert!(summary_height_mismatches_interval(8192, 3000));
+        assert!(summary_height_mismatches_interval(2048, 4096));
+    }
+
+    #[tokio::test]
+    async fn requested_summary_rpc_serves_the_cached_height() {
+        let vm = VirtualMachine::new("127.0.0.1:0".parse().unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        vm.summaries.open(dir.path().join("summaries")).unwrap();
+        // A self-consistent summary: offering one re-checks it against its
+        // own bytes, so made-up bytes are no longer served.
+        let built = pulsevm_core::summary_store::fixture_summary(4096, vec![0x77u8; 300], 0x42);
+        let expected_id_bytes = built.id.as_bytes().to_vec();
+        let expected_bytes = built.bytes.clone();
+        vm.summaries.register_built_for_test(built).unwrap();
+
+        let response = vm
+            .get_state_summary(Request::new(vm::GetStateSummaryRequest { height: 4096 }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.err, 0);
+        assert_eq!(response.id, expected_id_bytes);
+        assert_eq!(response.bytes, expected_bytes);
     }
 }

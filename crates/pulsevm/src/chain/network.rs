@@ -13,7 +13,10 @@ use std::{
 
 use pulsevm_core::{
     ChainError,
-    id::NodeId,
+    id::{
+        Id,
+        NodeId,
+    },
     state_sync::ChunkRequest,
 };
 use pulsevm_crypto::Bytes;
@@ -32,6 +35,7 @@ use pulsevm_proc_macros::{
 use pulsevm_serialization::{
     NumBytes,
     Read,
+    VarUint32,
     Write,
 };
 use tokio::sync::{
@@ -44,6 +48,7 @@ use tonic::Request;
 #[repr(u16)]
 pub enum GossipType {
     Transaction = 0,
+    TransactionExecutionFailures = 1,
 }
 
 impl NumBytes for GossipType {
@@ -57,11 +62,43 @@ impl Read for GossipType {
         let value = u16::read(bytes, pos)?;
         match value {
             0 => Ok(GossipType::Transaction),
+            1 => Ok(GossipType::TransactionExecutionFailures),
             _ => Err(pulsevm_serialization::ReadError::CustomError(format!(
                 "invalid GossipType value: {}",
                 value
             ))),
         }
+    }
+}
+
+/// A bounded batch of node-local execution failures. These are status hints,
+/// not block or consensus data. Receivers only apply them to transactions they
+/// already admitted and let an accepted inclusion override the hint.
+pub const MAX_TRANSACTION_FAILURE_GOSSIP_IDS: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Write, NumBytes)]
+pub struct TransactionFailureNotice {
+    pub transaction_ids: Vec<Id>,
+}
+
+impl Read for TransactionFailureNotice {
+    fn read(bytes: &[u8], pos: &mut usize) -> Result<Self, pulsevm_serialization::ReadError> {
+        let count = VarUint32::read(bytes, pos)?.0 as usize;
+        if count == 0 || count > MAX_TRANSACTION_FAILURE_GOSSIP_IDS {
+            return Err(pulsevm_serialization::ReadError::CustomError(format!(
+                "transaction failure notice count {count} is outside 1..={MAX_TRANSACTION_FAILURE_GOSSIP_IDS}"
+            )));
+        }
+        let mut transaction_ids = Vec::with_capacity(count);
+        for _ in 0..count {
+            transaction_ids.push(Id::read(bytes, pos)?);
+        }
+        if *pos != bytes.len() {
+            return Err(pulsevm_serialization::ReadError::CustomError(
+                "trailing bytes in transaction failure notice".into(),
+            ));
+        }
+        Ok(Self { transaction_ids })
     }
 }
 
@@ -165,17 +202,39 @@ impl NetworkManager {
         }
     }
 
-    pub async fn gossip(&self, gossipable: Gossipable) -> Result<(), ChainError> {
-        let channel =
-            tonic::transport::Endpoint::from_shared(format!("http://{}", self.server_address))
-                .map_err(|e| ChainError::NetworkError(format!("bad appsender address: {}", e)))?
-                .connect_timeout(Duration::from_secs(5))
-                .timeout(Duration::from_secs(5)) // applies to all requests on this channel
-                .connect()
-                .await
-                .map_err(|e| {
-                    ChainError::NetworkError(format!("failed to connect to appsender: {}", e))
-                })?;
+    pub async fn gossip(
+        network: &Arc<RwLock<Self>>,
+        gossipable: Gossipable,
+    ) -> Result<(), ChainError> {
+        Self::gossip_to(network, gossipable, 3, 0, 2).await
+    }
+
+    /// Broadcast status hints to validators and a sample of non-validator API
+    /// nodes so a node that never builds blocks can still answer status reads.
+    pub async fn gossip_transaction_failures(
+        network: &Arc<RwLock<Self>>,
+        gossipable: Gossipable,
+    ) -> Result<(), ChainError> {
+        Self::gossip_to(network, gossipable, 3, 3, 2).await
+    }
+
+    async fn gossip_to(
+        network: &Arc<RwLock<Self>>,
+        gossipable: Gossipable,
+        validators: u64,
+        non_validators: u64,
+        peers: u64,
+    ) -> Result<(), ChainError> {
+        let server_address = network.read().await.server_address.clone();
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{server_address}"))
+            .map_err(|e| ChainError::NetworkError(format!("bad appsender address: {}", e)))?
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(5)) // applies to all requests on this channel
+            .connect()
+            .await
+            .map_err(|e| {
+                ChainError::NetworkError(format!("failed to connect to appsender: {}", e))
+            })?;
         let mut client = AppSenderClient::new(channel);
         let msg = gossipable.pack().map_err(|e| {
             ChainError::NetworkError(format!("failed to serialize gossipable: {}", e))
@@ -184,9 +243,9 @@ impl NetworkManager {
         let result = client
             .send_app_gossip(Request::new(SendAppGossipMsg {
                 node_ids: vec![], // don't hand-pick; let the engine sample
-                validators: 3,
-                non_validators: 0,
-                peers: 2,
+                validators,
+                non_validators,
+                peers,
                 msg: msg,
             }))
             .await;
@@ -216,76 +275,61 @@ impl NetworkManager {
         Ok(AppSenderClient::new(channel))
     }
 
-    /// Request one snapshot chunk from a connected peer, over AppRequest.
-    ///
-    /// Registers a pending entry keyed by request id, sends the request, and
-    /// waits (with a timeout) for the AppResponse handler to complete it. Peers
-    /// are tried in turn until one answers; the network lock is never held across
-    /// the wait, so responses and peer churn proceed meanwhile. Each chunk is a
-    /// fresh call, so a long download always sees the current peer set.
-    pub async fn request_chunk(
+    /// Request a snapshot chunk from exactly one peer. Callers that validate a
+    /// whole snapshot can retry the complete transfer against a different peer
+    /// if its final authenticated hash fails.
+    pub async fn request_chunk_from_peer(
         net: &Arc<RwLock<Self>>,
+        peer: NodeId,
         req: &ChunkRequest,
     ) -> Result<Vec<u8>, ChainError> {
-        let (peers, server, pending, next_id) = {
+        let (server, pending, next_id) = {
             let g = net.read().await;
             (
-                g.connected_node_ids(),
                 g.server_address.clone(),
                 g.pending.clone(),
                 g.next_request_id.clone(),
             )
         };
-        if peers.is_empty() {
-            return Err(ChainError::NetworkError(
-                "state sync: no connected peers to fetch from".into(),
-            ));
-        }
-        let body = req.encode();
-        let mut last_err = String::from("no peer answered");
-        for peer in peers {
-            let request_id = next_id.fetch_add(1, Ordering::Relaxed);
-            let (tx, rx) = oneshot::channel();
-            pending.lock().unwrap().insert(request_id, tx);
-
-            let mut client = match Self::connect_appsender(&server).await {
-                Ok(c) => c,
-                Err(e) => {
-                    pending.lock().unwrap().remove(&request_id);
-                    last_err = e.to_string();
-                    continue;
-                }
-            };
-            let sent = client
-                .send_app_request(Request::new(SendAppRequestMsg {
-                    node_ids: vec![peer.0.to_vec()],
-                    request_id,
-                    request: body.clone(),
-                }))
-                .await;
-            if let Err(e) = sent {
+        let request_id = next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        pending.lock().unwrap().insert(request_id, tx);
+        let mut client = match Self::connect_appsender(&server).await {
+            Ok(client) => client,
+            Err(error) => {
                 pending.lock().unwrap().remove(&request_id);
-                last_err = e.to_string();
-                continue;
+                return Err(error);
             }
-
-            match tokio::time::timeout(Duration::from_secs(30), rx).await {
-                Ok(Ok(Ok(data))) => return Ok(data),
-                Ok(Ok(Err(e))) => last_err = e,
-                Ok(Err(_canceled)) => {
-                    pending.lock().unwrap().remove(&request_id);
-                    last_err = "response channel canceled".into();
-                }
-                Err(_timeout) => {
-                    pending.lock().unwrap().remove(&request_id);
-                    last_err = "chunk request timed out".into();
-                }
+        };
+        if let Err(error) = client
+            .send_app_request(Request::new(SendAppRequestMsg {
+                node_ids: vec![peer.0.to_vec()],
+                request_id,
+                request: req.encode(),
+            }))
+            .await
+        {
+            pending.lock().unwrap().remove(&request_id);
+            return Err(ChainError::NetworkError(format!(
+                "state sync: sending chunk request to peer failed: {error}"
+            )));
+        }
+        match tokio::time::timeout(Duration::from_secs(30), rx).await {
+            Ok(Ok(Ok(data))) => Ok(data),
+            Ok(Ok(Err(error))) => Err(ChainError::NetworkError(error)),
+            Ok(Err(_)) => {
+                pending.lock().unwrap().remove(&request_id);
+                Err(ChainError::NetworkError(
+                    "state sync: peer response channel canceled".into(),
+                ))
+            }
+            Err(_) => {
+                pending.lock().unwrap().remove(&request_id);
+                Err(ChainError::NetworkError(
+                    "state sync: chunk request timed out".into(),
+                ))
             }
         }
-        Err(ChainError::NetworkError(format!(
-            "state sync: chunk request failed on all peers: {}",
-            last_err
-        )))
     }
 
     /// Answer a peer's AppRequest with the chunk bytes it asked for.
@@ -328,5 +372,39 @@ impl NetworkManager {
             .await
             .map_err(|e| ChainError::NetworkError(format!("send_app_error: {}", e)))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod transaction_failure_notice_tests {
+    use super::*;
+
+    #[test]
+    fn failure_notice_round_trips_with_a_bounded_count() {
+        let notice = TransactionFailureNotice {
+            transaction_ids: vec![Id::new([1; 32]), Id::new([2; 32])],
+        };
+        let packed = notice.pack().unwrap();
+        let decoded = TransactionFailureNotice::read(&packed, &mut 0).unwrap();
+        assert_eq!(decoded, notice);
+    }
+
+    #[test]
+    fn failure_notice_rejects_oversized_count_before_reading_ids() {
+        let packed = VarUint32((MAX_TRANSACTION_FAILURE_GOSSIP_IDS + 1) as u32)
+            .pack()
+            .unwrap();
+        assert!(TransactionFailureNotice::read(&packed, &mut 0).is_err());
+    }
+
+    #[test]
+    fn failure_notice_rejects_trailing_bytes() {
+        let mut packed = TransactionFailureNotice {
+            transaction_ids: vec![Id::new([3; 32])],
+        }
+        .pack()
+        .unwrap();
+        packed.push(0);
+        assert!(TransactionFailureNotice::read(&packed, &mut 0).is_err());
     }
 }

@@ -13,6 +13,12 @@ pub enum ChainError {
     FatalConsistency(String),
     #[error("internal error: {0:?}")]
     InternalError(String),
+    /// A `get_table_rows` request that names a table, index or key the chain
+    /// cannot serve. nodeos reports these as `contract_table_query_exception`
+    /// (a client mistake), so the HTTP layer needs to tell them apart from a
+    /// genuine internal fault.
+    #[error("{0}")]
+    TableQuery(String),
     #[error("block error: {0}")]
     BlockError(String),
     #[error("genesis error: {0}")]
@@ -29,6 +35,11 @@ pub enum ChainError {
     TransactionError(String),
     #[error("network error: {0}")]
     NetworkError(String),
+    /// The builder had nothing to put in a block and the empty-block interval
+    /// has not elapsed. This is the normal outcome for every producer that is
+    /// not currently producing, so callers log it quietly; it is not a fault.
+    #[error("built block has no transactions: {0}")]
+    EmptyBlockSkipped(String),
     #[error("wasm runtime error: {0}")]
     WasmRuntimeError(String),
     #[error("apply error: {0}")]
@@ -65,6 +76,12 @@ impl ChainError {
     /// consensus state.
     pub const fn is_fatal_consistency(&self) -> bool {
         matches!(self, Self::FatalConsistency(_))
+    }
+
+    /// Whether this is the expected "nothing to build yet" outcome rather than
+    /// a failure worth an error-level log line.
+    pub const fn is_empty_block_skipped(&self) -> bool {
+        matches!(self, Self::EmptyBlockSkipped(_))
     }
 }
 
@@ -111,5 +128,15 @@ mod tests {
             "fatal consistency error: published only half the state"
         );
         assert!(!ChainError::InternalError("retryable".into()).is_fatal_consistency());
+    }
+
+    #[test]
+    fn only_the_empty_block_outcome_is_classified_as_expected() {
+        assert!(ChainError::EmptyBlockSkipped("idle".into()).is_empty_block_skipped());
+        assert!(
+            !ChainError::NetworkError("built block has no transactions".into())
+                .is_empty_block_skipped()
+        );
+        assert!(!ChainError::InternalError("x".into()).is_empty_block_skipped());
     }
 }

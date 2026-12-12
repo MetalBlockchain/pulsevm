@@ -1,0 +1,225 @@
+name: Client idle and status ageing
+
+# The client behaviours that only show up on an idle chain or under a flood
+# (PKG-4 C22, C23, C16), on the same five-node MetalGo + PulseVM cluster the
+# compat checks boot (scripts/ci/lib/compat-cluster.sh):
+#   idle          empty_block_interval_ms 60000: get_required_keys at LIVE,
+#                 70 s idle, the four documented client expiry outcomes,
+#                 then 300 s idle and get_required_keys again, all judged by
+#                 scripts/ci/clients/idle-expiry.mjs (drive: idle-drive.sh).
+#   status-ageing 11,000 transactions: the first reads `included` until
+#                 >=10,000 later ones are tracked, then `unknown`, and
+#                 `unknown` after a node restart (status-ageing-drive.sh).
+# Both are slow and timing-shaped, so they run nightly, on dispatch, and on
+# every pull request touching the client code; the cheap self-test (every judge red on canned regressions,
+# lockfile install, npm audit) also runs on those pull requests. No cache
+# entries beyond the shared release rust-cache the other workflows use.
+
+on:
+  pull_request:
+    branches: [ main ]
+    types: [ opened, synchronize, reopened, labeled ]
+    paths:
+      - 'scripts/ci/clients/**'
+      - 'scripts/ci/lib/compat-cluster.sh'
+      - 'scripts/ci/hooks/post-live.d/40-clients.sh'
+      - '.github/workflows/client-idle.yml'
+  schedule:
+    # Nightly, clear of compat-and-timing (01:47) and api-conformance (04:41).
+    - cron: '23 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: client-idle-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  METALGO_VERSION: v1.14.2-tahoe
+  RUNNER_COMMIT: 869d8a0cd62dac3a0fd1c503a36bdd6dfabda025
+  GO_VERSION: '1.26.10'
+
+jobs:
+  self-test:
+    name: client-self-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      heavy: ${{ steps.scope.outputs.heavy }}
+    steps:
+      - name: Decide which legs run
+        id: scope
+        env:
+          HEAVY: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request' }}
+        run: |
+          echo "idle and status-ageing legs: $HEAVY"
+          echo "heavy=$HEAVY" >> "$GITHUB_OUTPUT"
+      - name: Checkout source code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.12.0'
+      - name: Client judges go red on regressions
+        working-directory: scripts/ci/clients
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          for f in ship-follower exchange-poller idle-expiry client-matrix required-keys status-ageing idle-capture; do
+            node --check "$f.mjs"
+            node "$f.mjs" --self-test
+          done
+          npm audit --audit-level=high
+      - name: Drive scripts parse, pass shellcheck, and self-test
+        run: |
+          bash -n scripts/ci/clients/idle-drive.sh scripts/ci/clients/status-ageing-drive.sh scripts/ci/hooks/post-live.d/40-clients.sh
+          shellcheck -x -S warning scripts/ci/clients/idle-drive.sh scripts/ci/clients/status-ageing-drive.sh scripts/ci/hooks/post-live.d/40-clients.sh
+          scripts/ci/clients/idle-drive.sh --self-test
+          scripts/ci/clients/status-ageing-drive.sh --self-test
+          scripts/ci/hooks/post-live.d/40-clients.sh --self-test
+
+  build:
+    name: client-build
+    needs: [ self-test ]
+    if: needs.self-test.outputs.heavy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - name: Configure LLVM APT repository
+        run: wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key|sudo apt-key add - && sudo echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y gcc-13 cmake zlib1g-dev pkg-config llvm-22-dev libpolly-22-dev python3 jq
+      - name: Checkout source code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Free disk space if needed
+        run: bash .github/scripts/ensure-disk-space.sh 25
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - name: Install Protobuf (protoc)
+        uses: ./.github/actions/setup-protoc
+        with:
+          version: '27.1'
+      - name: Cache cargo registry and dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release
+      - name: MetalGo and the patched metal-network-runner
+        uses: ./.github/actions/metal-binaries
+        with:
+          metalgo-version: ${{ env.METALGO_VERSION }}
+          runner-commit: ${{ env.RUNNER_COMMIT }}
+          runner-patches: docker/handover/patches/metal-network-runner-startup-timeout.patch
+          go-version: ${{ env.GO_VERSION }}
+      - name: Build the plugin and the transaction tool
+        run: |
+          cargo build --locked --release -p pulsevm
+          cargo build --locked --release -p pulsevm_core --example make_probe_tx
+      - name: Package binaries
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          cp target/release/pulsevm target/release/examples/make_probe_tx \
+             metalgo/build/metalgo metal-network-runner/bin/metal-network-runner "$RUNNER_TEMP/bin/"
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/client-binaries.tgz" bin
+      - name: Upload binaries
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: client-binaries
+          path: ${{ runner.temp }}/client-binaries.tgz
+          retention-days: 3
+
+  idle:
+    name: client-idle-60000ms
+    needs: [ self-test, build ]
+    if: needs.self-test.outputs.heavy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.12.0'
+      - name: Install client libraries from the lockfile
+        working-directory: scripts/ci/clients
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm audit --audit-level=high
+      - name: Download binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: client-binaries
+          path: ${{ runner.temp }}/dl
+      - name: Unpack binaries
+        run: tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/dl/client-binaries.tgz"
+      - name: Idle outcomes and required keys (C22, C23)
+        env:
+          METALGO_EXEC_PATH: ${{ runner.temp }}/bin/metalgo
+          METAL_NETWORK_RUNNER_PATH: ${{ runner.temp }}/bin/metal-network-runner
+          PULSEVM_PLUGIN_BIN: ${{ runner.temp }}/bin/pulsevm
+          PULSEVM_PROBE_BIN: ${{ runner.temp }}/bin/make_probe_tx
+          COMPAT_WORK_DIR: ${{ runner.temp }}/work
+        run: |
+          set -o pipefail
+          scripts/ci/clients/idle-drive.sh 2>&1 | tee "$RUNNER_TEMP/idle.log"
+          grep -q '^client-idle: PASS' "$RUNNER_TEMP/idle.log"
+      - name: Upload the evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: client-idle-evidence
+          path: |
+            ${{ runner.temp }}/idle.log
+            ${{ runner.temp }}/work/evidence
+          retention-days: 14
+          if-no-files-found: warn
+
+  status-ageing:
+    name: client-status-ageing
+    needs: [ self-test, build ]
+    if: needs.self-test.outputs.heavy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.12.0'
+      - name: Download binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: client-binaries
+          path: ${{ runner.temp }}/dl
+      - name: Unpack binaries
+        run: tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/dl/client-binaries.tgz"
+      - name: Flood past the tracked bound, restart, judge (C16)
+        env:
+          METALGO_EXEC_PATH: ${{ runner.temp }}/bin/metalgo
+          METAL_NETWORK_RUNNER_PATH: ${{ runner.temp }}/bin/metal-network-runner
+          PULSEVM_PLUGIN_BIN: ${{ runner.temp }}/bin/pulsevm
+          PULSEVM_PROBE_BIN: ${{ runner.temp }}/bin/make_probe_tx
+          COMPAT_WORK_DIR: ${{ runner.temp }}/work
+        run: |
+          set -o pipefail
+          scripts/ci/clients/status-ageing-drive.sh 2>&1 | tee "$RUNNER_TEMP/status-ageing.log"
+          grep -q '^status-ageing: PASS' "$RUNNER_TEMP/status-ageing.log"
+      - name: Upload the evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: client-status-ageing-evidence
+          path: |
+            ${{ runner.temp }}/status-ageing.log
+            ${{ runner.temp }}/work/evidence
+          retention-days: 14
+          if-no-files-found: warn

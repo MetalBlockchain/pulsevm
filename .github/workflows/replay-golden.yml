@@ -1,0 +1,123 @@
+name: Replay golden
+
+# C39: the frozen historical replay, nightly. The real test is
+# `replay_testnet_blocks` in crates/pulsevm_core/src/chain/controller.rs
+# (#[ignore]d; run locally via scripts/run-replay-regression.sh): it replays
+# 1,697 frozen testnet blocks and demands byte-exact SHiP output, per-table
+# state roots (23,744 golden roots) and RPC goldens. It catches metering or
+# engine changes that alter historical block ids.
+#
+# The corpus is NOT in this repository and must never ride the Actions cache
+# (the cache is nearly full). What must be published, once, by a maintainer:
+#   a GitHub Release asset named pulsevm-replay-fixtures.tar.gz containing
+#   rpcblocks/ (1,697 block JSON files), golden_roots.txt and
+#   ship_golden.txt, whose sha256 is EXACTLY
+#   68bff604d1471d63aacc6bea7c997f5c97e53eddd6c9864238061083836d7572
+#   (EXPECTED_ARCHIVE_SHA256 in scripts/run-replay-regression.sh, which
+#   re-verifies it and refuses any other archive). Then set the repository
+#   variables REPLAY_CORPUS_URL (the asset download URL) and
+#   REPLAY_CORPUS_SHA256 to that digest. No URL is hard-coded here because
+#   no such release asset exists yet; inventing one would 404 forever.
+# Until both variables are set the scheduled leg fails in setup with
+# "corpus asset not pinned" -- loudly, never as a pass. workflow_dispatch
+# accepts asset_url/sha256 inputs for a one-off run against any mirror.
+
+on:
+  schedule:
+    - cron: '41 4 * * *'
+  workflow_dispatch:
+    inputs:
+      asset_url:
+        description: Download URL of pulsevm-replay-fixtures.tar.gz (overrides vars.REPLAY_CORPUS_URL)
+        default: ''
+      sha256:
+        description: Expected sha256 of the archive (overrides vars.REPLAY_CORPUS_SHA256)
+        default: ''
+  pull_request:
+    paths:
+      - scripts/run-replay-regression.sh
+      - .github/workflows/replay-golden.yml
+
+permissions:
+  contents: read
+
+env:
+  EXPECTED_SHA256: 68bff604d1471d63aacc6bea7c997f5c97e53eddd6c9864238061083836d7572
+
+jobs:
+  self-test:
+    name: replay-golden-self-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: The regression script and its pinned digest agree with this file
+        run: |
+          bash -n scripts/run-replay-regression.sh
+          grep -q "EXPECTED_ARCHIVE_SHA256=\"$EXPECTED_SHA256\"" scripts/run-replay-regression.sh
+          grep -q "replay_testnet_blocks" crates/pulsevm_core/src/chain/controller.rs
+          grep -q -- "--ignored" scripts/run-replay-regression.sh
+
+  replay:
+    name: replay-golden
+    needs: self-test
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      ASSET_URL: ${{ inputs.asset_url || vars.REPLAY_CORPUS_URL }}
+      ASSET_SHA256: ${{ inputs.sha256 || vars.REPLAY_CORPUS_SHA256 }}
+    steps:
+      - name: Corpus asset must be pinned
+        run: |
+          if [[ -z "$ASSET_URL" || -z "$ASSET_SHA256" ]]; then
+            echo "::error title=corpus asset not pinned::Set repository variables REPLAY_CORPUS_URL and REPLAY_CORPUS_SHA256 to the pulsevm-replay-fixtures.tar.gz release asset (sha256 $EXPECTED_SHA256), or dispatch with asset_url/sha256 inputs. See the header of .github/workflows/replay-golden.yml."
+            echo "corpus asset not pinned: REPLAY_CORPUS_URL/REPLAY_CORPUS_SHA256 are unset and no dispatch inputs were given" >&2
+            exit 1
+          fi
+          if [[ "$ASSET_SHA256" != "$EXPECTED_SHA256" ]]; then
+            echo "::error title=corpus sha mismatch::Pinned sha256 $ASSET_SHA256 is not the frozen corpus digest $EXPECTED_SHA256 in scripts/run-replay-regression.sh."
+            exit 1
+          fi
+      - name: Configure LLVM APT repository
+        run: wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key|sudo apt-key add - && sudo echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y gcc-13 cmake zlib1g-dev pkg-config llvm-22-dev libpolly-22-dev python3 jq curl
+      - name: Checkout source code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Free disk space if needed
+        run: bash .github/scripts/ensure-disk-space.sh 25
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - name: Install Protobuf (protoc)
+        uses: ./.github/actions/setup-protoc
+        with:
+          version: '27.1'
+      - name: Cache cargo registry and dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release
+          save-if: false
+      - name: Download the pinned corpus and verify its sha256
+        run: |
+          curl --fail --location --silent --show-error -o "$RUNNER_TEMP/pulsevm-replay-fixtures.tar.gz" "$ASSET_URL"
+          echo "$ASSET_SHA256  $RUNNER_TEMP/pulsevm-replay-fixtures.tar.gz" | sha256sum -c -
+      - name: Replay the frozen corpus (byte-exact SHiP, roots and goldens)
+        run: |
+          set -o pipefail
+          scripts/run-replay-regression.sh "$RUNNER_TEMP/pulsevm-replay-fixtures.tar.gz" 2>&1 | tee "$RUNNER_TEMP/replay.log"
+      - name: Upload the evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: replay-golden-evidence
+          path: ${{ runner.temp }}/replay.log
+          retention-days: 14
+          if-no-files-found: warn

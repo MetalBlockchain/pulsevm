@@ -80,16 +80,56 @@ entry.
 not execution: action handlers run later during block construction. Query
 `pulsevm.getTransactionStatus` with that ID, or POST the same `tx_id` to
 `/v1/chain/get_transaction_status`, to read the latest outcome known by this
-node: `admitted`, `included`, `execution_failed` (with the action error), or
-`unknown`.
+node: `admitted`, `included`, `execution_failed`, `expired`, or `unknown`. The
+node that executes and drops a transaction keeps its action error and gossips a
+bounded failure hint to peers; another node reports a generic peer failure
+message. This status is advisory and not part of a block. An accepted inclusion
+overrides it, so confirm payments from the block or history.
 
-These outcomes are node-local and held in a bounded in-memory cache. `included`
-means the node accepted a block containing the transaction; use the block log
-for durable proof. A transaction may be unknown if this node did not see it,
-its status aged out of the cache, or it expired before execution. A failed
-transaction is reported by the producer that executed and dropped it; other
-nodes cannot infer its action error from the accepted chain because failed
-transactions have no block receipt.
+`expired` is final: it is reported only once no block can include the
+transaction any more, so a client may re-sign on it without paying twice.
+Validation lets a block stamped T carry a transaction whose expiration E is at
+or after T, and every block after the accepted head is stamped later than the
+head. So `expired` is reported once this node has accepted a block stamped at
+or after E without the transaction in it, and not before, whatever the wall
+clock says. Until then the answer stays `admitted`, even after this node's pool
+has dropped the transaction (at its expiry, or at the pool's 300 s TTL if that
+comes first): a block built before E, by this or another producer, may still be
+accepted later. Reading `expired` by wall clock let a slow block turn an
+`expired` into `included`. On an idle chain the window closes with the first
+empty block stamped at or after E, so normally within one or two
+`empty_block_interval_ms` of E (plus the time to accept that block).
+
+A state sync jumps the node past blocks it never accepts, so their inclusions
+are never recorded here. When the sync installs, `admitted` entries are
+forgotten (they read `unknown`, or `admitted` while still pooled): otherwise a
+later accepted block could report `expired` for a transaction included in a
+skipped block, and a client re-signing on that could pay twice. Peer-reported
+`execution_failed` hints are also cleared because sync changes the state against
+which they were observed. `unknown` claims nothing either way. `included` and
+`expired` remain because accepted blocks decided them; the accepted head moves to
+the synced block. Untested: transactions gossiped to a node while it is still
+syncing.
+
+These outcomes are node-local and held in a bounded in-memory cache of the last
+10,000 transactions (`MAX_TRACKED_TRANSACTION_STATUSES`), not a record.
+`included` ages out like every other status: in the rehearsal an `included`
+status read `unknown` 48 s later, during a ~220 tx/s flood, after ~10,500 later
+transactions had displaced it. A restart empties the cache. `included` means the
+node accepted a block containing the transaction. For durable proof read the block
+(`get_block` at the reported `block_num`, and find the id in it) or a history
+service fed by this chain's state history (`get_transaction` there; this node
+does not serve `/v1/history`); exchange-facing clients must confirm inclusion
+that way rather than rely on `get_transaction_status` indefinitely.
+`unknown` means this node has no record (it did not see the transaction, the
+status aged out, or the node restarted or state-synced); it is not "not
+executed" and not a reason to re-sign. The cache size is not raised here: a
+larger one only moves the horizon (100,000 is about 7.5 minutes at the same
+rate) and admission rescans the cache's order list on every new transaction, so
+its cost grows with the size. A failed transaction has no block receipt, so
+peers cannot verify the reported action error from the accepted chain. The
+producer shares only the transaction ID; peers that already admitted it expose a
+generic `execution_failed` hint.
 
 If a service has not installed admission state yet, it falls back to the
 controller read lock. That fallback is safe but has the original contention

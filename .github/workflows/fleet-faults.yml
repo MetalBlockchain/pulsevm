@@ -1,0 +1,145 @@
+name: Fleet faults
+# Deviations from the backlog, deliberate: the fault feature is named
+# `ci-fault-hooks` (not `fault-injection`), the delay is armed by a file named
+# via PULSEVM_FAULT_BUILD_DELAY_FILE (MetalGo passes no plugin env of its own),
+# and the hook call sits in chain/service.rs build path rather than main.rs.
+# D24 accept timing comes from the default-level "block_accept timing:" info
+# line (every 20 accepts over the last 128); the debug pair is fallback only.
+
+on:
+  schedule:
+    - cron: '37 5 * * *'
+  workflow_dispatch:
+    inputs:
+      scenarios:
+        description: Fleet scenarios to run
+        type: choice
+        options: [nightly, d08, d22, d24, d25, d26, d27, c18, restart-soak]
+        default: nightly
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - 'crates/pulsevm/**'
+      - 'scripts/ci/fleet-*'
+      - 'scripts/ci/lib/fleet_judge.py'
+      - 'scripts/ci/lib/compat-cluster.sh'
+      - 'scripts/ci/scale-fill.wat'
+      - 'scripts/verify-five-node-replay.sh'
+      - 'Cargo.lock'
+      - '.github/workflows/fleet-faults.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fleet-faults-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  METALGO_VERSION: v1.14.2-tahoe
+  RUNNER_COMMIT: 869d8a0cd62dac3a0fd1c503a36bdd6dfabda025
+  GO_VERSION: '1.26.10'
+
+jobs:
+  self-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check judging and shell logic
+        run: |
+          ./scripts/ci/fleet-faults.sh --self-test
+          python3 -I scripts/ci/lib/ship_listener_probe.py --self-test
+          ./scripts/ci/known-failing.sh --self-test
+          shellcheck --severity=warning -x scripts/ci/fleet-faults.sh
+
+  fleet:
+    needs: self-test
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'run-fleet'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        # d26 runs nightly through the fleet-faults:d26-cold-start
+        # known-failing entry for its 5 s cold-start budget (#128 §3).
+        scenario: ${{ fromJSON((inputs.scenarios == 'd08' && '["d08"]') || (inputs.scenarios == 'd22' && '["d22"]') || (inputs.scenarios == 'd24' && '["d24"]') || (inputs.scenarios == 'd25' && '["d25"]') || (inputs.scenarios == 'd26' && '["d26"]') || (inputs.scenarios == 'd27' && '["d27"]') || (inputs.scenarios == 'c18' && '["c18"]') || (inputs.scenarios == 'restart-soak' && '["restart-soak"]') || '["d08","d22","d24","d25","d26","d27","c18","restart-soak"]') }}
+    env:
+      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      FLEET_CASE: ${{ matrix.scenario }}
+      PULSEVM_EMPTY_BLOCK_INTERVAL_MS: '500'
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Free disk space if needed
+        run: bash .github/scripts/ensure-disk-space.sh 25
+      - name: Configure LLVM APT repository
+        run: |
+          wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key | sudo apt-key add -
+          echo 'deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' | sudo tee /etc/apt/sources.list.d/llvm.list
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y gcc-13 cmake zlib1g-dev pkg-config llvm-22-dev libpolly-22-dev python3 jq curl libfaketime wabt
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - name: Install Protobuf
+        uses: ./.github/actions/setup-protoc
+        with:
+          version: '27.1'
+      - name: Test-only delay is feature-gated
+        run: |
+          cargo test --locked -p pulsevm --bin pulsevm chain::fault_hooks::tests::build_delay_is_inert_without_the_feature
+          cargo test --locked -p pulsevm --bin pulsevm --features ci-fault-hooks chain::fault_hooks::tests::build_delay_sleeps_once_and_consumes_the_file_with_the_feature
+          cargo test --locked -p pulsevm --bin pulsevm accept_timing_tests
+      - name: Build test plugin and probe
+        run: |
+          cargo build --locked --release -p pulsevm
+          strings target/release/pulsevm >"$RUNNER_TEMP/release-plugin-strings.txt"
+          # Release check (backlog PKG-3, "a delay switch must never reach a
+          # release binary"): neither the fault env name of any spelling nor
+          # the armed-delay log text may appear in a binary built without the
+          # ci-fault-hooks feature.
+          if grep -q 'PULSEVM_FAULT_BUILD_DELAY' "$RUNNER_TEMP/release-plugin-strings.txt"; then
+            echo 'ordinary release plugin contains the test-only fault environment variable' >&2
+            exit 1
+          fi
+          if grep -q 'holding this build_block worker' "$RUNNER_TEMP/release-plugin-strings.txt"; then
+            echo 'ordinary release plugin contains the test-only fault delay code' >&2
+            exit 1
+          fi
+          if [[ "${{ matrix.scenario }}" == d25 ]]; then
+            cargo build --locked --release -p pulsevm --features ci-fault-hooks
+          fi
+          cargo build --locked --release -p pulsevm_core --example make_probe_tx
+      - name: MetalGo and patched metal-network-runner
+        uses: ./.github/actions/metal-binaries
+        with:
+          metalgo-version: ${{ env.METALGO_VERSION }}
+          runner-commit: ${{ env.RUNNER_COMMIT }}
+          runner-patches: docker/handover/patches/metal-network-runner-startup-timeout.patch
+          go-version: ${{ env.GO_VERSION }}
+      - name: Run ${{ matrix.scenario }}
+        env:
+          METALGO_EXEC_PATH: ${{ github.workspace }}/metalgo/build/metalgo
+          METAL_NETWORK_RUNNER_PATH: ${{ github.workspace }}/metal-network-runner/bin/metal-network-runner
+          PULSEVM_PLUGIN_BIN: ${{ github.workspace }}/target/release/pulsevm
+          COMPAT_WORK_DIR: ${{ runner.temp }}/pulsevm-fleet-${{ matrix.scenario }}
+        run: |
+          set -o pipefail
+          ./scripts/ci/fleet-faults.sh 2>&1 | tee "$RUNNER_TEMP/fleet-${{ matrix.scenario }}.log"
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fleet-${{ matrix.scenario }}
+          path: ${{ runner.temp }}/pulsevm-fleet-${{ matrix.scenario }}/evidence/
+          if-no-files-found: ignore
+          retention-days: 7

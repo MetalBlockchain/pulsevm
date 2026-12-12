@@ -280,7 +280,16 @@ async fn replay_get_block(
             .map_err(|error| replay_rpc_error(500, error.to_string()))?
             .ok_or_else(|| replay_rpc_error(404, format!("block {identifier} not found")))?
     };
-    serde_json::to_value(block).map_err(|error| replay_rpc_error(500, error.to_string()))
+    // The terminal-cutover flip gate compares this id against the frozen
+    // source block id, so the response carries it explicitly (the block
+    // body itself has no top-level id field).
+    let id = block
+        .id()
+        .map_err(|error| replay_rpc_error(500, error.to_string()))?;
+    let mut value =
+        serde_json::to_value(block).map_err(|error| replay_rpc_error(500, error.to_string()))?;
+    value["id"] = serde_json::Value::String(id.to_string());
+    Ok(value)
 }
 
 async fn replay_get_account(
@@ -735,6 +744,25 @@ struct BlockLog {
     offsets: BlockOffsets,
     effective_log_len: u64,
     next_offset: Option<u64>,
+    last_live_tail_error: Option<(u32, u64, Instant)>,
+}
+
+const LIVE_TAIL_RETRY_WINDOW: Duration = Duration::from_secs(5);
+
+impl BlockLog {
+    fn note_live_tail_error(&mut self, block_num: u32, log_len: u64, now: Instant) -> (bool, bool) {
+        match self.last_live_tail_error {
+            Some((previous_block, previous_len, since))
+                if previous_block == block_num && previous_len == log_len =>
+            {
+                (false, now.duration_since(since) >= LIVE_TAIL_RETRY_WINDOW)
+            }
+            _ => {
+                self.last_live_tail_error = Some((block_num, log_len, now));
+                (true, false)
+            }
+        }
+    }
 }
 
 enum BlockOffsets {
@@ -895,6 +923,32 @@ mod block_offset_tests {
         let mut offsets = BlockOffsets::Scanned(vec![126, 200]);
         assert_eq!(offsets.pair(2, 275).unwrap(), (200, 267));
     }
+
+    #[test]
+    fn follow_mode_only_retries_a_stable_invalid_tail_for_five_seconds() {
+        let file = tempfile::tempfile().unwrap();
+        let mut source = BlockLog {
+            log: BufReader::new(file),
+            offsets: indexed(&[]),
+            effective_log_len: 0,
+            next_offset: None,
+            last_live_tail_error: None,
+        };
+        let start = Instant::now();
+        assert_eq!(source.note_live_tail_error(12, 4096, start), (true, false));
+        assert_eq!(
+            source.note_live_tail_error(12, 4096, start + Duration::from_secs(4)),
+            (false, false)
+        );
+        assert_eq!(
+            source.note_live_tail_error(12, 4096, start + LIVE_TAIL_RETRY_WINDOW),
+            (false, true)
+        );
+        assert_eq!(
+            source.note_live_tail_error(12, 8192, start + LIVE_TAIL_RETRY_WINDOW),
+            (true, false)
+        );
+    }
 }
 
 impl BlockLog {
@@ -948,6 +1002,7 @@ impl BlockLog {
             offsets,
             effective_log_len,
             next_offset: None,
+            last_live_tail_error: None,
         })
     }
 
@@ -1012,26 +1067,71 @@ impl BlockLog {
     /// Refresh a growing Leap block log. Leap publishes complete block-log
     /// records before appending their offsets; ignore a partial trailing index
     /// word while the producer is writing it, then expose only complete entries.
-    fn refresh(&mut self) -> Result<u32> {
+    fn refresh(&mut self, follow: bool) -> Result<u32> {
         self.effective_log_len = self.log.get_ref().metadata()?.len();
-        let BlockOffsets::Indexed {
-            reader,
-            blocks,
-            cached,
-        } = &mut self.offsets
-        else {
-            bail!("follow mode requires Leap's append-only blocks.index");
+        let (previous_blocks, new_blocks) = {
+            let BlockOffsets::Indexed {
+                reader,
+                blocks,
+                cached,
+            } = &mut self.offsets
+            else {
+                bail!("follow mode requires Leap's append-only blocks.index");
+            };
+            let index_len = reader.get_ref().metadata()?.len();
+            let complete_len = index_len / 8 * 8;
+            let new_blocks = u32::try_from(complete_len / 8)
+                .context("source block index exceeds uint32 height")?;
+            if new_blocks < *blocks {
+                bail!("source block index shrank from {} to {new_blocks}", *blocks);
+            }
+            let previous_blocks = *blocks;
+            if new_blocks > previous_blocks {
+                *blocks = new_blocks;
+                *cached = None;
+            }
+            (previous_blocks, new_blocks)
         };
-        let index_len = reader.get_ref().metadata()?.len();
-        let complete_len = index_len / 8 * 8;
-        let new_blocks =
-            u32::try_from(complete_len / 8).context("source block index exceeds uint32 height")?;
-        if new_blocks < *blocks {
-            bail!("source block index shrank from {} to {new_blocks}", *blocks);
-        }
-        if new_blocks > *blocks {
-            *blocks = new_blocks;
-            *cached = None;
+        if follow && new_blocks > previous_blocks {
+            // Leap appends the block record and its index offset in separate
+            // writes. The index can become visible just before the log bytes;
+            // validate newly published records before exposing them.
+            for block_num in (previous_blocks + 1)..=new_blocks {
+                if let Err(error) = self.packed_block(block_num) {
+                    if block_num != new_blocks {
+                        return Err(error).with_context(|| {
+                            format!("validate newly indexed source block {block_num}")
+                        });
+                    }
+                    if let BlockOffsets::Indexed { blocks, cached, .. } = &mut self.offsets {
+                        *blocks = block_num - 1;
+                        *cached = None;
+                    }
+                    self.next_offset = None;
+                    let (first_seen, timed_out) = self.note_live_tail_error(
+                        block_num,
+                        self.effective_log_len,
+                        Instant::now(),
+                    );
+                    if first_seen {
+                        eprintln!(
+                            "waiting for live source block {block_num} to finish at log length {}: {error:#}",
+                            self.effective_log_len
+                        );
+                    }
+                    if timed_out {
+                        return Err(error).with_context(|| {
+                            format!(
+                                "live source block {block_num} remained invalid for at least {} seconds at log length {}",
+                                LIVE_TAIL_RETRY_WINDOW.as_secs(),
+                                self.effective_log_len
+                            )
+                        });
+                    }
+                    return Ok(block_num - 1);
+                }
+            }
+            self.last_live_tail_error = None;
         }
         Ok(new_blocks)
     }
@@ -1529,7 +1629,31 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    let chain_id = Id::from_str(XPR_CHAIN_ID).expect("constant XPR chain id is valid");
+    // Rehearsal escape hatch for the docker handover model: point the replay
+    // at a non-mainnet fixture chain instead of XPR Mainnet. Absent, every
+    // mainnet pin below stays exactly as-is.
+    let custom_genesis_path = env::var_os("XPR_REPLAY_GENESIS_FILE");
+    let genesis = match &custom_genesis_path {
+        Some(path) => {
+            eprintln!(
+                "[replay] custom genesis mode: mainnet pins disabled, log must match the given genesis"
+            );
+            fs::read(path).with_context(|| {
+                format!("read XPR_REPLAY_GENESIS_FILE {}", Path::new(path).display())
+            })?
+        }
+        None => {
+            include_bytes!("../../../tools/xpr-chainbase-export/xpr-mainnet-genesis.json").to_vec()
+        }
+    };
+    let chain_id = match &custom_genesis_path {
+        Some(_) => {
+            let genesis_state = pulsevm_database::GenesisState::from_bytes(&genesis)
+                .context("parse XPR_REPLAY_GENESIS_FILE as genesis JSON")?;
+            Id::new(genesis_state.compute_chain_id())
+        }
+        None => Id::from_str(XPR_CHAIN_ID).expect("constant XPR chain id is valid"),
+    };
     let producer_key = replay_producer_key(env::var("XPR_REPLAY_PRODUCER_KEY").ok());
     let config = serde_json::to_vec(&json!({
         "system_account": "eosio",
@@ -1546,8 +1670,6 @@ async fn main() -> Result<()> {
         "db_size": 48_u64 * 1024 * 1024 * 1024,
         "max_transaction_time_ms": 300_000
     }))?;
-    let genesis =
-        include_bytes!("../../../tools/xpr-chainbase-export/xpr-mainnet-genesis.json").to_vec();
     let initialized_fresh = !arena_dir.join("arena_state.bin").exists();
     fs::create_dir_all(&arena_dir)?;
 
@@ -1566,20 +1688,35 @@ async fn main() -> Result<()> {
     }
     let local_tip = controller.last_accepted_block();
     verify_replay_checkpoint_semantics(&arena_dir, local_tip.block_num(), initialized_fresh)?;
-    if local_tip.block_num() == 1 && local_tip.id()?.to_string() != XPR_BLOCK_ONE_ID {
-        bail!(
-            "authored genesis id {} is not canonical XPR block 1",
-            local_tip.id()?
-        );
-    }
+    // The source log must open with the same genesis this node authored.
+    // That is the canonical mainnet block 1 by default; in custom genesis
+    // mode it is the given fixture genesis, and resuming a non-fresh arena
+    // is refused so a mismatched log can never replay.
+    let expected_genesis_id = match &custom_genesis_path {
+        Some(_) => {
+            if !initialized_fresh {
+                bail!("XPR_REPLAY_GENESIS_FILE requires a fresh arena directory");
+            }
+            local_tip.id()?.to_string()
+        }
+        None => {
+            if local_tip.block_num() == 1 && local_tip.id()?.to_string() != XPR_BLOCK_ONE_ID {
+                bail!(
+                    "authored genesis id {} is not canonical XPR block 1",
+                    local_tip.id()?
+                );
+            }
+            XPR_BLOCK_ONE_ID.to_string()
+        }
+    };
 
     let source_genesis_bytes = source.packed_block(1)?;
     let source_genesis = controller
         .parse_block(&source_genesis_bytes)
         .map_err(|error| anyhow::anyhow!("decode source block 1: {error}"))?;
-    if source_genesis.id()?.to_string() != XPR_BLOCK_ONE_ID {
+    if source_genesis.id()?.to_string() != expected_genesis_id {
         bail!(
-            "source block 1 id {} differs from canonical genesis {XPR_BLOCK_ONE_ID}",
+            "source block 1 id {} does not match the local genesis {expected_genesis_id}",
             source_genesis.id()?
         );
     }
@@ -1719,7 +1856,7 @@ async fn main() -> Result<()> {
                 let mut batch = Vec::with_capacity(SIGNATURE_BATCH_SIZE);
                 let mut block_num = start;
                 loop {
-                    let available = source.refresh()?;
+                    let available = source.refresh(follow)?;
                     if block_num > available {
                         if !batch.is_empty() {
                             let pending = std::mem::replace(

@@ -1,0 +1,146 @@
+name: Ceremony negatives
+
+# PKG-5: ceremony negative paths, voter in operator order, rollback rules.
+# The fast judge leg runs on cutover-path PRs; the live voter fixture is
+# nightly/dispatch only (cutover-fixtures.yml already runs test-voter.sh on
+# PRs, and heavy legs do not run on every push - there is no push trigger).
+# The live 5-producer partition/abort rig does not exist yet:
+# scripts/ci/ceremony-faults.sh --live fails loud (exit 2) instead of
+# passing vacuously, so only its self-test is wired here. test-multikey-
+# schedule.sh needs an eosio.bios build (BIOS_WASM/BIOS_ABI) that is not a
+# committed fixture, so its leg is workflow_dispatch only and fails with
+# that exact reason until the fixture lands.
+on:
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'contracts/cutover/**'
+      - 'crates/pulsevm_core/examples/xpr_cutover_voter.rs'
+      - 'crates/pulsevm_core/examples/xpr_halt_ceremony.rs'
+      - 'scripts/ci/ceremony-*.sh'
+      - 'scripts/ci/lib/ceremony_judge.py'
+      - 'scripts/ci/known-failing.sh'
+      - 'scripts/ci/known-failing.txt'
+      - '.github/workflows/ceremony-negatives.yml'
+  schedule:
+    - cron: '53 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  judge-selftest:
+    name: ceremony-judge-selftest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Ceremony judge, faults and timing self-tests
+        run: |
+          python3 -I scripts/ci/lib/ceremony_judge.py --self-test
+          bash scripts/ci/ceremony-faults.sh --self-test
+          bash scripts/ci/ceremony-timing.sh --self-test
+
+  voter-live:
+    name: ceremony-voter-live
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      XPR_NODEOS_IMAGE: pulsevm-leap:5.0.3-amd64
+      XPR_PLATFORM: linux/amd64
+    steps:
+      - name: Configure LLVM APT repository
+        run: wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key|sudo apt-key add - && sudo echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y gcc-13 cmake zlib1g-dev pkg-config llvm-22-dev libpolly-22-dev python3
+
+      - name: Checkout source code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - name: Install Protobuf (protoc)
+        uses: ./.github/actions/setup-protoc
+        with:
+          version: '27.1'
+
+      - name: Cache cargo registry and dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: debug
+          save-if: false
+
+      - name: Build the pinned Leap image
+        run: docker build -t "$XPR_NODEOS_IMAGE" -f tools/xpr-chainbase-export/localnet/Dockerfile.leap-amd64 tools/xpr-chainbase-export/localnet
+
+      # B09 operator-order source-pin refusal, B13 format-1 marker, and the
+      # scenario-23 second-round deadlock live in this fixture. Run N=3 on
+      # the nightly to mirror Paul's repeat runs (B08 method; he ran 22).
+      - name: Voter fixture (operator order, source pin, format-1)
+        run: |
+          repeats=1
+          if [[ "${{ github.event_name }}" == "schedule" ]]; then repeats=3; fi
+          for i in $(seq 1 "$repeats"); do
+            echo "voter fixture repeat $i/$repeats"
+            bash contracts/cutover/test-voter.sh
+          done
+
+  multikey-live:
+    name: ceremony-multikey-live
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      XPR_NODEOS_IMAGE: pulsevm-leap:5.0.3-amd64
+      XPR_PLATFORM: linux/amd64
+    steps:
+      - name: Configure LLVM APT repository
+        run: wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key|sudo apt-key add - && sudo echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y gcc-13 cmake zlib1g-dev pkg-config llvm-22-dev libpolly-22-dev python3
+
+      - name: Checkout source code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - name: Install Protobuf (protoc)
+        uses: ./.github/actions/setup-protoc
+        with:
+          version: '27.1'
+
+      - name: Cache cargo registry and dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: debug
+          save-if: false
+
+      - name: Build the pinned Leap image
+        run: docker build -t "$XPR_NODEOS_IMAGE" -f tools/xpr-chainbase-export/localnet/Dockerfile.leap-amd64 tools/xpr-chainbase-export/localnet
+
+      # B07 Leap side: 4 producers, distinct keys (generated per run inside
+      # the script). Needs BIOS_WASM/BIOS_ABI pointing at an eosio.bios
+      # build; without a committed fixture the script fails with exactly
+      # that reason, which is preferable to silently skipping the leg.
+      - name: Multikey schedule fixture (4 producers)
+        run: bash contracts/cutover/test-multikey-schedule.sh
