@@ -905,8 +905,20 @@ json.dump(accts, open(out, "w"), indent=1)
     if [[ "${XPR_SHADOW_NATIVE:-0}" == "1" ]]; then
         echo "handover: native shadow deferred until halt (static log replay)"
     else
-        (cd "$SCRIPT_DIR" && docker compose -f compose.yaml up --detach shadow) \
-            || fail "shadow container failed to start"
+        # `up` pulls the shadow's ubuntu base image on first use, and a
+        # Docker Hub stall here used to end the whole rehearsal (registry
+        # timeout on ubuntu:24.04, 2026-12-11). Retry the start: the pull
+        # resumes from the layers already fetched.
+        shadow_started=0
+        for _start in 1 2 3; do
+            (cd "$SCRIPT_DIR" && docker compose -f compose.yaml up --detach shadow) && {
+                shadow_started=1
+                break
+            }
+            echo "handover: shadow container start failed (attempt $_start/3); retrying in 10s..." >&2
+            sleep 10
+        done
+        [[ "$shadow_started" == "1" ]] || fail "shadow container failed to start"
         # Fail fast when the shadow won't stay up (e.g. a host-built binary
         # the container runtime cannot exec): otherwise the loop below spins
         # forever on a dead shadow. The Mac rehearsal uses XPR_SHADOW_NATIVE=1
