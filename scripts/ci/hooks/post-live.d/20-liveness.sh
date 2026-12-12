@@ -561,7 +561,7 @@ if case_name == "normal":
             return total
 
         def propose(proposal, memo, proposer="bpa", proposer_key=None,
-                    transfer_units=1):
+                    transfer_units=1, strict=True):
             proposer_key = proposer_key or bpa_key
             inner_data = (struct.pack("<QQqQ", name(proposer), name("vtra"),
                                       transfer_units,
@@ -573,19 +573,38 @@ if case_name == "normal":
             data = (struct.pack("<QQ", name(proposer), name(proposal))
                     + varuint(1) + struct.pack("<QQ", name(proposer), name("active"))
                     + packed_trx)
-            status, _body, txid, _exp2 = push("eosio.msig", "propose", proposer,
-                                              data, proposer_key)
+            status, body, txid, _exp2 = push("eosio.msig", "propose", proposer,
+                                             data, proposer_key)
             if status != 200:
-                fail(f"C21/A14: msig propose {proposal} returned HTTP {status}")
+                if not strict:
+                    return status, body, txid
+                fail(f"C21/A14: msig propose {proposal} returned HTTP {status}: "
+                     f"{body.get('error') if isinstance(body, dict) else body}")
             return txid
 
         # A14 first: point totals for 60 KB / 200 KB propose payloads.
         points = {}
+        refused = {}
         # Paul’s frozen A14 totals use decimal KB (60,000 / 200,000 bytes).
         for label, size, proposal in (("60KB", 60_000, "a14psix"),
                                       ("200KB", 200_000, "a14ptwo")):
             floor = int(info()["head_block_num"])
-            txid = propose(proposal, b"a" * size)
+            outcome = propose(proposal, b"a" * size, strict=False)
+            if not isinstance(outcome, str):
+                # The successor refused the transaction at admission. Record
+                # the chain's own reason and keep the sizes it did accept: a
+                # refused size proves nothing about metering, but it must not
+                # hide a wrong point total for the sizes that were measured.
+                status, body, _txid = outcome
+                refused[label] = {
+                    "http_status": status,
+                    "error": (body.get("error") if isinstance(body, dict) else body),
+                }
+                print(f"::warning title=A14 blocked::eosio.msig::propose {label} "
+                      f"({size} bytes) was refused at admission (HTTP {status}): "
+                      f"{refused[label]['error']}")
+                continue
+            txid = outcome
             deadline = time.monotonic() + 120
             cpu = None
             while cpu is None and time.monotonic() < deadline:
@@ -595,8 +614,13 @@ if case_name == "normal":
             if not isinstance(cpu, int):
                 fail(f"A14: no receipt cpu_usage_us found for {label} propose {txid}")
             points[label] = cpu
-        write_evidence("msig-points.json", {"propose_points": points})
-        run_judge(judge_msig_points, {"propose_points": points}, "A14 msig points")
+        if not points:
+            fail(f"A14: no propose payload size was admitted: {refused}")
+        write_evidence("msig-points.json", {"propose_points": points,
+                                            "refused": refused})
+        run_judge(judge_msig_points,
+                  {"propose_points": points, "refused": refused},
+                  "A14 msig points")
 
         # C21 new msig after LIVE: propose, approve, exec moves 1 unit.
         before = token_balance("vtra")

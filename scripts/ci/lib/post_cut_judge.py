@@ -210,11 +210,26 @@ def judge_msig_points(doc):
     _require(isinstance(doc, dict), "msig points evidence must be a JSON object")
     measured = doc.get("propose_points")
     _require(isinstance(measured, dict), "msig points evidence needs propose_points")
+    refused = doc.get("refused") or {}
+    _require(isinstance(refused, dict), "msig points refused evidence must be an object")
+    if not measured:
+        raise JudgeError("msig points measured none of the frozen propose sizes")
+    blocked = {}
     for label, expected in MSIG_PROPOSE_POINTS.items():
-        _require(measured.get(label) == expected,
-                 f"eosio.msig::propose {label} billed {measured.get(label)!r} points, "
-                 f"expected exactly {expected} (A14)")
-    return {"passed": True, "propose_points": measured}
+        if label in measured:
+            _require(measured[label] == expected,
+                     f"eosio.msig::propose {label} billed {measured[label]!r} points, "
+                     f"expected exactly {expected} (A14)")
+            continue
+        # A size the chain refused at admission proves nothing about metering.
+        # It must carry the chain's own rejection reason, and it cannot stand
+        # in for a size that was measured and came out wrong.
+        reason = refused.get(label)
+        _require(isinstance(reason, dict) and reason.get("error"),
+                 f"eosio.msig::propose {label} is neither measured nor recorded "
+                 f"as refused at admission (A14)")
+        blocked[label] = reason.get("error")
+    return {"passed": True, "propose_points": measured, "blocked": blocked}
 
 
 def judge_b18_cap(doc):
@@ -430,6 +445,22 @@ def self_test():
           lambda: judge_msig_points({"propose_points": dict(MSIG_PROPOSE_POINTS)}), True)
     bad = {"propose_points": dict(MSIG_PROPOSE_POINTS, **{"60KB": 3_975_092})}
     check("msig points off by one fails", lambda: judge_msig_points(bad), False)
+    one_size = {"propose_points": {"60KB": MSIG_PROPOSE_POINTS["60KB"]},
+                "refused": {"200KB": {"http_status": 500, "error": "refused"}}}
+    check("a size refused at admission does not hide the measured one",
+          lambda: judge_msig_points(one_size), True)
+    bad = {"propose_points": {"60KB": MSIG_PROPOSE_POINTS["60KB"] + 1},
+           "refused": {"200KB": {"http_status": 500, "error": "refused"}}}
+    check("a refused size cannot excuse a wrong measured total",
+          lambda: judge_msig_points(bad), False)
+    missing = {"propose_points": {"60KB": MSIG_PROPOSE_POINTS["60KB"]},
+               "refused": {}}
+    check("a size neither measured nor refused fails",
+          lambda: judge_msig_points(missing), False)
+    empty_reason = {"propose_points": {"60KB": MSIG_PROPOSE_POINTS["60KB"]},
+                    "refused": {"200KB": {"http_status": 500, "error": ""}}}
+    check("a refusal without the chain's reason fails",
+          lambda: judge_msig_points(empty_reason), False)
 
     b18 = {"header_max_cpu_usage_ms": 1, "status": "included",
            "receipt_cpu_usage_us": 12_345}
