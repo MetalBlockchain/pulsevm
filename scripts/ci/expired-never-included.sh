@@ -136,6 +136,13 @@ attempt() { # n -> 0 exercised, 3 not exercised; exits on failure
         sleep 0.5
     done
     cp "$timeline" "$WORK/evidence/"
+    # A node that stopped answering proves nothing: the dangerous case is
+    # that the *judged node* saw a pre-expiry inclusion after the expiration
+    # had passed, so it has to still be answering when the window closes
+    # (Paul, 2026-12-13: a powered-off node must not pass this).
+    if [[ "$(node_head "$POLL_NODE")" == 0 ]]; then
+        fail "attempt $a: judged node$POLL_NODE stopped answering; a powered-off node cannot prove the C15 rule"
+    fi
     # Each change of status, relative to the expiration.
     awk -v e="$exp_ms" '$2 " " $3 != last {printf "  %+8.1f s  %s%s\n", ($1 - e) / 1000, $2, ($3 == "-" ? "" : " in block " $3); last = $2 " " $3}' "$timeline"
     judge status-sequence "$exp_ms" "$timeline" || rc=$?
@@ -218,6 +225,11 @@ attempt_syncing() { # n -> 0 exercised, 3 not exercised; exits on failure
     cp "$timeline" "$WORK/evidence/"
     if ! node_logs "$target" | grep -F 'state sync applied at height' >/dev/null; then
         fail "syncing attempt $a: target node$target did not apply a state snapshot; C15 was not exercised"
+    fi
+    # Same rule as the slow-block variant: the target has to be answering
+    # when the window closes, or the "late observation" came from nothing.
+    if [[ "$(node_head "$target")" == 0 ]]; then
+        fail "syncing attempt $a: target node$target stopped answering; a powered-off node cannot prove the C15 rule"
     fi
     say "syncing attempt $a: target node$target applied a state snapshot"
     awk -v e="$exp_ms" '$2 " " $3 != last {printf "  %+8.1f s  %s%s\n", ($1 - e) / 1000, $2, ($3 == "-" ? "" : " in block " $3); last = $2 " " $3}' "$timeline"

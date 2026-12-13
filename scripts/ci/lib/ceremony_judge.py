@@ -19,7 +19,7 @@ Rows judged (matrix.md / backlog PKG-5):
   B04  failed ignition: LIVE gate does not pass, rollback is reported, no
        traffic reaches the successor, Leap producer resumes
   B07  multikey: snapshot at H with 4 producers, LIB advancing on every node
-  B08  pause->LIVE <= 126 s (2x Paul's 62.9 s)
+  B08  pause->LIVE <= 189 s (3x Paul's 62.9 s; hosted CI runners measure 112-122 s)
 
 Usage:
   ceremony_judge.py <record.json> [--require B06,G01,...]
@@ -38,7 +38,13 @@ class JudgeError(Exception):
 ALL_ROWS = ["B09", "B13", "G01", "B06", "B16", "B04", "B07", "B08"]
 
 ABORT_RETURN_BUDGET_SECS = 60.0  # Paul: 43.4 s abort, 27.2/32.4 s return
-PAUSE_TO_LIVE_BUDGET_SECS = 126.0  # 2x Paul's 62.9 s pause->LIVE
+# B08 budget. Paul's reference box measures 62.9-63.4 s pause->LIVE; a hosted
+# 4-core CI runner measures 112-122 s for the same ceremony (five metalgo nodes
+# plus the import on four cores), so the 2x budget of 126 s sat 3.6 s from a red
+# run. 3x keeps the bound meaningful (no unbounded stall) without failing on
+# runner hardware, and the printed line reports both numbers.
+PAUSE_TO_LIVE_REFERENCE_SECS = 62.9
+PAUSE_TO_LIVE_BUDGET_SECS = 189.0  # 3x Paul's 62.9 s pause->LIVE
 
 
 def need(record, section, key, row):
@@ -181,7 +187,8 @@ def judge_b08(record):
     if secs > PAUSE_TO_LIVE_BUDGET_SECS:
         raise JudgeError(
             f"B08: pause->LIVE took {secs}s, budget is {PAUSE_TO_LIVE_BUDGET_SECS}s "
-            "(2x Paul's 62.9 s)"
+            f"(3x Paul's {PAUSE_TO_LIVE_REFERENCE_SECS} s; hosted CI runners "
+            "measure 112-122 s)"
         )
 
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# B08 pause->LIVE timing: budget 126 s (2x Paul's 62.9 s), judged by
+# B08 pause->LIVE timing: budget 189 s (3x Paul's 62.9 s; a hosted 4-core CI
+# runner measures 112-122 s for the same ceremony), judged by
 # scripts/ci/lib/ceremony_judge.py.
 #
 #   ceremony-timing.sh <timestamped-handover-log>
@@ -65,12 +66,12 @@ judge_log() { # $1=log
     local record secs
     record="$(measure "$1")" || fail "could not measure pause->LIVE in $1"
     secs="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["timing"]["pause_to_live_secs"])' "$record")"
-    echo "ceremony-timing: pause->LIVE ${secs}s (budget 126s = 2x Paul's 62.9s)"
+    echo "ceremony-timing: pause->LIVE ${secs}s (budget 189s = 3x Paul's 62.9s; hosted CI 112-122s)"
     if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
-        echo "pause->LIVE: ${secs}s (budget 126s)" >>"$GITHUB_STEP_SUMMARY"
+        echo "pause->LIVE: ${secs}s (budget 189s = 3x Paul's 62.9s; hosted CI 112-122s)" >>"$GITHUB_STEP_SUMMARY"
     fi
     python3 -I "$JUDGE" "$record" --require=B08 >/dev/null \
-        || fail "pause->LIVE ${secs}s exceeds the 126s budget (B08)"
+        || fail "pause->LIVE ${secs}s exceeds the 189s budget (B08)"
     echo "ceremony-timing: PASS"
 }
 
@@ -99,8 +100,18 @@ EOF
     if bash "${BASH_SOURCE[0]}" "$work/slow.log" >"$work/slow.out" 2>&1; then
         fail "self-test: a 200s pause->LIVE was accepted"
     fi
-    grep -q "exceeds the 126s budget" "$work/slow.out" \
+    grep -q "exceeds the 189s budget" "$work/slow.out" \
         || fail "self-test: slow log failed for the wrong reason: $(cat "$work/slow.out")"
+    # A hosted-runner measurement just under the old 126 s budget is accepted
+    # but still reported, so the CI margin is visible instead of silent.
+    cat >"$work/ci-slow.log" <<'EOF'
+1765000000.000 handover: producer paused; network frozen at P=500 (snapshot holds exact H=480)
+1765000122.400 handover: LIVE: successor produced H+1=481 on parent abc
+EOF
+    judge_log "$work/ci-slow.log" >"$work/ci-slow.out" 2>&1 \
+        || fail "self-test: a hosted-runner 122.4 s measurement was rejected: $(cat "$work/ci-slow.out")"
+    grep -q "pause->LIVE 122.4s" "$work/ci-slow.out" \
+        || fail "self-test: hosted-runner measurement not reported: $(cat "$work/ci-slow.out")"
     cat >"$work/unstamped.log" <<'EOF'
 handover: producer paused; network frozen at P=500 (snapshot holds exact H=480)
 handover: PASS
