@@ -265,6 +265,13 @@ def good_record():
     }
 
 
+def check_accepted(label, mutate):
+    record = good_record()
+    mutate(record)
+    judge(record, ALL_ROWS)
+    print(f"self-test ok: {label} -> accepted")
+
+
 def check_rejected(label, mutate, expected_substrings):
     record = good_record()
     mutate(record)
@@ -351,8 +358,14 @@ def self_test():
     )
     check_rejected(
         "B08 pause->LIVE over budget",
-        lambda r: r["timing"].update(pause_to_live_secs=126.1),
-        ["B08", "126.1s"],
+        lambda r: r["timing"].update(pause_to_live_secs=189.1),
+        ["B08", "189.1s"],
+    )
+    # A hosted-runner measurement (112-122 s) is inside the 3x budget but is
+    # still reported, so the CI margin is visible rather than silent.
+    check_accepted(
+        "B08 hosted-runner measurement inside the budget",
+        lambda r: r["timing"].update(pause_to_live_secs=122.385),
     )
     check_rejected(
         "missing field cannot pass by omission",

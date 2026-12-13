@@ -829,7 +829,8 @@ impl RpcService {
                 for failure in outcome.failed_transactions {
                     spdlog::warn!(
                         "transaction {} failed to execute, dropping: {}",
-                        failure.id, failure.error
+                        failure.id,
+                        failure.error
                     );
                     self.remember_transaction_status(GetTransactionStatusResponse {
                         tx_id: failure.id,
@@ -3015,7 +3016,11 @@ mod tests {
 
         let mentioned = [admitted.clone(), included.clone(), unknown];
         let hinted = store.peer_failure_hints(mentioned.into_iter());
-        assert_eq!(hinted, vec![admitted.clone()], "only admitted ids are mentioned");
+        assert_eq!(
+            hinted,
+            vec![admitted.clone()],
+            "only admitted ids are mentioned"
+        );
         assert_eq!(store.entries[&admitted].status, TransactionStatus::Admitted);
         assert_eq!(store.entries[&included].status, TransactionStatus::Included);
         assert!(!store.entries.contains_key(&unknown));

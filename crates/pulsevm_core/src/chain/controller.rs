@@ -9817,8 +9817,7 @@ mod tests {
     // 500 valid transfers were lost that way, and their status never
     // recovered.
     #[tokio::test]
-    async fn a_transaction_that_does_not_fit_the_block_stays_pooled()
-    -> Result<(), ChainError> {
+    async fn a_transaction_that_does_not_fit_the_block_stays_pooled() -> Result<(), ChainError> {
         // Measure what one account creation bills against the block, then
         // allow the block half again as much: the first transaction fits and
         // the second cannot.
@@ -19734,7 +19733,8 @@ mod tests {
         let private_key =
             PrivateKey::from_str("PVT_K1_5G7JEG7CWZkGfnaQePCcJSNgocGFoeCxG1pU7r1B6rY2gueez")?;
         let mut controller = Controller::new();
-        let genesis_bytes = generate_genesis_with_block_cpu_limit(&private_key, max_block_cpu_usage);
+        let genesis_bytes =
+            generate_genesis_with_block_cpu_limit(&private_key, max_block_cpu_usage);
         let temp_path = get_temp_dir();
         let config_bytes = json!({
             "producer_name": "pulse",
