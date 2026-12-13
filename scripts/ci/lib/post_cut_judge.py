@@ -173,7 +173,13 @@ def judge_cpu_burst(doc):
     latency = doc.get("included_after_seconds")
     _require(isinstance(latency, (int, float)) and not isinstance(latency, bool),
              "cpu burst evidence needs included_after_seconds")
-    _require(0 <= latency <= C01_MAX_LATENCY_SECONDS,
+    # The window is measured from the first push to the last inclusion. It can
+    # only go negative if the chain's timestamps disagree with wall clock, so
+    # a negative duration is a measurement fault, not a fast burst.
+    _require(latency >= 0,
+             f"burst latency is negative ({latency}s): the chain's block "
+             "timestamps disagree with the submission clock")
+    _require(latency <= C01_MAX_LATENCY_SECONDS,
              f"burst took {latency}s to finish including, over the "
              f"{C01_MAX_LATENCY_SECONDS}s bound")
     ledger_counts = {"submitted": 200, "admitted": 200,
