@@ -175,7 +175,12 @@ attempt_syncing() { # n -> 0 exercised, 3 not exercised; exits on failure
     # would leave the C15 state-sync path untested.
     baseline="${EXPIRY_SYNC_BASE_HEIGHT:-${PULSEVM_STATE_SUMMARY_INTERVAL:-0}}"
     if [[ "$baseline" =~ ^[1-9][0-9]*$ ]]; then
-        wait_head_at_least "$baseline" 900
+        # Warming to the baseline is the slowest setup step: it runs with the
+        # target already stopped, so four validators carry the chain, and a
+        # loaded runner can take several slots per block. 1500 s absorbs that
+        # (a 0.12 block/s run needed ~900 s for 105 blocks at the old 512
+        # baseline) without letting a wedged chain hang the job.
+        wait_head_at_least "$baseline" "${EXPIRY_SYNC_WARM_TIMEOUT:-1500}"
         summary_file=""
         summary_dir="$(node_data_dir "$POLL_NODE")"
         for _ in $(seq 1 60); do
@@ -192,7 +197,7 @@ attempt_syncing() { # n -> 0 exercised, 3 not exercised; exits on failure
     if [[ "$baseline" =~ ^[1-9][0-9]*$ ]] && (( baseline + behind > peer_target )); then
         peer_target=$((baseline + behind))
     fi
-    wait_head_at_least "$peer_target" 900
+    wait_head_at_least "$peer_target" "${EXPIRY_SYNC_WARM_TIMEOUT:-1500}"
     exp_s=$(( $(date +%s) + LEAD )); exp_ms=$((exp_s * 1000))
     tx="$(send_newaccount "$peer_url" exp "$LEAD")" || { tx_load_stop; fail "syncing attempt $a: peer node$POLL_NODE refused the transaction"; }
     say "syncing attempt $a: tx $tx gossiped via peer node$POLL_NODE (expires at $exp_s); keeping target node$target offline through expiry"

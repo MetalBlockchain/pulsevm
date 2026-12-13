@@ -508,11 +508,16 @@ jobs:
           # snapshot must see it, rather than a newer snapshot skipping its
           # transaction-status history. Use the fastest supported empty-block
           # cadence here so warming to the baseline height stays practical in CI.
-          PULSEVM_STATE_SUMMARY_INTERVAL: '512'
+          # One summary interval is the minimum that still leaves a snapshot
+          # behind the late inclusion, and halving it halves the slowest part
+          # of the setup: the chain has to warm to this height with the target
+          # already stopped (four validators), which ran at ~0.12 block/s on a
+          # loaded runner and could not reach 512 within the old 900 s budget.
+          PULSEVM_STATE_SUMMARY_INTERVAL: '256'
           PULSEVM_STATE_SUMMARY_MIN_AGE: '2'
           PULSEVM_STATE_SYNC_MIN_BLOCKS_BEHIND: '64'
           PULSEVM_EMPTY_BLOCK_INTERVAL_MS: '500'
-          EXPIRY_SYNC_BASE_HEIGHT: '512'
+          EXPIRY_SYNC_BASE_HEIGHT: '256'
           EXPIRY_SYNC_CATCHUP_SECS: '360'
           # Let the peers include the transaction before expiry, then keep
           # the target offline through expiry so its first snapshot-backed
