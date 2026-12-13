@@ -80,17 +80,14 @@ entry.
 not execution: action handlers run later during block construction. Query
 `pulsevm.getTransactionStatus` with that ID, or POST the same `tx_id` to
 `/v1/chain/get_transaction_status`, to read the latest outcome known by this
-node: `admitted`, `included`, `execution_failed`, `expired`, or `unknown`.
-`execution_failed` is the executing node's own decision after it dropped the
-transaction, with the action error attached; it is not gossiped, and a peer's
-notice never changes the answer this node gives (the notice has no sender
-identity at this boundary, and a client that re-signs on a peer's claim pays
-twice when the transaction is included after all). A transaction that does not
-fit the block being built is not failed either: the builder returns it to the
-pool for the next block, so a burst larger than one block is included across
-consecutive blocks instead of losing its tail. This status is advisory and not
-part of a block. An accepted inclusion overrides it, so confirm payments from
-the block or history.
+node: `admitted`, `included`, `execution_failed`, `expired`, or `unknown`. The
+node that executes and drops a transaction keeps its action error and gossips a
+bounded failure hint to peers; another node reports a generic peer failure
+message. A transaction that does not fit the block being built is not failed
+either: the builder returns it to the pool for the next block, so a burst
+larger than one block is included across consecutive blocks instead of losing
+its tail. This status is advisory and not part of a block. An accepted
+inclusion overrides it, so confirm payments from the block or history.
 
 `expired` is final: it is reported only once no block can include the
 transaction any more, so a client may re-sign on it without paying twice.

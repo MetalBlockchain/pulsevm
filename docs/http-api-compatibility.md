@@ -96,16 +96,15 @@ Notes on individual routes:
   and confirm with `get_transaction_status`.
 - `get_transaction_status` answers `{tx_id, status, block_num, error}` with
   `status` one of `admitted`, `included`, `execution_failed`, `expired` or
-  `unknown`, as known to this node. `execution_failed` is that node's own
-  decision after it executed the transaction and dropped it: the answer is not
-  gossiped and a peer never changes its own answer on another node's word. A
-  notice from any node tracking the subnet used to be able to turn `admitted`
-  into `execution_failed` everywhere, and a client that re-signs on that pays
-  twice when the transaction is included after all; a mixed fleet can still
-  send such notices, so this node parses them, logs what they mentioned, and
-  ignores them. A transaction that does not fit the block being built is not a
-  failure either: its producer keeps it pooled for the next block. Confirm
-  payments from an accepted block.
+  `unknown`, as known to this node. An execution producer gossips a bounded
+  failure hint; other nodes that admitted the transaction return a generic
+  `execution_failed` error. This hint is advisory and not part of a block; a
+  later accepted inclusion overrides it. The network gossip has no sender
+  identity at this API boundary, so treat a peer-reported failure as a hint;
+  use an accepted block or a trusted validator's result for a final decision.
+  A transaction that does not fit the block being built is not a failure: its
+  producer keeps it pooled for the next block, so a burst larger than one
+  block is included across consecutive blocks instead of losing its tail.
   `expired` is final: it is reported only
   after this node has accepted a block stamped at or after the transaction's
   expiration that did not include it, since no later block may (validation

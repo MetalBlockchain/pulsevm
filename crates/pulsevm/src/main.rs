@@ -1728,19 +1728,27 @@ impl Vm for VirtualMachine {
                 }
                 Ok(notice) => notice,
             };
-            // A notice is a hint, not a fact: this node keeps reporting what
-            // it decided itself, and never relays the claim (Paul,
-            // 2026-12-13). Relaying it let any node tracking the subnet turn
-            // `admitted` into `execution_failed` everywhere, and a client that
-            // re-signs on that pays twice when the transaction is included.
-            let mentioned = self
+            let newly_failed = self
                 .rpc_service
-                .peer_failure_hint_ids(&notice.transaction_ids);
-            debug!(
-                "execution-failure notice mentions {} transaction(s), {} admitted here;                  not applied to reported statuses and not relayed",
-                notice.transaction_ids.len(),
-                mentioned.len()
-            );
+                .note_peer_transaction_failures(&notice.transaction_ids);
+            for ids in newly_failed.chunks(chain::MAX_TRANSACTION_FAILURE_GOSSIP_IDS) {
+                let relay = chain::TransactionFailureNotice {
+                    transaction_ids: ids.to_vec(),
+                };
+                match Gossipable::new(GossipType::TransactionExecutionFailures, relay) {
+                    Ok(message) => {
+                        if let Err(error) = chain::NetworkManager::gossip_transaction_failures(
+                            &self.network_manager,
+                            message,
+                        )
+                        .await
+                        {
+                            warn!("failed to relay transaction failure gossip: {error}");
+                        }
+                    }
+                    Err(error) => warn!("failed to encode transaction failure relay: {error}"),
+                }
+            }
         }
 
         Ok(Response::new(()))
