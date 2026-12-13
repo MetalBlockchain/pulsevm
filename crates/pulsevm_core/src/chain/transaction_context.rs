@@ -1954,7 +1954,12 @@ impl TransactionContext {
         }
         if inner.trace.receipt.cpu_usage_us > inner.cpu_limit as u32 {
             if inner.cpu_limit_due_to_block {
-                return Err(ChainError::TransactionError(format!(
+                // The block is out of budget, not the transaction: keep the
+                // message byte-identical (clients and Leap match on it) but
+                // type it so the builder defers the transaction to the next
+                // block instead of failing and dropping it (Paul,
+                // 2026-12-13).
+                return Err(ChainError::BlockResourceExhausted(format!(
                     "not enough CPU left in block: {} > {}",
                     inner.trace.receipt.cpu_usage_us, inner.cpu_limit
                 )));

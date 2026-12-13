@@ -3321,6 +3321,21 @@ impl Controller {
                     transaction_receipts.push_back(receipt);
                     action_receipt_digests.extend(result.action_receipt_digests);
                 }
+                // The block's CPU/NET budget is spent. The transaction is
+                // valid for the next block, so return it and everything still
+                // pooled instead of failing and dropping it: Leap carries such
+                // transactions forward, and dropping them lost 260 of 500
+                // valid transfers in Paul's 2026-12-13 run with a status that
+                // never recovered. Executing the rest would only burn CPU to
+                // hit the same wall, so drain the pool without running them.
+                Err(e) if e.is_block_resource_exhausted() => {
+                    db.arena_undo();
+                    deferred.push(transaction);
+                    while let Some(rest) = mempool.pop_transaction() {
+                        deferred.push(rest);
+                    }
+                    break;
+                }
                 Err(e) => {
                     rejected_input_transaction = true;
                     failed_transactions.push(TransactionExecutionFailure {
@@ -9792,6 +9807,70 @@ mod tests {
         assert!(
             !mempool.contains(expired.id()),
             "building must evict expired transactions even when called without the timer"
+        );
+        Ok(())
+    }
+
+    // Paul, 2026-12-13: "A valid transaction that does not fit in the block
+    // is failed and dropped." Dropping it is wrong (Leap carries it to the
+    // next block) and reporting it as an execution failure is worse: 260 of
+    // 500 valid transfers were lost that way, and their status never
+    // recovered.
+    #[tokio::test]
+    async fn a_transaction_that_does_not_fit_the_block_stays_pooled()
+    -> Result<(), ChainError> {
+        // Measure what one account creation bills against the block, then
+        // allow the block half again as much: the first transaction fits and
+        // the second cannot.
+        let (mut probe, private_key, chain_id, _probe_temp) = init_test_controller()?;
+        let one = create_account(&private_key, Name::from_str("one")?, chain_id.clone())?;
+        let mut probe_pool = Mempool::new();
+        probe_pool.add_transaction(one);
+        let probed = probe.build_block_with_outcomes(&mut probe_pool).await?;
+        let cost = u64::from(probed.block.transactions[0].cpu_usage_us());
+        assert!(cost > 0, "account creation must bill something");
+
+        // Half again one transaction's cost: even with a free onblock, at
+        // most one of the two fits, and the other one must survive.
+        let (mut controller, private_key, chain_id, _temp) =
+            init_controller_with_block_cpu_limit(cost + cost / 2)?;
+        let first = create_account(&private_key, Name::from_str("fits")?, chain_id.clone())?;
+        let second = create_account(&private_key, Name::from_str("waits")?, chain_id)?;
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(first.clone());
+        mempool.add_transaction(second.clone());
+
+        let outcome = controller.build_block_with_outcomes(&mut mempool).await;
+
+        let included: Vec<Id> = match outcome {
+            Ok(outcome) => {
+                assert!(
+                    outcome.failed_transactions.is_empty(),
+                    "a block out of budget is not an execution failure"
+                );
+                outcome
+                    .block
+                    .transactions
+                    .iter()
+                    .map(|receipt| receipt.transaction_id().clone())
+                    .collect()
+            }
+            Err(error) => {
+                assert!(error.is_empty_block_skipped(), "{error}");
+                Vec::new()
+            }
+        };
+        let pooled = |tx: &PackedTransaction| mempool.contains(tx.id());
+        for tx in [&first, &second] {
+            assert!(
+                pooled(tx) || included.contains(tx.id()),
+                "transaction {} was neither built nor kept for the next block",
+                tx.id()
+            );
+        }
+        assert!(
+            !included.is_empty() || pooled(&second),
+            "something must have been deferred: the block cannot hold both"
         );
         Ok(())
     }
@@ -19630,6 +19709,46 @@ mod tests {
             temp_path.path().to_str().unwrap(),
         )?;
         Ok((controller, private_key, temp_path))
+    }
+
+    /// Genesis identical to [`generate_genesis`] except for the block CPU
+    /// budget, so a test can make one block run out of CPU with ordinary
+    /// transactions while the payer's own allowance stays ample.
+    fn generate_genesis_with_block_cpu_limit(
+        private_key: &PrivateKey,
+        max_block_cpu_usage: u64,
+    ) -> Vec<u8> {
+        let mut genesis: serde_json::Value = serde_json::from_slice(&generate_genesis(private_key))
+            .expect("test genesis must parse");
+        genesis["initial_configuration"]["max_block_cpu_usage"] =
+            serde_json::json!(max_block_cpu_usage);
+        genesis.to_string().into_bytes()
+    }
+
+    fn init_controller_with_block_cpu_limit(
+        max_block_cpu_usage: u64,
+    ) -> Result<(Controller, PrivateKey, Id, TempDir), ChainError> {
+        let chain_id =
+            Id::from_str("c8c4a47932fc0a938972f48f32489e7e91f024697e498ceb3d3c3afcf28f68b6")
+                .unwrap();
+        let private_key =
+            PrivateKey::from_str("PVT_K1_5G7JEG7CWZkGfnaQePCcJSNgocGFoeCxG1pU7r1B6rY2gueez")?;
+        let mut controller = Controller::new();
+        let genesis_bytes = generate_genesis_with_block_cpu_limit(&private_key, max_block_cpu_usage);
+        let temp_path = get_temp_dir();
+        let config_bytes = json!({
+            "producer_name": "pulse",
+            "producer_key": private_key.to_string(),
+        })
+        .to_string()
+        .into_bytes();
+        controller.initialize(
+            &chain_id,
+            &config_bytes,
+            &genesis_bytes,
+            temp_path.path().to_str().unwrap(),
+        )?;
+        Ok((controller, private_key, chain_id, temp_path))
     }
 
     #[tokio::test]

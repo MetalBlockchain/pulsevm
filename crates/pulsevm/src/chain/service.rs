@@ -84,9 +84,7 @@ use crate::{
     chain::{
         GossipType,
         Gossipable,
-        MAX_TRANSACTION_FAILURE_GOSSIP_IDS,
         NetworkManager,
-        TransactionFailureNotice,
     },
 };
 
@@ -357,28 +355,22 @@ impl TransactionStatusStore {
         self.evict_oldest();
     }
 
-    /// Apply a peer's execution-failure hint only to transactions this node
-    /// already admitted. The hint is local status metadata: accepted inclusion
-    /// remains authoritative and replaces it in `note_accepted_block`.
-    fn note_peer_execution_failures(&mut self, ids: impl Iterator<Item = Id>) -> Vec<Id> {
-        let mut newly_failed = Vec::new();
-        for id in ids {
-            if !self
-                .entries
-                .get(&id)
+    /// Peer notices are hints, never a status change. Any node tracking the
+    /// subnet used to be able to turn `admitted` into `execution_failed` on
+    /// every node its notice reached, and a client that re-signs on
+    /// `execution_failed` pays twice when the transaction is then included
+    /// (Paul, 2026-12-13: 31 of 40 order-dependent transfers read
+    /// `execution_failed` and then `included`). So this only reports which of
+    /// the mentioned ids are admitted here, for logging: the authoritative
+    /// failure is what the node that executed the transaction records for
+    /// itself, and inclusion stays authoritative for everyone.
+    fn peer_failure_hints(&self, ids: impl Iterator<Item = Id>) -> Vec<Id> {
+        ids.filter(|id| {
+            self.entries
+                .get(id)
                 .is_some_and(|status| status.status == TransactionStatus::Admitted)
-            {
-                continue;
-            }
-            self.insert(GetTransactionStatusResponse {
-                tx_id: id.clone(),
-                status: TransactionStatus::ExecutionFailed,
-                block_num: None,
-                error: Some("a peer reported that transaction execution failed".into()),
-            });
-            newly_failed.push(id);
-        }
-        newly_failed
+        })
+        .collect()
     }
 
     fn admit(&mut self, tx_id: Id, expiration: TimePoint) {
@@ -578,13 +570,13 @@ impl RpcService {
             .insert(status);
     }
 
-    /// Record peer-reported execution failures for locally admitted ids and
-    /// return the ids newly changed so the caller can relay them once.
-    pub fn note_peer_transaction_failures(&self, ids: &[Id]) -> Vec<Id> {
+    /// The ids a peer's execution-failure notice mentions that are admitted
+    /// here, for logging only: the notice never changes a reported status.
+    pub fn peer_failure_hint_ids(&self, ids: &[Id]) -> Vec<Id> {
         self.transaction_statuses
-            .write()
+            .read()
             .expect("transaction status lock poisoned")
-            .note_peer_execution_failures(ids.iter().cloned())
+            .peer_failure_hints(ids.iter().cloned())
     }
 
     /// Record transactions from a block accepted by this node. Status is
@@ -828,47 +820,22 @@ impl RpcService {
         self.mempool.write().await.finish_batch(batch);
         match result {
             Ok(outcome) => {
-                let failed_ids = outcome
-                    .failed_transactions
-                    .iter()
-                    .map(|failure| failure.id.clone())
-                    .collect::<Vec<_>>();
+                // Only the node that executed the transaction records the
+                // failure, and only for itself: peers treat a notice as a hint
+                // and keep reporting their own decision, so nothing is
+                // broadcast (Paul, 2026-12-13). A failure caused by the block
+                // running out of budget never reaches here; the builder keeps
+                // that transaction pooled for the next block.
                 for failure in outcome.failed_transactions {
+                    spdlog::warn!(
+                        "transaction {} failed to execute, dropping: {}",
+                        failure.id, failure.error
+                    );
                     self.remember_transaction_status(GetTransactionStatusResponse {
                         tx_id: failure.id,
                         status: TransactionStatus::ExecutionFailed,
                         block_num: None,
                         error: Some(bounded_transaction_error(failure.error)),
-                    });
-                }
-                if !failed_ids.is_empty() {
-                    let network = Arc::clone(&self.network_manager);
-                    tokio::spawn(async move {
-                        for ids in failed_ids.chunks(MAX_TRANSACTION_FAILURE_GOSSIP_IDS) {
-                            let notice = TransactionFailureNotice {
-                                transaction_ids: ids.to_vec(),
-                            };
-                            let gossipable = match Gossipable::new(
-                                GossipType::TransactionExecutionFailures,
-                                notice,
-                            ) {
-                                Ok(message) => message,
-                                Err(error) => {
-                                    spdlog::warn!(
-                                        "failed to encode transaction failure gossip: {error}"
-                                    );
-                                    continue;
-                                }
-                            };
-                            if let Err(error) =
-                                NetworkManager::gossip_transaction_failures(&network, gossipable)
-                                    .await
-                            {
-                                spdlog::warn!(
-                                    "failed to gossip transaction execution failures: {error}"
-                                );
-                            }
-                        }
                     });
                 }
                 Ok(outcome.block)
@@ -3033,8 +3000,12 @@ mod tests {
         assert_eq!(store.entries[&id].status, TransactionStatus::Included);
     }
 
+    // Paul, 2026-12-13: a peer notice is a hint. It must never change what
+    // this node reports, because any node tracking the subnet could send one
+    // and a client that re-signs on `execution_failed` pays twice when the
+    // transaction is included after all.
     #[test]
-    fn peer_failure_hints_only_mark_admitted_transactions_and_inclusion_wins() {
+    fn a_peer_failure_notice_never_changes_a_reported_status() {
         let mut store = TransactionStatusStore::default();
         let admitted = tx_id(1);
         let included = tx_id(2);
@@ -3042,23 +3013,19 @@ mod tests {
         store.admit(admitted.clone(), at_sec(100));
         store.note_accepted_block(9, [included.clone()].into_iter(), at_sec(50));
 
-        let newly_failed = store.note_peer_execution_failures(
-            [admitted.clone(), included.clone(), unknown].into_iter(),
-        );
-        assert_eq!(newly_failed, vec![admitted.clone()]);
-        assert_eq!(
-            store.entries[&admitted].status,
-            TransactionStatus::ExecutionFailed
-        );
+        let mentioned = [admitted.clone(), included.clone(), unknown];
+        let hinted = store.peer_failure_hints(mentioned.into_iter());
+        assert_eq!(hinted, vec![admitted.clone()], "only admitted ids are mentioned");
+        assert_eq!(store.entries[&admitted].status, TransactionStatus::Admitted);
         assert_eq!(store.entries[&included].status, TransactionStatus::Included);
-        assert!(
-            store
-                .note_peer_execution_failures([admitted.clone()].into_iter())
-                .is_empty()
-        );
+        assert!(!store.entries.contains_key(&unknown));
 
-        store.note_accepted_block(10, [admitted.clone()].into_iter(), at_sec(60));
-        assert_eq!(store.entries[&admitted].status, TransactionStatus::Included);
+        // An admitted transaction still ages out to expired on its own.
+        store.note_accepted_block(10, std::iter::empty(), at_sec(101));
+        assert_eq!(
+            store.expire_if_window_closed(&admitted).map(|s| s.status),
+            Some(TransactionStatus::Expired)
+        );
     }
 
     fn tx_id(byte: u8) -> Id {

@@ -33,6 +33,14 @@ pub enum ChainError {
     SignatureRecoverError(String),
     #[error("transaction error: {0}")]
     TransactionError(String),
+    /// This block's CPU or NET budget is spent, so the transaction cannot go
+    /// into *this* block. The transaction itself is fine and belongs in the
+    /// next one: a producer must keep it in the pool instead of failing and
+    /// dropping it (Paul, 2026-12-13: 260 of 500 valid transfers were dropped
+    /// this way, and their status stayed `execution_failed` past expiry). It
+    /// is never reported as an execution failure.
+    #[error("transaction error: {0}")]
+    BlockResourceExhausted(String),
     #[error("network error: {0}")]
     NetworkError(String),
     /// The builder had nothing to put in a block and the empty-block interval
@@ -82,6 +90,12 @@ impl ChainError {
     /// a failure worth an error-level log line.
     pub const fn is_empty_block_skipped(&self) -> bool {
         matches!(self, Self::EmptyBlockSkipped(_))
+    }
+
+    /// Whether the block ran out of budget rather than the transaction being
+    /// invalid. Such a transaction must stay pooled for the next block.
+    pub const fn is_block_resource_exhausted(&self) -> bool {
+        matches!(self, Self::BlockResourceExhausted(_))
     }
 }
 

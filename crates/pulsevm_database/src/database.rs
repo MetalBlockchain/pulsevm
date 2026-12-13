@@ -4121,13 +4121,17 @@ impl Database {
                 )));
             }
 
+            // Typed as a block-budget refusal, not a transaction failure: the
+            // transaction is valid for the next block, so the builder keeps it
+            // pooled and never reports it as failed (see
+            // ChainError::BlockResourceExhausted).
             if cpu_usage > block_cpu_available {
-                return Err(ChainError::TransactionError(format!(
+                return Err(ChainError::BlockResourceExhausted(format!(
                     "block has insufficient CPU resources: {cpu_usage} > {block_cpu_available}"
                 )));
             }
             if net_usage > block_net_available {
-                return Err(ChainError::TransactionError(format!(
+                return Err(ChainError::BlockResourceExhausted(format!(
                     "block has insufficient NET resources: {net_usage} > {block_net_available}"
                 )));
             }
@@ -8195,6 +8199,9 @@ mod tests {
         assert_eq!(db.get_block_net_limit().unwrap(), block_net_before);
     }
 
+    // A block overage is a *budget* refusal, not a property of the
+    // transaction: the builder must keep the transaction for the next block
+    // and must never report it as an execution failure (Paul, 2026-12-13).
     #[test]
     fn transaction_usage_validation_rejects_block_cpu_and_net_overages() {
         let (_dir, mut db) = initialized_resource_db();
@@ -8211,12 +8218,19 @@ mod tests {
         let cpu_err = db
             .add_transaction_usage(&account, block_cpu + 1, 0, 1, true)
             .unwrap_err();
-        assert!(matches!(cpu_err, ChainError::TransactionError(_)));
+        assert!(
+            matches!(cpu_err, ChainError::BlockResourceExhausted(_)),
+            "block CPU overage must be a budget refusal, got {cpu_err:?}"
+        );
+        assert!(cpu_err.is_block_resource_exhausted());
 
         let net_err = db
             .add_transaction_usage(&account, 0, block_net + 1, 1, true)
             .unwrap_err();
-        assert!(matches!(net_err, ChainError::TransactionError(_)));
+        assert!(
+            matches!(net_err, ChainError::BlockResourceExhausted(_)),
+            "block NET overage must be a budget refusal, got {net_err:?}"
+        );
 
         assert_eq!(db.get_block_cpu_limit().unwrap(), block_cpu);
         assert_eq!(db.get_block_net_limit().unwrap(), block_net);
