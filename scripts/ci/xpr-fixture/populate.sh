@@ -500,14 +500,16 @@ for i, (account, wif, _pub) in enumerate(voter_rows, start=1):
 # path; the ABI also carries setalimits/setacctcpu with an int64 cpu_weight
 # for the privileged form).
 bpa_wif = producer_rows[0][1]
-transfer("eosio", "bpa", 400_000_000 * UNIT, eosio_key)
-# A14 also pushes a 200 KB eosio.msig::propose from bpa after the cut. With
-# the CPU-only stake below, bpa had 113,645 bytes of NET available and the
-# push was refused at admission ("payer bpa cannot afford the transaction:
-# available NET 113645 is below its 200216 bytes"), so the 200 KB half of
-# Paul's frozen A14 totals was never measured. Stake NET too; the 20 XPR CPU
-# stake (#106's cpu_weight 200000) stays exactly as it was.
-delegate("bpa", "bpa", 350_000_000 * UNIT, 20 * UNIT, bpa_wif)
+transfer("eosio", "bpa", 20 * UNIT, eosio_key)
+delegate("bpa", "bpa", 0, 20 * UNIT, bpa_wif)
+# A14's 200 KB eosio.msig::propose needs ~200,216 bytes of NET, which a
+# CPU-only stake does not buy (observed "available NET 113645 is below its
+# 200216 bytes" at 90373e37). Self-delegating 350M NET here billed 193,562 us
+# on the Leap source and tripped its 150,000 us per-transaction cap, so the
+# NET has to be bought differently (buyram does not help NET; the rehearsal
+# needs a delegatebw the source can afford, or a dedicated NET-staked payer).
+# Until then A14 measures 60 KB and records 200 KB as blocked with the
+# chain's own message.
 # The pinned Proton system contract rejects a voteproducer action listing 20
 # producers (the standard EOSIO fixture's larger vote allowance does not
 # apply). Keep the concentrated 400M-XPR ballot to one producer; the ordinary
