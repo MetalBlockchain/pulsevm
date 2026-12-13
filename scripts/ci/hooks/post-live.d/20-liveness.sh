@@ -344,6 +344,27 @@ def wait_included(txid, label, timeout=60):
 def write_evidence(suffix, doc):
     pathlib.Path(f"{evidence}.{suffix}").write_text(json.dumps(doc, indent=2) + "\n")
 
+def execution_error(txid):
+    """The executing node's own assert text for a failed transaction.
+
+    The status store and gossip only carry "a peer reported that transaction
+    execution failed", so a blocked gate has to quote the contract instead of
+    accepting any failure. Node logs live under PULSEVM_NETDIR (exported by
+    run-handover); the executor logs "failed to execute, dropping: <error>"."""
+    netdir = os.environ.get("PULSEVM_NETDIR", "")
+    if not netdir:
+        return ""
+    marker = "failed to execute, dropping: "
+    for path in sorted(pathlib.Path(netdir).glob("node*/logs/*.log")):
+        try:
+            text = path.read_text(errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            if txid in line and marker in line:
+                return line.split(marker, 1)[1].strip()
+    return ""
+
 def run_judge(fn, doc, label):
     try:
         verdict = fn(doc)
@@ -527,12 +548,30 @@ if case_name == "normal":
         statuses = {str(row.get("status")) for row in terminal}
         if statuses - {"included", "execution_failed"}:
             fail(f"C13: transactions ended without a terminal status: {terminal}")
-        if "execution_failed" in statuses:
-            print("::warning title=C13 blocked::claimrewards/voterclaim are "
-                  "rejected by the pinned XPR system contract on this "
-                  "fixture (chain not activated for claimrewards, no voter "
-                  "reward row for voterclaim); node diversity and admission "
-                  "are proven above")
+        # Only these two exact contract rejections are the fixture's;
+        # anything else is a real failure. Paul, 2026-12-13: the assembly
+        # threshold is a fixed 150,000,000 XPR of NET+CPU stake counted
+        # through voteprodsys (which this fixture never calls), claimrewards
+        # also needs a day since regproducer, and voterclaim needs stakexpr.
+        expected_rejections = {
+            "claimrewards": "cannot claim rewards until the chain is activated",
+            "voterclaim": "Voter not found.",
+        }
+        blocked_c13 = {}
+        for row in terminal:
+            if row.get("status") != "execution_failed":
+                continue
+            txid = str(row.get("txid"))
+            action = "claimrewards" if txid == str(rows[0]["txid"]) else "voterclaim"
+            error = execution_error(txid)
+            if expected_rejections[action] not in error:
+                fail(f"C13: {action} failed for an unexpected reason: "
+                     f"{error or 'no executing-node error found for ' + txid}")
+            blocked_c13[action] = error
+        if blocked_c13:
+            write_evidence("c13-blocked.json", blocked_c13)
+            print("::warning title=C13 blocked::the pinned XPR system contract "
+                  f"rejected the probes with its own messages: {blocked_c13}")
         else:
             print("post-cut liveness: C13 claimrewards/voterclaim terminal within 60 s")
 
@@ -596,13 +635,20 @@ if case_name == "normal":
                 # refused size proves nothing about metering, but it must not
                 # hide a wrong point total for the sizes that were measured.
                 status, body, _txid = outcome
-                refused[label] = {
-                    "http_status": status,
-                    "error": (body.get("error") if isinstance(body, dict) else body),
-                }
+                error = body.get("error") if isinstance(body, dict) else body
+                detail = json.dumps(error, sort_keys=True)
+                # The one refusal this fixture can explain: the payer cannot
+                # afford the NET. Anything else (a resource rule, a limit, a
+                # malformed action) is a real failure and must not be filed
+                # as blocked. Paul, 2026-12-13: A14 accepts any refusal text
+                # today; it should match the message it expects.
+                if "cannot afford the transaction" not in detail or "available NET" not in detail:
+                    fail(f"A14: propose {label} ({size} bytes) was refused at "
+                         f"admission for an unexpected reason (HTTP {status}): {detail}")
+                refused[label] = {"http_status": status, "error": error}
                 print(f"::warning title=A14 blocked::eosio.msig::propose {label} "
                       f"({size} bytes) was refused at admission (HTTP {status}): "
-                      f"{refused[label]['error']}")
+                      f"{error}")
                 continue
             txid = outcome
             deadline = time.monotonic() + 120

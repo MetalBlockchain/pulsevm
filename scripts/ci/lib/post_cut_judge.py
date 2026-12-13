@@ -43,6 +43,14 @@ HEX64 = re.compile(r"\A[0-9a-f]{64}\Z")
 # the new pinned build and freeze again; never loosen to a range.
 MSIG_PROPOSE_POINTS = {"60KB": 3_975_091, "200KB": 13_075_070}
 
+# C01 (Paul, 2026-12-13): the 200-transfer burst must finish including within
+# five consecutive blocks and a bounded latency, with no transfer ever read as
+# execution_failed. Five blocks is the observed worst case under gossip; the
+# 60 s bound is two orders of magnitude above the observed 1-4 s, so it only
+# catches a burst that stalled.
+C01_MAX_BLOCKS = 5
+C01_MAX_LATENCY_SECONDS = 60
+
 # B18: POINTS_PER_US (38,000) x 1,000 us = the points in header
 # max_cpu_usage_ms=1 under protocol v3. Enforced as 1 point is the bug.
 B18_ONE_MS_POINTS = 38_000 * 1_000
@@ -146,8 +154,35 @@ def judge_cpu_burst(doc):
                  for count in block_counts),
              "block_transfer_counts must contain positive integer counts")
     _require(sum(block_counts) == 200, f"block counts sum to {sum(block_counts)}, not the 200 submitted")
-    _require(max(block_counts) >= 100,
-             f"no block carried at least 100 of the 200 burst transfers: {block_counts!r}")
+    # C01, re-specified by Paul on 2026-12-13: inclusion, not one block's
+    # density, decides it. A burst that arrives while peers gossip is packed
+    # across consecutive blocks (each receipt bills the 100,000-point minimum,
+    # so a block has budget for 30,000 of them); what must never happen is a
+    # transfer that is failed and dropped, or a burst that trickles in late.
+    block_numbers = doc.get("block_transfer_numbers")
+    _require(isinstance(block_numbers, list) and len(block_numbers) == len(block_counts),
+             "cpu burst evidence needs one block number per non-empty block")
+    _require(all(isinstance(number, int) and not isinstance(number, bool) for number in block_numbers),
+             "block_transfer_numbers must be integers")
+    _require(len(block_numbers) <= C01_MAX_BLOCKS,
+             f"burst was packed into {len(block_numbers)} blocks "
+             f"{block_numbers!r}, more than the {C01_MAX_BLOCKS} allowed")
+    first = block_numbers[0]
+    _require(block_numbers == list(range(first, first + len(block_numbers))),
+             f"burst blocks {block_numbers!r} are not consecutive")
+    latency = doc.get("included_after_seconds")
+    _require(isinstance(latency, (int, float)) and not isinstance(latency, bool),
+             "cpu burst evidence needs included_after_seconds")
+    _require(0 <= latency <= C01_MAX_LATENCY_SECONDS,
+             f"burst took {latency}s to finish including, over the "
+             f"{C01_MAX_LATENCY_SECONDS}s bound")
+    ledger_counts = {"submitted": 200, "admitted": 200,
+                     "execution_failed": 0, "expired": 0}
+    for field, expected in ledger_counts.items():
+        _require(doc.get(field) == expected,
+                 f"post-cut burst ledger reports {field}={doc.get(field)!r}, "
+                 f"expected {expected}: a transfer failed, expired or never "
+                 "reached the chain")
     limit = doc.get("payer_cpu_limit")
     _require(isinstance(limit, dict), "cpu burst evidence needs payer_cpu_limit")
     used = limit.get("used")
@@ -373,15 +408,39 @@ def self_test():
         "transfers": [{"txid": f"{i:064x}", "cpu_usage_us": 300} for i in range(200)],
         "cpu_limit_zero_errors": 0, "tx_cpu_cap": 150_000,
         "block_transfer_counts": [150, 50],
+        "block_transfer_numbers": [11, 12],
+        "included_after_seconds": 1.5,
+        "submitted": 200, "admitted": 200, "execution_failed": 0, "expired": 0,
         "payer_cpu_limit": {"used": 90_000, "max": 200_000},
     }
     check("200-transfer burst within caps passes", lambda: judge_cpu_burst(burst), True)
-    observed_distribution = dict(burst, block_transfer_counts=[84, 35, 71, 10])
-    check("observed 84/35/71/10 packing misses the one-block threshold",
-          lambda: judge_cpu_burst(observed_distribution), False)
-    low_density = dict(burst, block_transfer_counts=[1] * 200)
-    check("one transfer per block fails the capacity proof",
-          lambda: judge_cpu_burst(low_density), False)
+    split = dict(burst, block_transfer_counts=[84, 35, 71, 10],
+                 block_transfer_numbers=[11, 12, 13, 14])
+    check("a burst split across four consecutive blocks passes",
+          lambda: judge_cpu_burst(split), True)
+    observed = dict(burst, block_transfer_counts=[37, 8, 75, 47, 33],
+                    block_transfer_numbers=[601, 602, 603, 604, 605])
+    check("the observed 37/8/75/47/33 split passes", lambda: judge_cpu_burst(observed), True)
+    five = dict(burst, block_transfer_counts=[50, 50, 50, 25, 25],
+                block_transfer_numbers=[11, 12, 13, 14, 15])
+    check("five blocks pass", lambda: judge_cpu_burst(five), True)
+    six = json.loads(json.dumps(burst))
+    six["block_transfer_counts"] = [40, 40, 40, 40, 20, 20]
+    six["block_transfer_numbers"] = [11, 12, 13, 14, 15, 16]
+    check("six blocks fail the five-block bound", lambda: judge_cpu_burst(six), False)
+    gapped = json.loads(json.dumps(burst))
+    gapped["block_transfer_counts"] = [100, 100]
+    gapped["block_transfer_numbers"] = [11, 13]
+    check("non-consecutive burst blocks fail", lambda: judge_cpu_burst(gapped), False)
+    slow = dict(burst, included_after_seconds=C01_MAX_LATENCY_SECONDS + 1)
+    check("a burst over the latency bound fails", lambda: judge_cpu_burst(slow), False)
+    failed = dict(burst, execution_failed=1)
+    check("a transfer that failed and was dropped fails", lambda: judge_cpu_burst(failed), False)
+    expired = dict(burst, expired=1)
+    check("a transfer that expired fails", lambda: judge_cpu_burst(expired), False)
+    no_numbers = json.loads(json.dumps(burst))
+    del no_numbers["block_transfer_numbers"]
+    check("evidence without block numbers fails", lambda: judge_cpu_burst(no_numbers), False)
     bad = json.loads(json.dumps(burst)); bad["transfers"] = bad["transfers"][:199]
     check("199 transfers (count mismatch) fails", lambda: judge_cpu_burst(bad), False)
     bad = json.loads(json.dumps(burst)); bad["cpu_limit_zero_errors"] = 1

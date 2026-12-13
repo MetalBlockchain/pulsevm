@@ -7,15 +7,14 @@
 # slot. Concentrating the burst on one RPC (196/1/1/1/1) starved the validators
 # that actually built, and the fullest block fell to the gossip rate.
 #
-# The 100-transfers-in-one-block rule is then a race the setup cannot always
-# win: proposals consume the burst while gossip is still filling the peers, so
-# the same burst is split across anywhere from 2 to 5 blocks (observed
-# 153+47, 87+83+30, 98+85+17, 37+8+75+47+33). Every receipt bills the
-# 100,000-point minimum, so a block has budget for 30,000 of them and the
-# block size is decided by which proposal window the arrival lands in. An
-# attempt that splits measures proposal timing rather than packing capacity,
-# so the identical experiment is retried with fresh memos before the hook
-# fails; the judged evidence is always one 200-transfer burst.
+# C01 is judged on inclusion, not on one block's density (Paul, 2026-12-13):
+# all 200 included within at most five consecutive blocks, bounded latency
+# from submission to the last inclusion, and no transfer ever reading
+# execution_failed. Every receipt bills the 100,000-point minimum, so a block
+# has budget for 30,000 of them and a split burst only reflects which proposal
+# window the arrival landed in (observed 153+47, 87+83+30, 98+85+17,
+# 37+8+75+47+33). Do not retry a split burst: a retry would hide the drop bug
+# this gate exists to catch.
 set -euo pipefail
 
 repo="${REPO_ROOT:?run-handover hook is missing REPO_ROOT}"
@@ -217,6 +216,10 @@ if any(count == 0 for count in endpoint_counts):
     fail(f"successor RPC distribution left a live endpoint unused: {endpoint_counts!r}")
 
 pathlib.Path(output).write_text(json.dumps(rows, indent=2) + "\n")
+# C01 latency is measured from the end of admission to the last inclusion, so
+# record the wall clock the submissions finished at.
+pathlib.Path(output + ".admitted-at.json").write_text(
+    json.dumps({"admitted_at": time.time()}) + "\n")
 print(f"post-cut transfers: admitted exactly {len(rows)} signed transfers across "
       f"{len(live_endpoints)} successor RPCs in {submit_seconds:.3f}s "
       f"(per-node counts {endpoint_counts})")
@@ -239,22 +242,25 @@ if (result.get("submitted") != 200 or result.get("admitted") != 200
 PY
 
 # C01 evidence: per-receipt points against the successor's converted
-# max_transaction_cpu_usage, transfers per block, and the payer's remaining
-# CPU window. Paul's failure mode was exhaustion after 17 transfers (#106);
-# the judge requires 0 zero-limit errors, every receipt at or under the
-# converted cap, all 200 included, at least 100 in one block, and used < max
-# at the end. The submits share one TAPOS head and are all sent concurrently
-# so the block-packing requirement measures a real burst rather than a paced
-# stream.
+# max_transaction_cpu_usage, the blocks that carried the burst, its latency,
+# and the payer's remaining CPU window. Paul's failure mode was exhaustion
+# after 17 transfers (#106); the judge requires 0 zero-limit errors, every
+# receipt at or under the converted cap, all 200 included in at most five
+# consecutive blocks within the latency bound, no execution_failed, and
+# used < max at the end. The submits share one TAPOS head and are all sent
+# concurrently so the inclusion window measures a real burst rather than a
+# paced stream.
 python3 -I - "$PULSEVM_V1_URL" "$evidence.submitted.json" "$evidence.cpu.json" \
-    "${H:-0}" "${POSTCUT_TX_CPU_CAP:-}" <<'PY' || return 1
+    "${H:-0}" "${POSTCUT_TX_CPU_CAP:-}" "$evidence.submitted.json.admitted-at.json" \
+    "$ledger_result" <<'PY' || return 1
+import datetime
 import json
 import pathlib
 import sys
 import urllib.error
 import urllib.request
 
-url, submitted_path, output, cut_h, cap_override = sys.argv[1:6]
+url, submitted_path, output, cut_h, cap_override, admitted_path, ledger_json = sys.argv[1:8]
 base = url.rstrip("/")
 
 def post(path, body):
@@ -285,8 +291,19 @@ except ValueError:
 if head - floor > 10_000:
     fail(f"refusing an unbounded block scan from H={floor} to head={head}")
 
+try:
+    admitted_at = float(json.loads(pathlib.Path(admitted_path).read_text())["admitted_at"])
+except (OSError, KeyError, TypeError, ValueError):
+    fail(f"could not read the admission timestamp from {admitted_path}")
+try:
+    ledger = json.loads(ledger_json)
+except json.JSONDecodeError:
+    fail("ledger cross-check result is not JSON")
+
 transfers = []
 block_counts = []
+block_numbers = []
+included_at = []
 for height in range(floor + 1, head + 1):
     status, block = post("/v1/chain/get_block", {"block_num_or_id": height})
     if status != 200:
@@ -305,6 +322,20 @@ for height in range(floor + 1, head + 1):
             in_block += 1
     if in_block:
         block_counts.append(in_block)
+        block_numbers.append(height)
+        # Block timestamps are the chain's own clock; the burst's latency is
+        # judged from adoption to the last block that carried one of its
+        # transactions, not from when this poller noticed.
+        stamp = block.get("timestamp")
+        if isinstance(stamp, str):
+            try:
+                moment = datetime.datetime.fromisoformat(stamp)
+            except ValueError:
+                moment = None
+            if moment is not None:
+                if moment.tzinfo is None:
+                    moment = moment.replace(tzinfo=datetime.timezone.utc)
+                included_at.append(moment.timestamp())
 
 if cap_override:
     if not cap_override.isdigit() or int(cap_override) <= 0:
@@ -324,35 +355,25 @@ status, account = post("/v1/chain/get_account", {"account_name": "bpa"})
 if status != 200 or not isinstance(account.get("cpu_limit"), dict):
     fail(f"get_account bpa returned HTTP {status} without cpu_limit")
 
+included_after = round(max(included_at) - admitted_at, 3) if included_at else None
 doc = {"transfers": transfers, "cpu_limit_zero_errors": 0, "tx_cpu_cap": cap,
        "block_transfer_counts": block_counts,
+       "block_transfer_numbers": block_numbers,
+       "included_after_seconds": included_after,
+       "submitted": ledger.get("submitted"),
+       "admitted": ledger.get("admitted"),
+       "execution_failed": ledger.get("execution_failed"),
+       "expired": ledger.get("expired"),
        "payer_cpu_limit": account["cpu_limit"]}
 pathlib.Path(output).write_text(json.dumps(doc, indent=2) + "\n")
 print(f"post-cut transfers C01: {len(transfers)} receipts across "
-      f"{len(block_counts)} blocks; converted tx cap {cap}")
+      f"{len(block_counts)} blocks {block_numbers} in {included_after}s; "
+      f"converted tx cap {cap}")
 PY
 python3 -I "$repo/scripts/ci/lib/post_cut_judge.py" cpu "$evidence.cpu.json"
 }
 
-# Retry only when the burst was split across blocks: that is the proposal
-# timing above, not the chain refusing work. Any other red (a lost, failed or
-# expired transfer, a receipt over the cap, a zero CPU limit, an exhausted
-# payer window) fails the hook on the first attempt.
-attempt=1
-while true; do
-    if burst_output="$(burst_attempt "$attempt" 2>&1)"; then
-        printf '%s\n' "$burst_output"
-        break
-    fi
-    printf '%s\n' "$burst_output"
-    if [[ "$attempt" -lt "${POSTCUT_BURST_ATTEMPTS:-4}" \
-        && "$burst_output" == *"no block carried at least 100"* ]]; then
-        echo "post-cut transfers: attempt $attempt split across several blocks by proposal timing; retrying with fresh memos"
-        attempt=$((attempt + 1))
-        continue
-    fi
-    exit 1
-done
+burst_attempt 1
 
 # C07 (normal case only): shrink a second payer's CPU window to nothing,
 # then its next push must be an error answer, never HTTP 200 followed by a
