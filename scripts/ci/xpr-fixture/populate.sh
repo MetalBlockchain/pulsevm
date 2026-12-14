@@ -493,7 +493,14 @@ for i, (account, wif, _pub) in enumerate(producer_rows, start=1):
 for i, (account, wif, _pub) in enumerate(voter_rows, start=1):
     transfer("eosio", account, 1_000 * UNIT, eosio_key)
     delegate(account, account, 10 * UNIT, 10 * UNIT, wif)
-    chosen = sorted({sorted_producers[0], sorted_producers[(i - 1) % len(sorted_producers)]})
+    if assembly:
+        # Only eosio and one fixture producer stand for election, so the
+        # committee the contract assembles has two members: a 21-member
+        # schedule rotates the single running producer node 21x slower and
+        # every fixture wait (head aging, inclusion polls) times out.
+        chosen = sorted({"eosio", sorted_producers[0]})
+    else:
+        chosen = sorted({sorted_producers[0], sorted_producers[(i - 1) % len(sorted_producers)]})
     data = (pack_name(account) + struct.pack("<Q", 0) + varuint(len(chosen))
             + b"".join(pack_name(p) for p in chosen))
     raw_action("eosio", "voteproducer", account, data, wif)
@@ -522,13 +529,14 @@ if assembly:
     # voteproducer never adds to total_activated_stake on the pinned Proton
     # contract: only a voter's first voteprodsys does, and the assembly
     # threshold is a fixed 150,000,000 XPR of NET+CPU stake. bpb's 400M stake
-    # clears it. Name eosio (the identity the successor nodes sign with) plus
-    # 20 fixture producers — 21 names, because ties in prototalvote break by
-    # name and eosio sorts after every bp*, so a 22nd candidate would drop it.
-    # The pinned contract asserts the vote list is unique and sorted.
-    members = sorted(["eosio"] + sorted_producers[:20])
-    if len(members) != 21:
-        fail("assembly needs eosio plus 20 fixture producers")
+    # clears it, and the vote list must be unique and sorted. Two members:
+    # eosio (the identity the successor nodes sign with) plus one fixture
+    # producer. Electing 21 works (version 1 with 21 producers was observed on
+    # d30f4a4a) but rotates the single running Leap producer 21x slower, so
+    # every fixture wait (head aging, inclusion polls) times out.
+    members = sorted(["eosio", sorted_producers[0]])
+    if len(members) != 2:
+        fail("assembly needs eosio plus one fixture producer")
     member_data = (pack_name("bpb") + struct.pack("<Q", 0) + varuint(len(members))
                    + b"".join(pack_name(p) for p in members))
     before = post("/v1/chain/get_producer_schedule", {})
