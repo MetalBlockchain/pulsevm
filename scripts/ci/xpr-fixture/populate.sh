@@ -577,11 +577,13 @@ if assembly:
         return key if isinstance(key, str) and key else None
     schedule_keys = {}
     for entry in producers:
-        name = entry.get("producer_name")
-        key = schedule_key(entry)
-        if not name or not key:
-            fail(f"assembly could not read the block-signing key of {name!r}")
-        schedule_keys[name] = key
+        # Do not bind `name` here: it is the Antelope name packer every later
+        # fixture step calls.
+        member = entry.get("producer_name")
+        member_key = schedule_key(entry)
+        if not member or not member_key:
+            fail(f"assembly could not read the block-signing key of {member!r}")
+        schedule_keys[member] = member_key
     (work / "assembly.json").write_text(json.dumps({
         "version": elected.get("version"),
         "producers": names,
