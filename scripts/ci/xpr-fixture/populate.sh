@@ -515,12 +515,16 @@ for i, (account, wif, _pub) in enumerate(voter_rows, start=1):
 bpa_wif = producer_rows[0][1]
 # A14's 200 KB eosio.msig::propose needs ~200,216 bytes of NET and a CPU-only
 # stake left bpa with 113,645 ("available NET 113645 is below its 200216
-# bytes"). Stake NET in the same transfer/delegatebw pair as before — no extra
-# transactions in the fixture — and keep the 20 XPR CPU stake (#106's
-# cpu_weight 200000) exactly as it was. With this in place the 200 KB propose
-# was admitted and billed Paul's frozen 13,075,070 points to the point.
-transfer("eosio", "bpa", 350_000_020 * UNIT, eosio_key)
-delegate("bpa", "bpa", 350_000_000 * UNIT, 20 * UNIT, bpa_wif)
+# bytes"). The NET limit is the account's share of the virtual net limit, so a
+# small weight is enough: 50,000 XPR against a ~200M total buys several times
+# 200 KB, and the 200 KB propose is admitted and billed Paul's frozen
+# 13,075,070 points. A 350M stake cleared it too but billed ~180-194 ms on the
+# Leap source under load and tripped its 150,000 us per-transaction cap
+# (cutover-chaos and cutover-faults died in pre-halt), so keep it small in the
+# same transfer/delegatebw pair as before; the 20 XPR CPU stake (#106's
+# cpu_weight 200000) is untouched.
+transfer("eosio", "bpa", 50_000_020 * UNIT, eosio_key)
+delegate("bpa", "bpa", 50_000_000 * UNIT, 20 * UNIT, bpa_wif)
 # The pinned Proton system contract rejects a voteproducer action listing 20
 # producers (the standard EOSIO fixture's larger vote allowance does not
 # apply). Keep the concentrated 400M-XPR ballot to one producer; the ordinary
