@@ -617,9 +617,17 @@ if case_name == "normal":
         # threshold is a fixed 150,000,000 XPR of NET+CPU stake counted
         # through voteprodsys (which this fixture never calls), claimrewards
         # also needs a day since regproducer, and voterclaim needs stakexpr.
+        # A claim leaves the fixture's payer with one of two contract reasons:
+        # the chain is not activated (before the assembly vote), or the
+        # producer already claimed within the past day once it is (Paul: a
+        # claim needs a day since the last one). Both are fixture state, not a
+        # post-cut defect; anything else is red.
         expected_rejections = {
-            "claimrewards": "cannot claim rewards until the chain is activated",
-            "voterclaim": "Voter not found.",
+            "claimrewards": (
+                "cannot claim rewards until the chain is activated",
+                "already claimed rewards within past day",
+            ),
+            "voterclaim": ("Voter not found.",),
         }
         blocked_c13 = {}
         for row in terminal:
@@ -628,7 +636,7 @@ if case_name == "normal":
             txid = str(row.get("txid"))
             action = "claimrewards" if txid == str(rows[0]["txid"]) else "voterclaim"
             error = execution_error(txid)
-            if expected_rejections[action] not in error:
+            if not any(reason in error for reason in expected_rejections[action]):
                 fail(f"C13: {action} failed for an unexpected reason: "
                      f"{error or 'no executing-node error found for ' + txid}")
             blocked_c13[action] = error
