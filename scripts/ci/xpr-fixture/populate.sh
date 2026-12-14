@@ -494,11 +494,14 @@ for i, (account, wif, _pub) in enumerate(voter_rows, start=1):
     transfer("eosio", account, 1_000 * UNIT, eosio_key)
     delegate(account, account, 10 * UNIT, 10 * UNIT, wif)
     if assembly:
-        # Only eosio and one fixture producer stand for election, so the
-        # committee the contract assembles has two members: a 21-member
-        # schedule rotates the single running producer node 21x slower and
-        # every fixture wait (head aging, inclusion polls) times out.
-        chosen = sorted({"eosio", sorted_producers[0]})
+        # Vote for eosio alone. A multi-member source schedule cannot work
+        # here: only the eosio node runs, so the other member never confirms
+        # and LIB stops advancing — create_snapshot needs LIB, so the cutover
+        # died there with a 2-member committee. Keeping the active set at
+        # [eosio] keeps production and LIB exactly as before; what the
+        # voteprodsys buys is the activation total the successor needs to
+        # re-evaluate the schedule after the cut.
+        chosen = ["eosio"]
     else:
         chosen = sorted({sorted_producers[0], sorted_producers[(i - 1) % len(sorted_producers)]})
     data = (pack_name(account) + struct.pack("<Q", 0) + varuint(len(chosen))
@@ -528,33 +531,47 @@ delegate("bpb", "bpb", 200_000_000 * UNIT, 200_000_000 * UNIT, bpb_wif)
 if assembly:
     # voteproducer never adds to total_activated_stake on the pinned Proton
     # contract: only a voter's first voteprodsys does, and the assembly
-    # threshold is a fixed 150,000,000 XPR of NET+CPU stake. bpb's 400M stake
-    # clears it, and the vote list must be unique and sorted. Two members:
-    # eosio (the identity the successor nodes sign with) plus one fixture
-    # producer. Electing 21 works (version 1 with 21 producers was observed on
-    # d30f4a4a) but rotates the single running Leap producer 21x slower, so
-    # every fixture wait (head aging, inclusion polls) times out.
-    members = sorted(["eosio", sorted_producers[0]])
-    if len(members) != 2:
-        fail("assembly needs eosio plus one fixture producer")
+    # threshold is a fixed 150,000,000 XPR of NET+CPU stake (bpb's 400M stake
+    # clears it). Name eosio alone: the schedule stays a single member, so the
+    # one running Leap producer keeps producing every slot and LIB keeps
+    # advancing (a 2-member schedule stalls LIB and create_snapshot fails; 21
+    # members also rotated 21x slower and timed out updateauth).
+    members = ["eosio"]
     member_data = (pack_name("bpb") + struct.pack("<Q", 0) + varuint(len(members))
                    + b"".join(pack_name(p) for p in members))
     before = post("/v1/chain/get_producer_schedule", {})
     initial_version = (before.get("active") or {}).get("version", 0)
     raw_action("eosio", "voteprodsys", "bpb", member_data, bpb_wif)
-    print("xpr-fixture: assembly vote cast; waiting for the source schedule to advance")
-    # The contract re-evaluates the schedule in onblock at most once a minute.
+    print("xpr-fixture: assembly vote cast; waiting for the chain to activate")
+    # The vote activates the chain (total_activated_stake >= 150M XPR) without
+    # changing the active committee, so poll the global row rather than the
+    # schedule version. The contract re-evaluates in onblock at most once a
+    # minute after activation, which is what the successor inherits.
+    def activated_stake():
+        rows = post("/v1/chain/get_table_rows", {
+            "json": True, "code": "eosio", "scope": "eosio", "table": "global",
+            "limit": 1}) .get("rows") or []
+        if not rows:
+            return 0
+        value = rows[0].get("total_activated_stake", 0)
+        if isinstance(value, str):
+            try:
+                value = int(float(value.split()[0]) * UNIT)
+            except (ValueError, IndexError):
+                return 0
+        return int(value or 0)
+
     deadline = time.time() + 180
-    elected = None
     while time.time() < deadline:
-        active = post("/v1/chain/get_producer_schedule", {}).get("active") or {}
-        version = active.get("version")
-        if isinstance(version, int) and version > initial_version:
-            elected = active
+        if activated_stake() >= 150_000_000 * UNIT:
             break
         time.sleep(5)
-    if elected is None:
-        fail("assembly vote did not advance the source producer schedule within 180 s")
+    else:
+        fail("assembly vote did not activate the chain (total_activated_stake "
+             f"{activated_stake()} below 150,000,000 XPR) within 180 s")
+    elected = post("/v1/chain/get_producer_schedule", {}).get("active") or {}
+    if not elected.get("producers"):
+        fail("source producer schedule is empty after the assembly vote")
     producers = elected.get("producers") or []
     names = [p.get("producer_name") for p in producers]
     if "eosio" not in names:

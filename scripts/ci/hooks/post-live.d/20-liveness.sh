@@ -445,11 +445,19 @@ if elected and case_name == "normal":
     outsiders = sorted((set(keys) | {"eosio"}) - set(members))
     droppable = [m for m in members if m != "eosio"]
     staker_key = keys.get("bpb")
-    if not droppable or not outsiders or not staker_key:
+    if not outsiders or not staker_key:
         fail("B02: assembled committee cannot be re-elected: "
              f"members={members!r} outsiders={outsiders!r}")
-    # voteprodsys requires a unique, sorted member list.
-    wanted = sorted([m for m in members if m != droppable[-1]] + [outsiders[0]])
+    # voteprodsys requires a unique, sorted member list. A one-member
+    # committee grows by the outsider; a larger one swaps a member out.
+    added = outsiders[0]
+    if droppable:
+        dropped = droppable[-1]
+        wanted = sorted([m for m in members if m != dropped] + [added])
+        change = f"{dropped} out, {added} in"
+    else:
+        wanted = sorted(members + [added])
+        change = f"{added} in"
     vote_data = (struct.pack("<Q", name("bpb")) + struct.pack("<Q", 0)
                  + varuint(len(wanted))
                  + b"".join(struct.pack("<Q", name(m)) for m in wanted))
@@ -457,9 +465,8 @@ if elected and case_name == "normal":
     if status != 200:
         fail(f"B02: post-cut voteprodsys returned HTTP {status}")
     wait_included(vote_txid, "B02 post-cut vote")
-    print(f"post-cut liveness: B02 post-cut vote included "
-          f"({droppable[-1]} out, {outsiders[0]} in); waiting for the schedule "
-          "to re-evaluate")
+    print(f"post-cut liveness: B02 post-cut vote included ({change}); "
+          "waiting for the schedule to re-evaluate")
 
 # Always-on sample: B18 protocol version + head rate over 20 s.
 start = info()
