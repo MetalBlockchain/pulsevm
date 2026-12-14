@@ -559,10 +559,33 @@ if assembly:
     names = [p.get("producer_name") for p in producers]
     if "eosio" not in names:
         fail(f"assembly elected a committee without eosio: {names}")
+    # Leap 4+ carries the block-signing key inside the producer authority
+    # (authority: [tag, {threshold, keys: [{key, weight}]}]), not a flat
+    # block_signing_key field. Only a single-key threshold-1 authority maps
+    # to one signing key; anything else the harness must not guess at.
+    def schedule_key(entry):
+        authority = entry.get("authority")
+        if not (isinstance(authority, list) and len(authority) == 2):
+            return None
+        payload = authority[1]
+        if not isinstance(payload, dict) or payload.get("threshold") != 1:
+            return None
+        keys = payload.get("keys")
+        if not (isinstance(keys, list) and len(keys) == 1 and isinstance(keys[0], dict)):
+            return None
+        key = keys[0].get("key")
+        return key if isinstance(key, str) and key else None
+    schedule_keys = {}
+    for entry in producers:
+        name = entry.get("producer_name")
+        key = schedule_key(entry)
+        if not name or not key:
+            fail(f"assembly could not read the block-signing key of {name!r}")
+        schedule_keys[name] = key
     (work / "assembly.json").write_text(json.dumps({
         "version": elected.get("version"),
         "producers": names,
-        "keys": {p.get("producer_name"): p.get("block_signing_key") for p in producers},
+        "keys": schedule_keys,
     }, indent=2) + "\n")
     os.chmod(work / "assembly.json", 0o600)
     print(f"xpr-fixture: assembly elected version {elected.get('version')} "
