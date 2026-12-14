@@ -182,9 +182,62 @@ PYEOF
 }
 # Signing keys for declare/confirm into CEREMONY_KEY_ARGS: the single fixture
 # key by default, the first HANDOVER_SIGNERS member keys in multi-key mode.
+# With an assembled committee (XPR_FIXTURE_ASSEMBLY=1) the ceremony quorum is
+# 2/3+1 of the roster, so collect that many member keys: eosio's fixture key
+# plus fixture producers' from xpr-fixture/accounts.tsv.
+assembly_ceremony_keys() { # $1=eosio wif
+    local assembly="$WORK_DIR/xpr-fixture/assembly.json"
+    [[ -f "$assembly" ]] || return 0
+    local keys
+    keys="$(python3 -I - "$assembly" "$WORK_DIR/xpr-fixture/accounts.tsv" "$1" <<'PYEOF'
+import json, pathlib, sys
+assembly_path, accounts_path, eosio_key = sys.argv[1:4]
+members = json.load(open(assembly_path)).get("producers") or []
+quorum = len(members) * 2 // 3 + 1
+wif = {"eosio": eosio_key}
+for line in pathlib.Path(accounts_path).read_text().splitlines():
+    fields = line.split("\t")
+    if len(fields) >= 3 and fields[0] == "producer":
+        wif[fields[1]] = fields[2]
+chosen = [wif[name] for name in members if name in wif][:quorum]
+if len(chosen) < quorum:
+    raise SystemExit(f"only {len(chosen)} of {quorum} member keys available")
+print(" ".join(chosen))
+PYEOF
+)" || fail "could not collect the ceremony quorum keys"
+    CEREMONY_KEY_ARGS=()
+    local w
+    for w in $keys; do CEREMONY_KEY_ARGS+=(--key "$w"); done
+}
+
+# The roster is the source chain's active schedule: the single eosio member on
+# the plain fixture, or the committee the fixture assembled. The restore gate
+# and the ceremony compare it to the schedule exactly, so build it from the
+# schedule's own producers and keys rather than a literal.
+write_xpr_roster() { # $1=single-member eosio key
+    local assembly="$WORK_DIR/xpr-fixture/assembly.json"
+    if [[ -f "$assembly" ]]; then
+        python3 -I - "$assembly" "$WORK_DIR/roster.json" <<'PYEOF' || fail "could not write the roster from assembly.json"
+import json, sys
+src = json.load(open(sys.argv[1]))
+keys = src.get("keys") or {}
+members = [p for p in (src.get("producers") or []) if keys.get(p)]
+if not members:
+    raise SystemExit("assembly.json has no producer keys")
+json.dump([{"producer": name, "key": keys[name], "weight": 1} for name in members],
+          open(sys.argv[2], "w"))
+PYEOF
+        return
+    fi
+    printf '[{"producer":"eosio","key":"%s","weight":1}]' "$1" >"$WORK_DIR/roster.json"
+}
+
 ceremony_key_args() { # $1=single-mode wif
     CEREMONY_KEY_ARGS=(--key "$1")
-    multikey_enabled || return 0
+    if ! multikey_enabled; then
+        assembly_ceremony_keys "$1"
+        return 0
+    fi
     local want="${HANDOVER_SIGNERS:-3}" got=0 name wif _rest
     CEREMONY_KEY_ARGS=()
     while read -r name wif _rest; do
@@ -1091,7 +1144,7 @@ two_step_ceremony_and_freeze() {
     if multikey_enabled; then
         multikey_write_roster "$WORK_DIR/roster.json"
     else
-        printf '[{"producer":"eosio","key":"%s","weight":1}]' "$roster_key" >"$WORK_DIR/roster.json"
+        write_xpr_roster "$roster_key"
     fi
     # The restore gate binds the roster to the on-chain producers table
     # and fails closed when it is absent (real XPR always carries it).

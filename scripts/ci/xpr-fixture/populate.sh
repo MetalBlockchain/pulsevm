@@ -60,6 +60,9 @@ source = pathlib.Path(os.environ["XPR_POPULATE_SRC"])
 system = pathlib.Path(os.environ["XPR_POPULATE_SYSTEM"])
 wasm = pathlib.Path(os.environ["XPR_POPULATE_WASM"])
 sidecar_enabled = os.environ.get("HANDOVER_SIDECAR", "0") == "1"
+# XPR_FIXTURE_ASSEMBLY=1 makes the large staker assemble the producer
+# committee through voteprodsys instead of voting with voteproducer.
+assembly = os.environ.get("XPR_FIXTURE_ASSEMBLY", "0") == "1"
 eosio_key = pathlib.Path(os.environ["XPR_POPULATE_KEY_FILE"]).read_text().strip().split()[0]
 host = "0.0.0.0:8888"
 
@@ -515,12 +518,53 @@ delegate("bpa", "bpa", 350_000_000 * UNIT, 20 * UNIT, bpa_wif)
 bpb_wif = producer_rows[1][1]
 transfer("eosio", "bpb", 400_000_000 * UNIT, eosio_key)
 delegate("bpb", "bpb", 200_000_000 * UNIT, 200_000_000 * UNIT, bpb_wif)
-bpb_votes = sorted_producers[:1]
-if len(bpb_votes) != 1:
-    fail("fixture needs at least one producer for the concentrated vote")
-bpb_vote_data = (pack_name("bpb") + struct.pack("<Q", 0) + varuint(len(bpb_votes))
-                 + b"".join(pack_name(p) for p in bpb_votes))
-raw_action("eosio", "voteproducer", "bpb", bpb_vote_data, bpb_wif)
+if assembly:
+    # voteproducer never adds to total_activated_stake on the pinned Proton
+    # contract: only a voter's first voteprodsys does, and the assembly
+    # threshold is a fixed 150,000,000 XPR of NET+CPU stake. bpb's 400M stake
+    # clears it. Name eosio (the identity the successor nodes sign with) plus
+    # 20 fixture producers — 21 names, because ties in prototalvote break by
+    # name and eosio sorts after every bp*, so a 22nd candidate would drop it.
+    members = ["eosio"] + sorted_producers[:20]
+    if len(members) != 21:
+        fail("assembly needs eosio plus 20 fixture producers")
+    member_data = (pack_name("bpb") + struct.pack("<Q", 0) + varuint(len(members))
+                   + b"".join(pack_name(p) for p in members))
+    before = post("/v1/chain/get_producer_schedule", {})
+    initial_version = (before.get("active") or {}).get("version", 0)
+    raw_action("eosio", "voteprodsys", "bpb", member_data, bpb_wif)
+    print("xpr-fixture: assembly vote cast; waiting for the source schedule to advance")
+    # The contract re-evaluates the schedule in onblock at most once a minute.
+    deadline = time.time() + 180
+    elected = None
+    while time.time() < deadline:
+        active = post("/v1/chain/get_producer_schedule", {}).get("active") or {}
+        version = active.get("version")
+        if isinstance(version, int) and version > initial_version:
+            elected = active
+            break
+        time.sleep(5)
+    if elected is None:
+        fail("assembly vote did not advance the source producer schedule within 180 s")
+    producers = elected.get("producers") or []
+    names = [p.get("producer_name") for p in producers]
+    if "eosio" not in names:
+        fail(f"assembly elected a committee without eosio: {names}")
+    (work / "assembly.json").write_text(json.dumps({
+        "version": elected.get("version"),
+        "producers": names,
+        "keys": {p.get("producer_name"): p.get("block_signing_key") for p in producers},
+    }, indent=2) + "\n")
+    os.chmod(work / "assembly.json", 0o600)
+    print(f"xpr-fixture: assembly elected version {elected.get('version')} "
+          f"with {len(names)} producers")
+else:
+    bpb_votes = sorted_producers[:1]
+    if len(bpb_votes) != 1:
+        fail("fixture needs at least one producer for the concentrated vote")
+    bpb_vote_data = (pack_name("bpb") + struct.pack("<Q", 0) + varuint(len(bpb_votes))
+                     + b"".join(pack_name(p) for p in bpb_votes))
+    raw_action("eosio", "voteproducer", "bpb", bpb_vote_data, bpb_wif)
 
 
 def p256_keypair(stem):
