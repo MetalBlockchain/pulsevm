@@ -83,6 +83,10 @@ jobs:
       HANDOVER_WORK_DIR: /tmp/pulsevm-handover
       HANDOVER_FIXTURE: xpr
       HANDOVER_SIDECAR: '1'
+      # Assemble a producer committee on the source chain (voteprodsys, 21
+      # members including eosio) so the schedule the successor imports has
+      # actually been elected; see xpr-fixture/populate.sh.
+      XPR_FIXTURE_ASSEMBLY: '1'
       LIVENESS_CASE: ${{ matrix.case }}
       PULSEVM_SIGNING_CHAIN_ID: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
       PULSEVM_LOG_LEVEL: debug

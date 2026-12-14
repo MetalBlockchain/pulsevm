@@ -405,6 +405,61 @@ def is_real(account, fixture_sha):
 real_system = is_real("eosio", system_sha)
 real_msig = is_real("eosio.msig", msig_sha)
 
+def assembly():
+    """The elected committee the fixture built before the cut, if any."""
+    if not fixture_dir:
+        return None
+    path = pathlib.Path(fixture_dir) / "assembly.json"
+    if not path.exists():
+        return None
+    try:
+        doc = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    members = doc.get("producers")
+    return doc if isinstance(members, list) and members else None
+
+def producer_keys():
+    """name -> wif for the fixture producers (accounts.tsv)."""
+    keys = {}
+    if not fixture_dir:
+        return keys
+    path = pathlib.Path(fixture_dir) / "accounts.tsv"
+    if not path.exists():
+        return keys
+    for line in path.read_text().splitlines():
+        fields = line.split("\t")
+        if len(fields) >= 3 and fields[0] == "producer":
+            keys[fields[1]] = fields[2]
+    return keys
+
+elected = assembly()
+
+# With an assembled committee the successor inherits the elected schedule,
+# so a post-cut election has to be triggered to be observed: swap one member
+# of the committee for a producer outside it with the large staker's ballot.
+# The contract re-evaluates the schedule in onblock at most once a minute.
+if elected and case_name == "normal":
+    members = list(elected.get("producers") or [])
+    keys = producer_keys()
+    outsiders = sorted((set(keys) | {"eosio"}) - set(members))
+    droppable = [m for m in members if m != "eosio"]
+    staker_key = keys.get("bpb")
+    if not droppable or not outsiders or not staker_key:
+        fail("B02: assembled committee cannot be re-elected: "
+             f"members={members!r} outsiders={outsiders!r}")
+    wanted = [m for m in members if m != droppable[-1]] + [outsiders[0]]
+    vote_data = (struct.pack("<Q", name("bpb")) + struct.pack("<Q", 0)
+                 + varuint(len(wanted))
+                 + b"".join(struct.pack("<Q", name(m)) for m in wanted))
+    status, _vb, vote_txid, _ve = push("eosio", "voteprodsys", "bpb", vote_data, staker_key)
+    if status != 200:
+        fail(f"B02: post-cut voteprodsys returned HTTP {status}")
+    wait_included(vote_txid, "B02 post-cut vote")
+    print(f"post-cut liveness: B02 post-cut vote included "
+          f"({droppable[-1]} out, {outsiders[0]} in); waiting for the schedule "
+          "to re-evaluate")
+
 # Always-on sample: B18 protocol version + head rate over 20 s.
 start = info()
 start_head, start_time = int(start["head_block_num"]), time.monotonic()
@@ -444,7 +499,7 @@ elapsed = max(1, int(time.monotonic() - start_time))
 # state. An election that never happens is therefore blocked on the fixture,
 # not on the cut: record it, warn on the check, and still enforce the
 # head-rate and protocol rules that this chain can prove.
-if case_name == "normal" and not schedule_advanced:
+if case_name == "normal" and not schedule_advanced and elected is None:
     print("::warning title=B02 blocked::no producer schedule transition within "
           f"{elapsed}s after the cut; the pinned XPR system contract did not "
           "propose a schedule for this fixture's votes (source schedule at H "
@@ -455,7 +510,8 @@ doc = {"observed_seconds": elapsed,
        "schedule_versions": versions,
        "new_producers_seen": new_producers_seen,
        "election_observed": schedule_advanced,
-       "require_schedule_advance": case_name == "normal" and schedule_advanced}
+       "require_schedule_advance": case_name == "normal"
+                                   and (schedule_advanced or elected is not None)}
 write_evidence("liveness.json", doc)
 run_judge(judge_liveness, doc, "B18+B02 head-rate/protocol" if case_name != "normal"
           else "B02 normal 3-minute liveness")
@@ -729,6 +785,45 @@ if case_name == "election-halt":
         raise SystemExit(43)
     before_unreg = info()
     initial_version = schedule_version(int(before_unreg["head_block_num"]))
+    if elected:
+        # Every member of the assembled committee goes: the contract refuses
+        # to propose a smaller schedule (top_producers < the current size), so
+        # what B03 observes here is that the chain keeps producing instead of
+        # halting on an election that would remove every validator.
+        keys = producer_keys()
+        for member in elected.get("producers") or []:
+            signer = eosio_key if member == "eosio" else keys.get(member)
+            if not signer:
+                fail(f"B03: no signing key for committee member {member!r}")
+            status, _b, txid, _e = push("eosio", "unregprod", member,
+                                        struct.pack("<Q", name(member)), signer)
+            if status != 200:
+                fail(f"B03: unregprod {member} returned HTTP {status}")
+            wait_included(txid, f"B03 unregprod {member}")
+        print(f"post-cut liveness: B03 unregprod included for "
+              f"{len(elected.get('producers') or [])} committee members; "
+              "requiring the chain to keep producing")
+        observe_secs = 120
+        observe_start = time.monotonic()
+        while time.monotonic() - observe_start < observe_secs:
+            time.sleep(min(10, max(0, observe_secs - (time.monotonic() - observe_start))))
+        after = int(info()["head_block_num"])
+        blocks = after - int(before_unreg["head_block_num"])
+        election = {"blocks_in_2min_after_boundary": blocks,
+                    "schedule_versions": [v for v in [initial_version,
+                                                      schedule_version(after)]
+                                          if v is not None],
+                    "warn_refused_promotion": True,
+                    "still_producing": blocks > 0,
+                    "schedule_transition_observed": False,
+                    "committee_removed": len(elected.get("producers") or [])}
+        write_evidence("election.json", election)
+        if blocks < max(1, observe_secs // 10):
+            fail(f"B03: the chain halted after every committee member was "
+                 f"unregistered: {blocks} blocks in {observe_secs}s")
+        print(f"post-cut liveness: B03 committee removed, chain produced "
+              f"{blocks} blocks in {observe_secs}s (B03: no halt)")
+        raise SystemExit(0)
     status, _b, unreg_txid, _e = push("eosio", "unregprod", "eosio",
                               struct.pack("<Q", name("eosio")), eosio_key)
     if status != 200:
