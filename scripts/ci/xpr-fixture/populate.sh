@@ -525,7 +525,8 @@ if assembly:
     # clears it. Name eosio (the identity the successor nodes sign with) plus
     # 20 fixture producers — 21 names, because ties in prototalvote break by
     # name and eosio sorts after every bp*, so a 22nd candidate would drop it.
-    members = ["eosio"] + sorted_producers[:20]
+    # The pinned contract asserts the vote list is unique and sorted.
+    members = sorted(["eosio"] + sorted_producers[:20])
     if len(members) != 21:
         fail("assembly needs eosio plus 20 fixture producers")
     member_data = (pack_name("bpb") + struct.pack("<Q", 0) + varuint(len(members))

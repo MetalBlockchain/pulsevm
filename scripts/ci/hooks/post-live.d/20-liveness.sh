@@ -448,7 +448,8 @@ if elected and case_name == "normal":
     if not droppable or not outsiders or not staker_key:
         fail("B02: assembled committee cannot be re-elected: "
              f"members={members!r} outsiders={outsiders!r}")
-    wanted = [m for m in members if m != droppable[-1]] + [outsiders[0]]
+    # voteprodsys requires a unique, sorted member list.
+    wanted = sorted([m for m in members if m != droppable[-1]] + [outsiders[0]])
     vote_data = (struct.pack("<Q", name("bpb")) + struct.pack("<Q", 0)
                  + varuint(len(wanted))
                  + b"".join(struct.pack("<Q", name(m)) for m in wanted))
