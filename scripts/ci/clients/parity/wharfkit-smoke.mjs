@@ -15,4 +15,4 @@ assert.equal(String(info.chain_id).toLowerCase(), expectedChainId, 'WharfKit get
 const account = await client.v1.chain.get_account(accountName);
 assert.equal(String(account.account_name), accountName, 'WharfKit get_account returned the wrong account');
 assert(Array.isArray(account.permissions) && account.permissions.length > 0, 'account permissions are missing');
-console.log(`WharfKit parity passed: get_info and get_account(${accountName}) on ${expectedChainId}`);
+console.log('WharfKit parity passed: get_info and get_account checks matched');
