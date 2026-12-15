@@ -1681,6 +1681,13 @@ impl TransactionContext {
         Ok(())
     }
 
+    /// Whether the effective CPU ceiling came from the block's remaining
+    /// budget rather than the transaction or account allowance. The WASM
+    /// metering guard raises `BlockResourceExhausted` only in that case.
+    pub(crate) fn cpu_limit_is_due_to_block(&self) -> Result<bool, ChainError> {
+        Ok(self.inner.read()?.cpu_limit_due_to_block)
+    }
+
     /// Instruction-meter budget for the current action. Accepted-block replay
     /// uses the producer's recorded bill and, like nodeos validation, does not
     /// stop execution at this node's objective account/block CPU allowance.
@@ -1893,7 +1900,11 @@ impl TransactionContext {
         // https://github.com/rust-lang/rust/issues/151619
         if inner.trace.net_usage > inner.eager_net_limit {
             if inner.net_limit_due_to_block {
-                return Err(ChainError::TransactionError(format!(
+                // Same distinction as the CPU block guard below: the block's
+                // NET budget is spent, the transaction itself is valid for the
+                // next block (Paul, 2026-12-14: 216 of 300 large-memo
+                // transfers were dropped here with `execution_failed`).
+                return Err(ChainError::BlockResourceExhausted(format!(
                     "not enough space left in block: {} > {}",
                     inner.trace.net_usage, inner.eager_net_limit
                 )));

@@ -1,14 +1,12 @@
 #!/usr/bin/env node
 // Client-visible /v1 matrix on the XPR-shaped fixture (matrix C08, C09, C29,
 // C30, C31). Every entry is an exact Paul/Leap expectation, not a shape check:
-// PulseVM admits pushes asynchronously, so the fixture captures terminal
-// get_transaction_status results. Peer failure gossip carries transaction IDs
-// but not error text, so linkauth statuses must be execution_failed at every
-// validator and the exact #75 reason must appear in at least one API response.
-// Overdraft and deleteauth retain their exact terminal API
-// errors. The #75 messages are pinned from the
-// sources in this repo: "failed to retrieve permission: <name>" and "failed
-// to retrieve code for account: <name>"
+// PulseVM now executes a transaction speculatively at push like nodeos, so a
+// rejected transaction is refused in the push response at every endpoint with
+// the exact #75 message, and there is no transaction id to poll.
+// Overdraft and deleteauth retain their exact push refusal messages. The #75
+// messages are pinned from the sources in this repo: "failed to retrieve
+// permission: <name>" and "failed to retrieve code for account: <name>"
 // (crates/pulsevm_core/src/chain/pulse_contract/pulse_contract.rs, linkauth)
 // and "cannot delete a linked authority; unlink it first."
 // (crates/pulsevm_database/src/database.rs, delete_auth), each asserted by the
@@ -16,8 +14,8 @@
 // get_block -1 answers 400 unknown_block_exception; server_version_string
 // carries the PulseVM build id. The float64 producer-index query runs only
 // against the XPR fixture, whose real system contract declares that index.
-// Terminal push outcomes are judged from captured evidence (--responses,
-// written by the post-live client hook); read-only entries run live.
+// Push outcomes are judged from captured evidence (--responses, written by the
+// post-live client hook); read-only entries run live.
 //
 // Live reads: PARITY_API_URL=<base> node client-matrix.mjs [--account voter]
 // Judge file: node client-matrix.mjs --responses captured.json
@@ -25,37 +23,46 @@
 import { readFile } from 'node:fs/promises';
 
 const text = (body) => JSON.stringify(body ?? {});
+function pushErrorText(entry) {
+  const error = entry && entry.body && entry.body.error;
+  if (!error || typeof error !== 'object') return text(entry && entry.body);
+  const details = Array.isArray(error.details)
+    ? error.details.map((d) => (d && typeof d.message === 'string' ? d.message : '')).join(' ')
+    : '';
+  return `${error.name || ''} ${error.message || ''} ${details}`;
+}
+function refusedWithExactMessage(response, marker) {
+  const entries = Object.entries((response && response.nodes) || {});
+  if (!entries.length) throw new Error('no push refusal responses captured');
+  for (const [root, entry] of entries) {
+    if (!entry || !Number.isInteger(entry.http_status)) {
+      throw new Error(`push at ${root} has no HTTP status`);
+    }
+    if (entry.http_status === 200) throw new Error(`push was admitted at ${root}`);
+    if (entry.http_status !== 500) {
+      throw new Error(`push at ${root} answered HTTP ${entry.http_status}, expected 500 transaction_exception`);
+    }
+    const error = entry.body && entry.body.error;
+    if (!error || error.name !== 'transaction_exception') {
+      throw new Error(`push at ${root} did not answer transaction_exception: ${text(entry.body)}`);
+    }
+    if (!pushErrorText(entry).includes(marker)) {
+      throw new Error(`push at ${root} lacks the exact message ${JSON.stringify(marker)}: ${pushErrorText(entry)}`);
+    }
+  }
+}
 export const CHECKS = {
   overdraft(response) {
-    const { status, body } = response;
-    if (status !== 200) throw new Error(`overdraft status lookup: HTTP ${status}, expected 200`);
-    if (body.status !== 'execution_failed') throw new Error(`overdraft: terminal status ${body.status}, expected execution_failed`);
-    if (!everyNodeFailed(response)) throw new Error('overdraft status was not execution_failed on every validator');
-    if (!hasErrorEvidence(response, 'overdrawn balance')) throw new Error('overdraft: execution error message "overdrawn balance" missing');
+    refusedWithExactMessage(response, 'overdrawn balance');
   },
   linkauth_missing_permission(response) {
-    const { status, body } = response;
-    if (status !== 200 || body.status !== 'execution_failed') throw new Error('linkauth to a missing permission did not reach execution_failed');
-    if (!everyNodeFailed(response)) throw new Error('linkauth missing-permission status was not execution_failed on every validator');
-    if (!hasErrorEvidence(response, 'failed to retrieve permission:')) {
-      throw new Error('linkauth refusal is not the exact #75 message "failed to retrieve permission: <name>"');
-    }
+    refusedWithExactMessage(response, 'failed to retrieve permission: nosuchperm');
   },
   linkauth_missing_code(response) {
-    const { status, body } = response;
-    if (status !== 200 || body.status !== 'execution_failed') throw new Error('linkauth to a missing code account did not reach execution_failed');
-    if (!everyNodeFailed(response)) throw new Error('linkauth missing-code status was not execution_failed on every validator');
-    if (!hasErrorEvidence(response, 'failed to retrieve code for account:')) {
-      throw new Error('linkauth missing-code refusal is not the exact #75 message "failed to retrieve code for account: <name>"');
-    }
+    refusedWithExactMessage(response, 'failed to retrieve code for account: nosuchcode');
   },
   deleteauth_linked(response) {
-    const { status, body } = response;
-    if (status !== 200 || body.status !== 'execution_failed') throw new Error('deleteauth of a linked permission did not reach execution_failed');
-    if (!everyNodeFailed(response)) throw new Error('deleteauth linked-permission status was not execution_failed on every validator');
-    if (!hasErrorEvidence(response, 'cannot delete a linked authority; unlink it first.')) {
-      throw new Error('deleteauth refusal is not the exact #75 message "cannot delete a linked authority; unlink it first."');
-    }
+    refusedWithExactMessage(response, 'cannot delete a linked authority; unlink it first.');
   },
   get_block_minus_one({ status, body }) {
     if (status !== 400) throw new Error(`get_block -1: HTTP ${status}, expected 400`);
@@ -87,16 +94,6 @@ export const CHECKS = {
   },
 };
 
-function everyNodeFailed(response) {
-  const statuses = Object.values(response.node_statuses || {});
-  return statuses.length > 0 && statuses.every((status) => status === 'execution_failed');
-}
-
-function hasErrorEvidence(response, marker) {
-  return [response.body.error, ...Object.values(response.node_errors || {})]
-    .some((error) => String(error || '').includes(marker));
-}
-
 export function judgeResponses(responses, buildId = '') {
   const failures = [];
   for (const [name, response] of Object.entries(responses)) {
@@ -107,11 +104,17 @@ export function judgeResponses(responses, buildId = '') {
   return Object.keys(responses);
 }
 
+const refusal = (detail) => ({
+  nodes: {
+    node1: { http_status: 500, body: { code: 500, message: 'Internal Service Error', error: { code: 3040000, name: 'transaction_exception', what: 'Transaction exception', details: [{ message: detail }] } } },
+    node2: { http_status: 500, body: { code: 500, message: 'Internal Service Error', error: { code: 3040000, name: 'transaction_exception', what: 'Transaction exception', details: [{ message: detail }] } } },
+  },
+});
 const GOOD = {
-  overdraft: { status: 200, body: { status: 'execution_failed', error: 'a peer reported that transaction execution failed' }, node_statuses: { node1: 'execution_failed' }, node_errors: { node1: 'apply error: eosio assert failed: overdrawn balance' } },
-  linkauth_missing_permission: { status: 200, body: { status: 'execution_failed', error: 'a peer reported that transaction execution failed' }, node_statuses: { node1: 'execution_failed' }, node_errors: { node1: 'transaction error: failed to retrieve permission: nosuchperm' } },
-  linkauth_missing_code: { status: 200, body: { status: 'execution_failed', error: 'failed to retrieve code for account: nosuchcode' }, node_statuses: { node1: 'execution_failed' } },
-  deleteauth_linked: { status: 200, body: { status: 'execution_failed', error: 'a peer reported that transaction execution failed' }, node_statuses: { node1: 'execution_failed' }, node_errors: { node1: "action validation error: cannot delete a linked authority; unlink it first. 'eosio@spending' is linked to eosio.token::transfer" } },
+  overdraft: refusal('transaction error: apply error: eosio assert failed: overdrawn balance'),
+  linkauth_missing_permission: refusal('transaction error: failed to retrieve permission: nosuchperm'),
+  linkauth_missing_code: refusal('transaction error: failed to retrieve code for account: nosuchcode'),
+  deleteauth_linked: refusal("action validation error: cannot delete a linked authority; unlink it first. 'eosio@spending' is linked to eosio.token::transfer"),
   get_block_minus_one: { status: 400, body: { error: { name: 'unknown_block_exception' } } },
   producers_by_total_votes: { status: 200, body: { rows: [{ owner: 'prod1', total_votes: '1.0' }] } },
   staked_voter_account: { status: 200, body: { voter_info: {}, total_resources: {}, self_delegated_bandwidth: {} } },
@@ -123,15 +126,13 @@ function selfTest() {
   judgeResponses(GOOD);
   console.log('self-test ok: every matrix entry accepts its expected API answer');
   const reds = {
-    'overdraft admitted but not execution-failed': ['overdraft', { status: 200, body: { status: 'admitted' } }],
-    'overdraft missing the assertion message': ['overdraft', { status: 200, body: { status: 'execution_failed', error: 'a peer reported that transaction execution failed' }, node_statuses: { node1: 'execution_failed' } }],
-    'linkauth to missing permission admitted': ['linkauth_missing_permission', { status: 200, body: { status: 'admitted' } }],
-    'linkauth refusal with only a permission keyword (not the #75 message)': ['linkauth_missing_permission', { status: 200, body: { status: 'execution_failed', error: 'permission does not exist' } }],
-    'linkauth missing-code refusal with only an account keyword': ['linkauth_missing_code', { status: 200, body: { status: 'execution_failed', error: 'code account does not exist' } }],
-    'peer execution-failed status without source error evidence': ['linkauth_missing_permission', { status: 200, body: { status: 'execution_failed', error: 'a peer reported that transaction execution failed' }, node_statuses: { node1: 'execution_failed' } }],
-    'validator log error without detailed API response': ['linkauth_missing_permission', { status: 200, body: { status: 'execution_failed', error: 'a peer reported that transaction execution failed' }, node_statuses: { node1: 'execution_failed' }, source_error_evidence: 'transaction error: failed to retrieve permission: nosuchperm', source_error_log: 'node-restart-1.log' }],
-    'deleteauth of linked permission admitted': ['deleteauth_linked', { status: 200, body: { status: 'admitted' } }],
-    'deleteauth refusal mentioning a link but not the #75 message': ['deleteauth_linked', { status: 200, body: { status: 'execution_failed', error: 'a peer reported that transaction execution failed' }, node_statuses: { node1: 'execution_failed' }, node_errors: { node1: 'permission is linked' } }],
+    'overdraft admitted instead of refused': ['overdraft', { nodes: { node1: { http_status: 200, body: { transaction_id: 'a'.repeat(64), status: 'admitted' } } } }],
+    'overdraft missing the assertion message': ['overdraft', refusal('transaction error: something else')],
+    'linkauth refusal with only a permission keyword (not the #75 message)': ['linkauth_missing_permission', refusal('permission does not exist')],
+    'linkauth missing-code refusal with only an account keyword': ['linkauth_missing_code', refusal('code account does not exist')],
+    'linkauth refused at one endpoint but admitted at another': ['linkauth_missing_permission', { nodes: { node1: refusal('failed to retrieve permission: nosuchperm').nodes.node1, node2: { http_status: 200, body: { transaction_id: 'b'.repeat(64), status: 'admitted' } } } }],
+    'deleteauth refusal mentioning a link but not the #75 message': ['deleteauth_linked', refusal('permission is linked')],
+    'deleteauth of linked permission admitted instead of refused': ['deleteauth_linked', { nodes: { node1: { http_status: 200, body: { transaction_id: 'c'.repeat(64), status: 'admitted' } } } }],
     'get_block -1 answering 500': ['get_block_minus_one', { status: 500, body: { error: { name: 'unknown_block_exception' } } }],
     'float64 producers query returning no rows': ['producers_by_total_votes', { status: 200, body: { rows: [] } }],
     'voter_info null': ['staked_voter_account', { status: 200, body: { voter_info: null, total_resources: {}, self_delegated_bandwidth: {} } }],

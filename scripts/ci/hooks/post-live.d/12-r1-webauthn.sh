@@ -133,19 +133,12 @@ def wait_included(entry, label):
         if state == "included":
             entry["transaction_status"] = state
             return
-        if state == "execution_failed" and body.get("error") == \
-                "a peer reported that transaction execution failed":
-            # Gossip failure is an advisory from an unauthenticated peer. A
-            # later accepted block must override it, so do not treat this hint
-            # as a terminal result before checking for actual inclusion.
-            entry["peer_failure_hint"] = body["error"]
-        elif state in ("execution_failed", "expired"):
-            fail(f"{label}: transaction ended {state}: {body.get('error')}")
+        if state == "expired":
+            fail(f"{label}: transaction ended {state}: {body.get('last_error')}")
         time.sleep(1)
-    hint = entry.get("peer_failure_hint")
     detail = f"; last status {last_status}"
-    if hint:
-        detail += f"; peer hint was {hint!r}"
+    if entry.get("last_error"):
+        detail += f"; last_error was {entry['last_error']!r}"
     fail(f"{label}: transaction did not become included{detail}")
 
 

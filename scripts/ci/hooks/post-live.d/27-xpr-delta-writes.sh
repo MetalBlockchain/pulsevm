@@ -105,8 +105,8 @@ def wait_included(txid, label):
         state = result.get("status") if status == 200 else None
         if state == "included":
             return
-        if state in ("expired", "execution_failed"):
-            fail(f"{label} ended {state}: {result.get('error') or 'no transaction error detail'}")
+        if state == "expired":
+            fail(f"{label} ended {state}: {result.get('last_error') or 'no transaction error detail'}")
         time.sleep(1)
     fail(f"{label} never became included")
 

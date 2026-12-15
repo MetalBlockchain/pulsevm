@@ -94,17 +94,20 @@ Notes on individual routes:
   (PulseVM's `send_transaction` / `push_transaction` answer
   `{transaction_id, status}` with no `processed`, which cleos prints as JSON),
   and confirm with `get_transaction_status`.
-- `get_transaction_status` answers `{tx_id, status, block_num, error}` with
-  `status` one of `admitted`, `included`, `execution_failed`, `expired` or
-  `unknown`, as known to this node. An execution producer gossips a bounded
-  failure hint; other nodes that admitted the transaction return a generic
-  `execution_failed` error. This hint is advisory and not part of a block; a
-  later accepted inclusion overrides it. The network gossip has no sender
-  identity at this API boundary, so treat a peer-reported failure as a hint;
-  use an accepted block or a trusted validator's result for a final decision.
-  A transaction that does not fit the block being built is not a failure: its
-  producer keeps it pooled for the next block, so a burst larger than one
-  block is included across consecutive blocks instead of losing its tail.
+- `push_transaction` executes the transaction speculatively against current
+  state before admitting it. A transaction that fails execution is refused with
+  the nodeos transaction exception and its error detail, and is not admitted;
+  there is no transaction id to poll. A transaction that passes is `admitted`
+  and remains so until it is `included` or `expired`; `execution_failed` is
+  never reported for an admitted transaction.
+- `get_transaction_status` answers `{tx_id, status, block_num, last_error}` with
+  `status` one of `admitted`, `included`, `expired` or `unknown`, as known to
+  this node. `last_error` is advisory: it carries the last local or peer-reported
+  execution error, never changes `status`, and is not final. A peer notice
+  never changes a status and is not relayed. A transaction that does not fit
+  the block being built, or that fails later against changed state, stays
+  pooled for a later block until expiry, so a burst larger than one block is
+  included across consecutive blocks instead of losing its tail.
   `expired` is final: it is reported only
   after this node has accepted a block stamped at or after the transaction's
   expiration that did not include it, since no later block may (validation
@@ -114,14 +117,12 @@ Notes on individual routes:
   re-signs on `expired` cannot pay twice when this node observed the decisive
   blocks. A state sync is an exception to that guarantee: skipped blocks are
   never accepted by this node, so it cannot know what they included. Sync drops
-  `admitted` entries (they then read `unknown`, or `admitted` while still in
-  this node's pool) instead of later reading them `expired`. Treat either
-  status after a sync as inconclusive and check trusted history before retrying.
-  State sync also clears peer
-  `execution_failed` entries because they were observed against the previous
-  state. `included` and `expired` entries remain because accepted blocks decided
-  them. Not tested: transactions gossiped into a node while it is still syncing.
-  Details in
+  `admitted` entries and their advisory `last_error` (they then read `unknown`,
+  or `admitted` while still in this node's pool) instead of later reading them
+  `expired`. Treat either status after a sync as inconclusive and check trusted
+  history before retrying. `included` and `expired` entries remain because
+  accepted blocks decided them. Not tested: transactions gossiped into a node
+  while it is still syncing. Details in
   [mempool admission](mempool-admission.md#submission-and-execution-status).
 - `get_transaction_status` is a short-lived, node-local cache, not a record:
   it holds the last 10,000 transaction outcomes in memory. In the rehearsal an

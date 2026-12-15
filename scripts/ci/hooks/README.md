@@ -84,10 +84,12 @@ existing evidence step of cutover-e2e collects work-dir `*.log` files to depth 2
 and top-level `*.json` files. Hook logs and `${HOOK_EVIDENCE_PREFIX}.*.log|json`
 are therefore uploaded without changing that step.
 
-For XPR execution-failure probes, `40-clients.sh` waits up to 90 seconds for
-every discovered successor `/v1` endpoint to report `execution_failed`. The
-response evidence records the per-endpoint statuses; this five-node rehearsal
-does not include a separate API-only node.
+For XPR invalid-transaction probes, `40-clients.sh` pushes each probe to every
+discovered successor `/v1` endpoint and requires each push to be refused at
+submission with `500 transaction_exception` and the exact expected message (the
+#75 reasons, overdrawn balance, or the linked-authority message). The response
+evidence records the per-endpoint push responses; this five-node rehearsal does
+not include a separate API-only node.
 
 ## Rules
 

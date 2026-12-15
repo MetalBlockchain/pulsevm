@@ -14,9 +14,9 @@ name: Post-cut liveness
 #                  run must refuse loudly (ERROR naming the producer),
 #                  never stall silently.
 #   election-halt  B03 #122: unregprod after LIVE must not halt the chain.
-#                  Listed in scripts/ci/known-failing.txt until #122 lands:
-#                  a reproduced halt passes with a warning, a pass fails
-#                  the job so the stale line gets deleted.
+#                  Hard gate: the evidence must show a real schedule advance
+#                  (max(version) > min(version)); a schedule stuck at [0, 0]
+#                  fails the job.
 # Heavy (a full rehearsal per case), so: path-filtered pull requests and
 # nightly only, never every push.
 
@@ -83,9 +83,9 @@ jobs:
       HANDOVER_WORK_DIR: /tmp/pulsevm-handover
       HANDOVER_FIXTURE: xpr
       HANDOVER_SIDECAR: '1'
-      # Assemble a producer committee on the source chain (voteprodsys, 21
-      # members including eosio) so the schedule the successor imports has
-      # actually been elected; see xpr-fixture/populate.sh.
+      # Activate the XPR fixture and record the source schedule in
+      # assembly.json; the post-cut B02/B03 hooks elect the small 21-member
+      # committee (eosio plus 20 fixture producers). See populate.sh.
       XPR_FIXTURE_ASSEMBLY: '1'
       LIVENESS_CASE: ${{ matrix.case }}
       PULSEVM_SIGNING_CHAIN_ID: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
@@ -253,30 +253,10 @@ jobs:
           ./docker/handover/run-handover.sh start 2>&1 | tee "$RUNNER_TEMP/handover.log" || true
           election="$HANDOVER_WORK_DIR/hooks/post-live--20-liveness.sh.election.json"
           if [ -f "$election" ]; then
-            election_state="$(python3 -I - "$election" <<'PY'
-          import json, pathlib, sys
-          evidence = json.loads(pathlib.Path(sys.argv[1]).read_text())
-          versions = evidence.get("schedule_versions")
-          if (not isinstance(versions, list) or not versions
-                  or max(versions) <= min(versions)):
-              print("blocked")
-          else:
-              print("elected")
-          PY
-            )"
-            if [ "$election_state" = "blocked" ]; then
-              # B03 cannot set up on this fixture: unregprod is included and
-              # the chain keeps producing, but the pinned XPR system contract
-              # never advances the producer schedule (the Leap source chain at
-              # H is schedule version 0 with one producer, and that state is
-              # what the successor imports). Record it as blocked with the
-              # evidence attached instead of failing the leg; the judge below
-              # stays armed for the day the fixture can elect.
-              echo "::warning title=B03 blocked::no producer election: unregprod included, chain still producing, schedule_versions=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["schedule_versions"])' "$election")"
-            else
-              bash scripts/ci/known-failing.sh run post-cut-liveness:election-halt -- \
-                python3 scripts/ci/lib/post_cut_judge.py election "$election"
-            fi
+            # B03 is a hard gate: schedule_versions must show a real election
+            # (max > min), so a schedule stuck at [0, 0] fails here.
+            bash scripts/ci/known-failing.sh run post-cut-liveness:election-halt -- \
+              python3 scripts/ci/lib/post_cut_judge.py election "$election"
           else
             echo "::error::no election evidence at $election (hook blocked or the rehearsal failed earlier); see handover.log"
             grep -n 'BLOCKED' "$HANDOVER_WORK_DIR/hooks/"*.log || true

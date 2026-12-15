@@ -31,7 +31,7 @@ import time
 import urllib.error
 import urllib.request
 
-TERMINAL = {"included", "execution_failed", "expired"}
+TERMINAL = {"included", "expired"}
 HEX64 = re.compile(r"\A[0-9a-f]{64}\Z")
 MAX_BLOCK_SCAN = 10_000
 
@@ -132,10 +132,13 @@ def self_test():
                 for txid, polls in polls_by_txid]
 
     good = ledger_from_polls([("a" * 64, ["unknown", "included"]),
-                              ("b" * 64, ["execution_failed"]),
+                              ("b" * 64, ["admitted", "expired"]),
                               ("c" * 64, ["unknown", "expired"])])
     _self_test_check("poll sequences reaching terminal states pass",
                      lambda: judge_ledger(good), True, JudgeError)
+    legacy = ledger_from_polls([("d" * 64, ["execution_failed"])])
+    _self_test_check("legacy execution_failed status is no longer terminal",
+                     lambda: judge_ledger(legacy), False, JudgeError)
     stuck = ledger_from_polls([("a" * 64, ["unknown", "unknown", "unknown"])])
     _self_test_check("stuck-unknown past the deadline (lost tx) fails",
                      lambda: judge_ledger(stuck), False, JudgeError)
@@ -223,8 +226,8 @@ def main():
             status, body = post(url, {"id": txid}, args.timeout_seconds)
             if status == 200 and isinstance(body.get("status"), str):
                 polls.append(body["status"])
-                if body["status"] == "execution_failed" and isinstance(body.get("error"), str):
-                    status_error = body["error"]
+                if isinstance(body.get("last_error"), str):
+                    status_error = body["last_error"]
             if resolve_from_polls(polls) in TERMINAL:
                 break
             remaining = max(0, deadline - now_ms()) / 1000
@@ -263,9 +266,9 @@ def main():
     try:
         verdict = judge_ledger(rows, require_all_included=args.require_all_included)
     except JudgeError as error:
-        failed = next((row for row in rows if row.get("status") == "execution_failed"), None)
-        detail = failed.get("status_error") if failed else None
-        suffix = f"; execution error: {detail}" if detail else ""
+        noted = next((row for row in rows if row.get("status_error")), None)
+        detail = noted.get("status_error") if noted else None
+        suffix = f"; last_error: {detail}" if detail else ""
         print(f"ledger cross-check failed: {error}{suffix}", file=sys.stderr)
         return 1
     if ship_summary is not None:

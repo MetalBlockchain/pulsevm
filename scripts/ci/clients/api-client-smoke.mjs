@@ -144,7 +144,7 @@ if (okKey) {
       while (Date.now() < stop) {
         last = await rpc.fetch('/v1/chain/get_transaction_status', { id: txId });
         if (last.status === 'included') return `block ${last.block_num}`;
-        assert(!['execution_failed', 'expired'].includes(last.status), `status ${JSON.stringify(last)}`);
+        assert(last.status !== 'expired', `status ${JSON.stringify(last)}`);
         await sleep(1000);
       }
       throw new Error(`still ${JSON.stringify(last)} after ${TIMEOUT_S} s`);

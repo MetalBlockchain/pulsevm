@@ -2933,6 +2933,10 @@ impl ApplyContext {
         self.trx_context.is_implicit()
     }
 
+    pub(crate) fn cpu_limit_is_due_to_block(&self) -> Result<bool, ChainError> {
+        self.trx_context.cpu_limit_is_due_to_block()
+    }
+
     pub(crate) fn xpr_native_replay_enabled(&self) -> bool {
         self.db.xpr_native_replay_enabled()
     }

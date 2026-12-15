@@ -143,7 +143,6 @@ pub enum TransactionStatus {
     Unknown,
     Admitted,
     Included,
-    ExecutionFailed,
     /// Final: the node has accepted a block stamped at or after the expiration
     /// without it, so no later block may include it and re-signing is safe.
     Expired,
@@ -154,7 +153,10 @@ pub struct GetTransactionStatusResponse {
     pub tx_id: Id,
     pub status: TransactionStatus,
     pub block_num: Option<u32>,
-    pub error: Option<String>,
+    /// Last local or peer-reported execution error, advisory only. A
+    /// transaction remains `admitted` until it is included or expires; this
+    /// field never changes the reported status.
+    pub last_error: Option<String>,
 }
 
 #[cfg(test)]

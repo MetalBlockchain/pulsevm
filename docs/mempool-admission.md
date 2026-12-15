@@ -8,15 +8,18 @@ the transaction authoritatively before it can affect chain state.
 
 ## 1. Goals and non-goals
 
-Admission should reject transactions that are obviously unusable without paying
-for a speculative execution-and-revert cycle. In particular, it checks the
-transaction's structure, expiration, referenced accounts and permissions,
-duplicate status, and signatures.
+Admission rejects a transaction that cannot execute against this node's
+current state, so a push failure is reported to the sender immediately rather
+than as a non-final status later. It checks the transaction's structure,
+expiration, referenced accounts and permissions, duplicate status, signatures,
+payer resource window, and then executes the transaction speculatively with
+every state effect rolled back.
 
-Admission deliberately does **not** execute action handlers or WASM. An action
-can pass admission and later fail because its state-dependent effects are no
-longer valid. The block builder drops such a transaction; validation repeats
-execution against the candidate block's selected state.
+A transaction that passed that preflight can still fail later because another
+transaction changed the state it depends on. The block builder keeps it pooled
+until its expiry and records the local failure only as advisory `last_error`,
+so the reported status stays `admitted`; validation still repeats execution
+against the candidate block's selected state.
 
 This is a local policy. Two nodes may retain different subsets of valid
 transactions without affecting consensus.
@@ -53,18 +56,24 @@ For a new packed transaction, `RpcService::admit_transaction` performs:
 1. Take the mempool read lock, reject a known ID, and determine whether expiry
    pruning is necessary.
 2. If expiry is due, briefly take the write lock and remove expired entries.
-3. Clone the installed `MempoolAdmissionState` and run preflight on Tokio's
-   blocking pool. This avoids holding an async runtime worker for signature
-   recovery and database reads. Preflight checks shape, lifetime, referenced
-   accounts and permissions, then — before signature recovery — that the first
-   authorizer can afford the transaction: its available CPU must cover
+3. Clone the installed `MempoolAdmissionState` and run the cheap preflight on
+   Tokio's blocking pool. This avoids holding an async runtime worker for
+   signature recovery and database reads. Preflight checks shape, lifetime,
+   referenced accounts and permissions, then — before signature recovery — that
+   the first authorizer can afford the transaction: its available CPU must cover
    `min_transaction_cpu_usage` and its available NET must cover the same initial
    NET estimate execution bills (`check_payer_resource_window`). These are the
    objective limits execution enforces anyway; checking them here means a
    transaction that could never be included is refused to the sender instead of
    occupying a pool slot and a block builder's time. Unlimited accounts (`-1`)
    pass, as at execution.
-4. Take the mempool write lock, prune if necessary, and atomically perform the
+4. Still on the blocking pool, take the controller write lock and execute the
+   transaction speculatively against the node's current state, rolling back the
+   arena session on both success and failure. A failure is refused to the sender
+   with the nodeos transaction exception and never enters the mempool. A
+   transaction that is valid but does not fit the pending block is admitted: it
+   belongs in a later block.
+5. Take the mempool write lock, prune if necessary, and atomically perform the
    final ID/capacity check and insertion. A full pool is an **error** to the
    sender (`mempool refused transaction: …`), not a silent "accepted": `issueTx`
    never answers with a tx id it will not build.
@@ -76,17 +85,20 @@ entry.
 ### Submission and execution status
 
 `pulsevm.issueTx` and the Nodeos-compatible `push_transaction` return an
-`admitted` status and transaction ID after local mempool admission. Admission is
-not execution: action handlers run later during block construction. Query
+`admitted` status and transaction ID after local mempool admission. A
+transaction that fails the speculative preflight is refused at push and has no
+transaction ID to poll. After admission, the status is `admitted` until it is
+`included` or `expired` (or `unknown` when the bounded cache has no record);
+`execution_failed` is never reported for an admitted transaction. Query
 `pulsevm.getTransactionStatus` with that ID, or POST the same `tx_id` to
 `/v1/chain/get_transaction_status`, to read the latest outcome known by this
-node: `admitted`, `included`, `execution_failed`, `expired`, or `unknown`. The
-node that executes and drops a transaction keeps its action error and gossips a
-bounded failure hint to peers; another node reports a generic peer failure
-message. A transaction that does not fit the block being built is not failed
-either: the builder returns it to the pool for the next block, so a burst
-larger than one block is included across consecutive blocks instead of losing
-its tail. This status is advisory and not part of a block. An accepted
+node: `admitted`, `included`, `expired`, or `unknown`. The response also carries
+an advisory `last_error` with the last local or peer-reported execution error;
+it never changes `status` and is not final. A transaction that does not fit the
+block being built, or that fails later against changed state, stays pooled until
+its expiry: the builder returns it for the next block instead of dropping it, so
+a burst larger than one block is included across consecutive blocks instead of
+losing its tail. This status is advisory and not part of a block. An accepted
 inclusion overrides it, so confirm payments from the block or history.
 
 `expired` is final: it is reported only once no block can include the
@@ -107,9 +119,9 @@ A state sync jumps the node past blocks it never accepts, so their inclusions
 are never recorded here. When the sync installs, `admitted` entries are
 forgotten (they read `unknown`, or `admitted` while still pooled): otherwise a
 later accepted block could report `expired` for a transaction included in a
-skipped block, and a client re-signing on that could pay twice. Local
-`execution_failed` entries are also cleared because sync changes the state
-against which they were observed. `unknown` claims nothing either way. `included` and
+skipped block, and a client re-signing on that could pay twice. Any advisory
+`last_error` on an admitted entry is cleared with it because sync changes the
+state against which it was observed. `unknown` claims nothing either way. `included` and
 `expired` remain because accepted blocks decided them; the accepted head moves to
 the synced block. Untested: transactions gossiped to a node while it is still
 syncing.
@@ -130,52 +142,57 @@ executed" and not a reason to re-sign. The cache size is not raised here: a
 larger one only moves the horizon (100,000 is about 7.5 minutes at the same
 rate) and admission rescans the cache's order list on every new transaction, so
 its cost grows with the size. A failed transaction has no block receipt, so
-nothing in the accepted chain can verify the reported action error: it is the
-executing node's local word, which is why it stays local and peers do not
-repeat it.
+nothing in the accepted chain can verify an execution error: `last_error` is
+advisory and may come from this node's build attempt or from a peer notice. A
+peer notice never changes `status` and is not relayed, so an unauthenticated
+peer cannot make an exchange see a final failure.
 
-If a service has not installed admission state yet, it falls back to the
-controller read lock. That fallback is safe but has the original contention
-behavior and is measured separately.
+If a service has not installed admission state yet, the cheap checks fall back
+to the controller read lock, measured separately. Speculative execution always
+takes the controller write lock because transaction execution mutates the shared
+arena undo stack.
 
 ## 4. Controller and database lock boundary
 
-Block build and block verification must retain the controller's exclusive lock:
+Block build and block verification retain the controller's exclusive lock:
 they mutate controller fields, the live database, and the arena undo stack.
-Admission does not take that lock once the state handle is installed.
+Admission's cheap checks use the installed state handle without that lock, but
+its speculative execution takes the controller write lock because it opens and
+undoes an arena session and executes actions.
 
 ```text
 Block build / verify                         Admission
 --------------------                         ---------
-Controller write lock                        no controller lock
-  mutate pending state                         clone Database handle
-  manage undo sessions                         read DB for preflight
+Controller write lock                        cheap copy checks (no lock)
+  mutate pending state                       controller write lock
+  manage undo sessions                         execute speculatively, undo
   execute actions                              insert into mempool
 ```
 
-The shared arena has its own mutex. Individual database calls from either path
-serialize on that mutex, so this design removes controller-lock queueing, not
-all state contention. The mutex protects memory safety; it does not make the
-series of reads in one admission atomic.
+The shared arena has its own mutex. Individual database calls serialize on that
+mutex, so the cheap checks avoid controller-lock queueing, not all state
+contention. The mutex protects memory safety; it does not make the series of
+reads in one admission atomic.
 
 ### Live-state semantics
 
-A preflight may observe mutations belonging to a speculative pending block. For
-example, it may see an account created in a pending block that is later
-rejected. In that case a transaction referring to that account can enter the
-mempool but later fail authoritative execution and be dropped. The converse is
-also possible: a preflight may reject a transaction based on a live state that
-subsequently changes.
+Speculative preflight runs under the controller lock against the preferred
+state, which may include an unaccepted pending block. For example, it may see an
+account created in a pending block that is later rejected. In that case a
+transaction referring to that account can be admitted and later fail
+authoritative execution; it stays pooled with `last_error` until expiry. The
+converse is also possible: a preflight may reject a transaction based on a live
+state that subsequently changes.
 
 This behavior is safe because admission is advisory. It must not be treated as
 an inclusion guarantee or as a transactionally coherent state read.
 
-During block production, action-execution failures are dropped from the local
-batch and execution continues with later transactions. If every transaction in
-a non-empty batch fails, the producer completes that wake-up with a valid empty
-block instead of returning a block-build error. A direct build against an
-already-empty pool remains gated; the timer only wakes block production when
-the pool contains transactions.
+During block production, action-execution failures are returned to the pool for
+a later block and execution continues with later transactions. If every
+transaction in a non-empty batch fails, the producer completes that wake-up
+with a valid empty block instead of returning a block-build error. A direct
+build against an already-empty pool remains gated; the timer only wakes block
+production when the pool contains transactions.
 
 Obtaining both concurrency and coherent reads requires a larger design:
 versioned database snapshots/MVCC, or a separate producer execution pipeline
@@ -240,10 +257,8 @@ signature recovery, database reads, and scheduling.
   can provide complete production lock attribution.
 - A longer release-build load test, with before/after baselines and multiple
   ingress nodes, is needed before making sustained-throughput claims.
-- The admission window check reads the consensus resource limits only. Once the
-  node-local subjective-billing ledger for failed transactions (#86) is shared
-  with `MempoolAdmissionState`, the check should deduct the payer's outstanding
-  subjective charge too, so a flooding account is refused before signature
-  recovery rather than at block build. There is deliberately no per-payer
-  pending bound: legitimate high-volume senders keep dozens of transactions in
-  flight, and a bill-aware window check makes such a bound redundant.
+- The admission window check deducts the payer's outstanding node-local
+  subjective bill (`#86`) before signature recovery, matching the budget
+  execution enforces. There is deliberately no per-payer pending bound:
+  legitimate high-volume senders keep dozens of transactions in flight, and the
+  bill-aware window check makes such a bound redundant.

@@ -71,9 +71,10 @@ impl Read for GossipType {
     }
 }
 
-/// A bounded batch of node-local execution failures. These are status hints,
-/// not block or consensus data. Receivers only apply them to transactions they
-/// already admitted and let an accepted inclusion override the hint.
+/// A bounded batch of node-local execution failures from older peers. These
+/// are advisory detail only: receivers may attach the hint to `last_error` on
+/// a transaction they already admitted, never change its reported status, and
+/// never relay the notice. They are not block or consensus data.
 pub const MAX_TRANSACTION_FAILURE_GOSSIP_IDS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Write, NumBytes)]
@@ -207,15 +208,6 @@ impl NetworkManager {
         gossipable: Gossipable,
     ) -> Result<(), ChainError> {
         Self::gossip_to(network, gossipable, 3, 0, 2).await
-    }
-
-    /// Broadcast status hints to validators and a sample of non-validator API
-    /// nodes so a node that never builds blocks can still answer status reads.
-    pub async fn gossip_transaction_failures(
-        network: &Arc<RwLock<Self>>,
-        gossipable: Gossipable,
-    ) -> Result<(), ChainError> {
-        Self::gossip_to(network, gossipable, 3, 3, 2).await
     }
 
     async fn gossip_to(

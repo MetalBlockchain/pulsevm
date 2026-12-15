@@ -1721,6 +1721,10 @@ impl Vm for VirtualMachine {
                 }
             }
         } else if gossipable.gossip_type == GossipType::TransactionExecutionFailures {
+            // Peer failure notices are advisory: they may annotate an admitted
+            // transaction's `last_error`, but never change its status and are
+            // never relayed (an unauthenticated peer must not decide what an
+            // exchange sees). Older peers may still send them.
             let notice = match gossipable.to_type::<chain::TransactionFailureNotice>() {
                 Err(error) => {
                     warn!("failed to parse transaction failure gossip: {error}");
@@ -1728,27 +1732,8 @@ impl Vm for VirtualMachine {
                 }
                 Ok(notice) => notice,
             };
-            let newly_failed = self
-                .rpc_service
+            self.rpc_service
                 .note_peer_transaction_failures(&notice.transaction_ids);
-            for ids in newly_failed.chunks(chain::MAX_TRANSACTION_FAILURE_GOSSIP_IDS) {
-                let relay = chain::TransactionFailureNotice {
-                    transaction_ids: ids.to_vec(),
-                };
-                match Gossipable::new(GossipType::TransactionExecutionFailures, relay) {
-                    Ok(message) => {
-                        if let Err(error) = chain::NetworkManager::gossip_transaction_failures(
-                            &self.network_manager,
-                            message,
-                        )
-                        .await
-                        {
-                            warn!("failed to relay transaction failure gossip: {error}");
-                        }
-                    }
-                    Err(error) => warn!("failed to encode transaction failure relay: {error}"),
-                }
-            }
         }
 
         Ok(Response::new(()))

@@ -240,7 +240,7 @@ import json
 import sys
 result = json.loads(sys.argv[1])
 if (result.get("submitted") != 200 or result.get("admitted") != 200
-        or result.get("included") != 200 or result.get("execution_failed") != 0
+        or result.get("included") != 200
         or result.get("expired") != 0):
     raise SystemExit(f"post-cut transfers: expected exactly 200 included, zero lost/failed; got {result}")
 PY
@@ -370,7 +370,7 @@ doc = {"transfers": transfers, "cpu_limit_zero_errors": 0, "tx_cpu_cap": cap,
        "included_after_seconds": included_after,
        "submitted": ledger.get("submitted"),
        "admitted": ledger.get("admitted"),
-       "execution_failed": ledger.get("execution_failed"),
+       "execution_failed": ledger.get("execution_failed", 0),
        "expired": ledger.get("expired"),
        "payer_cpu_limit": account["cpu_limit"]}
 pathlib.Path(output).write_text(json.dumps(doc, indent=2) + "\n")
@@ -465,9 +465,9 @@ def wait_included(txid, label, timeout=60):
         state = body.get("status") if status == 200 else None
         if state == "included":
             return body
-        if state in ("execution_failed", "expired"):
+        if state == "expired":
             raise SystemExit(f"post-cut transfers C07: {label} transaction "
-                             f"{txid} ended {state}: {body.get('error')}")
+                             f"{txid} ended {state}: {body.get('last_error')}")
         time.sleep(1)
     raise SystemExit(f"post-cut transfers C07: {label} transaction {txid} "
                      "did not become included")

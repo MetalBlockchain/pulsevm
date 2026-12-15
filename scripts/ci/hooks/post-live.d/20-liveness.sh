@@ -3,16 +3,17 @@
 # post-cut batch (admitted == executed, 0 left unknown), B18
 # protocol_version == 3, and head advancing >= 1 block per 10 s while the
 # batch runs. Under LIVENESS_CASE (set by postcut-liveness.yml):
-#   normal         B02: >= 3 min observation, head-rate, protocol, and
-#                  producer schedule transition (bounded wait for the real
-#                  election cadence rather than assuming it fits in 3 min);
+#   normal         B02: >= 3 min observation, head-rate, protocol, and a real
+#                  post-cut producer schedule transition to the small
+#                  21-member committee (eosio + 20 fixture producers);
 #                  B18 max_cpu_usage_ms=1 cap enforced as points;
 #                  C13 claimrewards/voterclaim to two DIFFERENT nodes
 #                  (PULSEVM_V1_URLS; POSTCUT_ALLOW_SINGLE_NODE=1 is the
 #                  recorded local opt-out, never a silent pass);
 #                  C21 msig across the cut; A14 frozen msig point totals.
-#   election-halt  B03: unregprod the roster producer, wait past the next
-#                  election boundary; exit 42 when the halt reproduces.
+#   election-halt  B03: elect the small 21-member committee, then unregprod
+#                  every member; the chain must keep producing after a real
+#                  schedule-version advance. Exit 42 when the halt reproduces.
 # Scenarios that need the real eosio.system/eosio.msig wasm detect it two
 # ways: get_code code_hash against sha256 of the pinned fixture wasm in
 # docker/handover/fixtures/xpr/system, or against the hash PKG-1 recorded
@@ -329,41 +330,34 @@ def wait_included(txid, label, timeout=60):
     while time.monotonic() < deadline:
         status, body = post("/v1/chain/get_transaction_status", {"id": txid})
         state = body.get("status") if status == 200 else None
-        if state in ("included", "execution_failed", "expired"):
+        if state in ("included", "expired"):
             write_evidence(f"c21-{label}.json", {
                 "txid": txid, "http_status": status, "status": state,
-                "block_num": body.get("block_num"), "error": body.get("error")})
+                "block_num": body.get("block_num"),
+                "last_error": body.get("last_error")})
         if state == "included":
             return
-        if state in ("execution_failed", "expired"):
+        if state == "expired":
             fail(f"C21: {label} transaction {txid} ended {state}: "
-                 f"{body.get('error') or 'no transaction error detail'}")
+                 f"{body.get('last_error') or 'no transaction error detail'}")
         time.sleep(1)
     fail(f"C21: {label} transaction {txid} did not become included")
 
 def write_evidence(suffix, doc):
     pathlib.Path(f"{evidence}.{suffix}").write_text(json.dumps(doc, indent=2) + "\n")
 
-def execution_error(txid):
-    """The executing node's own assert text for a failed transaction.
-
-    The status store and gossip only carry "a peer reported that transaction
-    execution failed", so a blocked gate has to quote the contract instead of
-    accepting any failure. Node logs live under PULSEVM_NETDIR (exported by
-    run-handover); the executor logs "failed to execute, dropping: <error>"."""
-    netdir = os.environ.get("PULSEVM_NETDIR", "")
-    if not netdir:
+def push_error_detail(body):
+    """The contract/execution message in a refused push response."""
+    error = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(error, dict):
         return ""
-    marker = "failed to execute, dropping: "
-    for path in sorted(pathlib.Path(netdir).glob("node*/logs/*.log")):
-        try:
-            text = path.read_text(errors="replace")
-        except OSError:
-            continue
-        for line in text.splitlines():
-            if txid in line and marker in line:
-                return line.split(marker, 1)[1].strip()
-    return ""
+    details = error.get("details")
+    parts = []
+    if isinstance(details, list):
+        for item in details:
+            if isinstance(item, dict) and isinstance(item.get("message"), str):
+                parts.append(item["message"])
+    return " ".join(parts) or str(error.get("what") or "")
 
 def run_judge(fn, doc, label):
     try:
@@ -433,7 +427,42 @@ def producer_keys():
             keys[fields[1]] = fields[2]
     return keys
 
+def small_committee():
+    """The small-shape elected set: eosio plus 20 fixture producers.
+
+    All successor nodes still sign as eosio, and the 21 names come from the
+    fixture producer roster rather than a literal. Sorted because voteprodsys
+    requires a unique sorted list; eosio is kept as the common signing
+    identity."""
+    keys = sorted(producer_keys())
+    if "eosio" in keys:
+        keys.remove("eosio")
+    if len(keys) < 20:
+        fail(f"small committee needs eosio plus 20 fixture producers, found {len(keys)}")
+    return sorted(["eosio"] + keys[:20])
+
+def push_voteprodsys(actor, signer, members, label):
+    vote_data = (struct.pack("<Q", name(actor)) + struct.pack("<Q", 0)
+                 + varuint(len(members))
+                 + b"".join(struct.pack("<Q", name(m)) for m in members))
+    status, body, txid, _exp = push("eosio", "voteprodsys", actor, vote_data, signer)
+    if status != 200:
+        fail(f"{label}: voteprodsys returned HTTP {status}: {body}")
+    wait_included(txid, label)
+    return txid
+
+def wait_schedule_after(version, timeout_secs, label):
+    deadline = time.monotonic() + timeout_secs
+    while time.monotonic() < deadline:
+        head = int(info()["head_block_num"])
+        current = schedule_version(head)
+        if current is not None and current > version:
+            return current, head
+        time.sleep(5)
+    fail(f"{label}: schedule did not advance past version {version} within {timeout_secs}s")
+
 elected = assembly()
+b02_initial_version = None
 
 # With an assembled committee the successor inherits the elected schedule,
 # so a post-cut election has to be triggered to be observed: swap one member
@@ -442,36 +471,45 @@ elected = assembly()
 if elected and case_name == "normal":
     members = list(elected.get("producers") or [])
     keys = producer_keys()
-    outsiders = sorted((set(keys) | {"eosio"}) - set(members))
-    droppable = [m for m in members if m != "eosio"]
     staker_key = keys.get("bpb")
-    if not outsiders or not staker_key:
-        fail("B02: assembled committee cannot be re-elected: "
-             f"members={members!r} outsiders={outsiders!r}")
-    # voteprodsys requires a unique, sorted member list. A one-member
-    # committee grows by the outsider; a larger one swaps a member out.
-    added = outsiders[0]
-    if droppable:
-        dropped = droppable[-1]
-        wanted = sorted([m for m in members if m != dropped] + [added])
-        change = f"{dropped} out, {added} in"
+    if not staker_key:
+        fail("B02: fixture producer bpb has no signing key")
+    if members == ["eosio"]:
+        # Small-shape fixture: elect eosio plus 20 fixture producers from the
+        # source roster. The source chain keeps one signing producer so its
+        # LIB and snapshot do not stall; the successor accepts the 21-member
+        # schedule because every node signs as eosio, and this is a real
+        # post-cut election (schedule version advances).
+        wanted = small_committee()
+        change = "eosio plus 20 fixture producers in"
     else:
-        wanted = sorted(members + [added])
-        change = f"{added} in"
-    vote_data = (struct.pack("<Q", name("bpb")) + struct.pack("<Q", 0)
-                 + varuint(len(wanted))
-                 + b"".join(struct.pack("<Q", name(m)) for m in wanted))
-    status, _vb, vote_txid, _ve = push("eosio", "voteprodsys", "bpb", vote_data, staker_key)
-    if status != 200:
-        fail(f"B02: post-cut voteprodsys returned HTTP {status}")
-    wait_included(vote_txid, "B02 post-cut vote")
+        outsiders = sorted((set(keys) | {"eosio"}) - set(members))
+        droppable = [m for m in members if m != "eosio"]
+        if not outsiders:
+            fail("B02: assembled committee cannot be re-elected: "
+                 f"members={members!r} outsiders={outsiders!r}")
+        # voteprodsys requires a unique, sorted member list. Swap one member
+        # for an outsider so the schedule version advances.
+        added = outsiders[0]
+        if droppable:
+            dropped = droppable[-1]
+            wanted = sorted([m for m in members if m != dropped] + [added])
+            change = f"{dropped} out, {added} in"
+        else:
+            wanted = sorted(members + [added])
+            change = f"{added} in"
+    b02_initial_version = schedule_version(int(info()["head_block_num"]))
+    push_voteprodsys("bpb", staker_key, wanted, "B02 post-cut vote")
     print(f"post-cut liveness: B02 post-cut vote included ({change}); "
           "waiting for the schedule to re-evaluate")
 
 # Always-on sample: B18 protocol version + head rate over 20 s.
 start = info()
 start_head, start_time = int(start["head_block_num"]), time.monotonic()
-versions = [v for v in [schedule_version(start_head)] if v is not None]
+if elected and case_name == "normal" and b02_initial_version is not None:
+    versions = [b02_initial_version]
+else:
+    versions = [v for v in [schedule_version(start_head)] if v is not None]
 minimum_observe = 20 if case_name != "normal" else 180
 max_observe = minimum_observe if case_name != "normal" else int(
     os.environ.get("POSTCUT_ELECTION_TIMEOUT_SECS", "300"))
@@ -495,31 +533,24 @@ while time.monotonic() - start_time < max_observe:
                 new_producers_seen = True
         scanned_to = head_now
     elapsed_now = time.monotonic() - start_time
-    schedule_advanced = (len(versions) > 1 and max(versions) > min(versions)) or new_producers_seen
+    schedule_advanced = len(versions) > 1 and max(versions) > min(versions)
     if elapsed_now >= minimum_observe and (case_name != "normal" or schedule_advanced):
         break
 end = info()
 elapsed = max(1, int(time.monotonic() - start_time))
-# The pinned XPR system contract does not propose a new schedule for this
-# fixture's votes: the Leap source chain is still schedule version 0 with one
-# producer after the fixture registers 21 producers and casts real
-# voteproducer ballots, and the imported successor inherits exactly that
-# state. An election that never happens is therefore blocked on the fixture,
-# not on the cut: record it, warn on the check, and still enforce the
-# head-rate and protocol rules that this chain can prove.
-if case_name == "normal" and not schedule_advanced and elected is None:
-    print("::warning title=B02 blocked::no producer schedule transition within "
-          f"{elapsed}s after the cut; the pinned XPR system contract did not "
-          "propose a schedule for this fixture's votes (source schedule at H "
-          "is version 0 with one producer)")
+# B02 is a hard gate: the source fixture must have elected the assembly
+# committee so the post-cut vote can advance the schedule. Missing assembly
+# evidence or a schedule stuck at version 0 fails rather than warning.
+if case_name == "normal" and elected is None:
+    fail("B02: assembly.json is missing; the fixture did not elect a producer "
+         "committee before the cut")
 doc = {"observed_seconds": elapsed,
        "blocks_observed": int(end["head_block_num"]) - start_head,
        "protocol_version": end.get("protocol_version"),
        "schedule_versions": versions,
        "new_producers_seen": new_producers_seen,
        "election_observed": schedule_advanced,
-       "require_schedule_advance": case_name == "normal"
-                                   and (schedule_advanced or elected is not None)}
+       "require_schedule_advance": case_name == "normal"}
 write_evidence("liveness.json", doc)
 run_judge(judge_liveness, doc, "B18+B02 head-rate/protocol" if case_name != "normal"
           else "B02 normal 3-minute liveness")
@@ -557,14 +588,14 @@ if case_name == "normal":
         run_judge(judge_b18_cap, b18_doc, "B18 max_cpu_usage_ms=1 cap in points")
 
 # C13: claimrewards + voterclaim right after LIVE, pushed to two DIFFERENT
-# nodes (PULSEVM_V1_URLS), must each reach a terminal status within 60 s
-# (30 s expiration + the ledger's 30 s bound). Fewer than two distinct
-# nodes fails unless POSTCUT_ALLOW_SINGLE_NODE=1 was recorded.
+# nodes (PULSEVM_V1_URLS). The pinned XPR system contract rejects both on this
+# fixture state, and speculative push preflight returns that exact contract
+# reason in the push response. Fewer than two distinct nodes fails unless
+# POSTCUT_ALLOW_SINGLE_NODE=1 was recorded.
 if case_name == "normal":
     if not real_system:
         blocked("C13 claimrewards/voterclaim")
     else:
-        rows = []
         nodes_used = []
         vtra_key = fixture_key("voter", "vtra")
         if not vtra_key:
@@ -572,46 +603,6 @@ if case_name == "normal":
         # First action to the first node, second to a different node when
         # the harness discovered one; judge_c13_nodes decides pass/fail.
         second_node = next((n for n in v1_nodes if n != base), base)
-        for node, action, actor, signer in (
-                (base, "claimrewards", "eosio", eosio_key),
-                (second_node, "voterclaim", "vtra", vtra_key)):
-            status, _body, txid, expiration = push(
-                "eosio", action, actor, struct.pack("<Q", name(actor)), signer,
-                expiry_secs=30, node=node)
-            nodes_used.append(node)
-            rows.append({"txid": txid, "http_status": status,
-                         "expiration_ms": expiration * 1000,
-                         "status": "unknown" if status == 200 else "rejected"})
-        c13_nodes_doc = {"nodes_used": nodes_used,
-                         "allow_single_node": allow_single_node}
-        write_evidence("c13-nodes.json", c13_nodes_doc)
-        run_judge(judge_c13_nodes, c13_nodes_doc,
-                  "C13 two distinct nodes (POSTCUT_ALLOW_SINGLE_NODE=1 recorded)"
-                  if allow_single_node and len(set(nodes_used)) < 2
-                  else "C13 two distinct nodes")
-        c13_ledger = f"{evidence}.c13.json"
-        pathlib.Path(c13_ledger).write_text(json.dumps(rows, indent=2) + "\n")
-        ledger_bin = pathlib.Path(judge).parents[1] / "ledger-crosscheck.py"
-        result = subprocess.run(
-            [sys.executable, "-I", str(ledger_bin), "--url", base,
-             "--input", c13_ledger, "--output", f"{evidence}.c13-terminal.json",
-             "--timeout-seconds", "15"],
-            capture_output=True, text=True)
-        print(result.stdout.strip())
-        if result.returncode != 0:
-            fail(f"C13: {result.stderr.strip()}")
-        # Both probes are real system-contract actions, and the pinned XPR
-        # contract rejects them on this fixture state: claimrewards says
-        # "cannot claim rewards until the chain is activated (at least 15% of
-        # all tokens participate in voting)" and voterclaim says "Voter not
-        # found." (no voter-reward row is funded). Neither is a post-cut
-        # regression, so record a blocked verdict with the contract's own
-        # reason instead of failing the leg; a lost or expired transaction,
-        # or either action rejected before execution, still fails here.
-        terminal = json.loads(pathlib.Path(f"{evidence}.c13-terminal.json").read_text())
-        statuses = {str(row.get("status")) for row in terminal}
-        if statuses - {"included", "execution_failed"}:
-            fail(f"C13: transactions ended without a terminal status: {terminal}")
         # Only these two exact contract rejections are the fixture's;
         # anything else is a real failure. Paul, 2026-12-13: the assembly
         # threshold is a fixed 150,000,000 XPR of NET+CPU stake counted
@@ -630,22 +621,40 @@ if case_name == "normal":
             "voterclaim": ("Voter not found.",),
         }
         blocked_c13 = {}
-        for row in terminal:
-            if row.get("status") != "execution_failed":
+        for node, action, actor, signer in (
+                (base, "claimrewards", "eosio", eosio_key),
+                (second_node, "voterclaim", "vtra", vtra_key)):
+            status, body, txid, _expiration = push(
+                "eosio", action, actor, struct.pack("<Q", name(actor)), signer,
+                expiry_secs=30, node=node)
+            nodes_used.append(node)
+            if status == 200:
+                # The contract accepted it on this state: require inclusion to
+                # remain a real probe rather than silently dropping the check.
+                wait_included(txid, f"C13 {action}")
                 continue
-            txid = str(row.get("txid"))
-            action = "claimrewards" if txid == str(rows[0]["txid"]) else "voterclaim"
-            error = execution_error(txid)
-            if not any(reason in error for reason in expected_rejections[action]):
-                fail(f"C13: {action} failed for an unexpected reason: "
-                     f"{error or 'no executing-node error found for ' + txid}")
-            blocked_c13[action] = error
+            error = body.get("error") if isinstance(body, dict) else None
+            detail = push_error_detail(body)
+            if status != 500 or not isinstance(error, dict) or error.get("name") != "transaction_exception":
+                fail(f"C13: {action} push at {node} did not answer 500 "
+                     f"transaction_exception: HTTP {status} {body}")
+            if not any(reason in detail for reason in expected_rejections[action]):
+                fail(f"C13: {action} refused for an unexpected reason: "
+                     f"{detail or 'no push error detail'}")
+            blocked_c13[action] = detail
+        c13_nodes_doc = {"nodes_used": nodes_used,
+                         "allow_single_node": allow_single_node}
+        write_evidence("c13-nodes.json", c13_nodes_doc)
+        run_judge(judge_c13_nodes, c13_nodes_doc,
+                  "C13 two distinct nodes (POSTCUT_ALLOW_SINGLE_NODE=1 recorded)"
+                  if allow_single_node and len(set(nodes_used)) < 2
+                  else "C13 two distinct nodes")
         if blocked_c13:
             write_evidence("c13-blocked.json", blocked_c13)
             print("::warning title=C13 blocked::the pinned XPR system contract "
                   f"rejected the probes with its own messages: {blocked_c13}")
         else:
-            print("post-cut liveness: C13 claimrewards/voterclaim terminal within 60 s")
+            print("post-cut liveness: C13 claimrewards/voterclaim included")
 
 # C21 + A14: msig across the cut and the frozen propose point totals.
 if case_name == "normal":
@@ -802,12 +811,28 @@ if case_name == "election-halt":
     before_unreg = info()
     initial_version = schedule_version(int(before_unreg["head_block_num"]))
     if elected:
-        # Every member of the assembled committee goes: the contract refuses
-        # to propose a smaller schedule (top_producers < the current size), so
-        # what B03 observes here is that the chain keeps producing instead of
-        # halting on an election that would remove every validator.
+        # Small-shape fixture: elect the eosio-plus-20 committee post-cut so
+        # B03 observes a real schedule transition (version 0 -> 1), then
+        # unregister every member of that committee. The contract refuses to
+        # propose a smaller schedule, so the active schedule remains and the
+        # chain must keep producing instead of halting. Both evidence facts
+        # (a real election and continued production) are required.
+        members = small_committee()
         keys = producer_keys()
-        for member in elected.get("producers") or []:
+        staker_key = keys.get("bpb")
+        if not staker_key:
+            fail("B03: fixture producer bpb has no signing key")
+        push_voteprodsys("bpb", staker_key, members, "B03 pre-removal election")
+        timeout_secs = int(os.environ.get("POSTCUT_ELECTION_TIMEOUT_SECS", "300"))
+        if not 60 <= timeout_secs <= 7200:
+            fail("POSTCUT_ELECTION_TIMEOUT_SECS must be in 60..7200")
+        if initial_version is None:
+            fail("B03: could not read initial producer schedule version")
+        elected_version, elected_head = wait_schedule_after(
+            initial_version, timeout_secs, "B03 pre-removal election")
+        print(f"post-cut liveness: B03 pre-removal election advanced schedule "
+              f"to version {elected_version} at head {elected_head}")
+        for member in members:
             signer = eosio_key if member == "eosio" else keys.get(member)
             if not signer:
                 fail(f"B03: no signing key for committee member {member!r}")
@@ -817,22 +842,27 @@ if case_name == "election-halt":
                 fail(f"B03: unregprod {member} returned HTTP {status}")
             wait_included(txid, f"B03 unregprod {member}")
         print(f"post-cut liveness: B03 unregprod included for "
-              f"{len(elected.get('producers') or [])} committee members; "
-              "requiring the chain to keep producing")
+              f"{len(members)} committee members; requiring the chain to keep producing")
+        boundary_head = int(info()["head_block_num"])
         observe_secs = 120
         observe_start = time.monotonic()
         while time.monotonic() - observe_start < observe_secs:
             time.sleep(min(10, max(0, observe_secs - (time.monotonic() - observe_start))))
         after = int(info()["head_block_num"])
-        blocks = after - int(before_unreg["head_block_num"])
+        blocks = after - boundary_head
+        schedule_after = schedule_version(after)
+        versions = [initial_version]
+        if elected_version is not None and elected_version != versions[-1]:
+            versions.append(elected_version)
+        if schedule_after is not None and schedule_after != versions[-1]:
+            versions.append(schedule_after)
         election = {"blocks_in_2min_after_boundary": blocks,
-                    "schedule_versions": [v for v in [initial_version,
-                                                      schedule_version(after)]
-                                          if v is not None],
-                    "warn_refused_promotion": True,
+                    "schedule_versions": versions,
+                    "warn_refused_promotion": schedule_after == elected_version,
                     "still_producing": blocks > 0,
-                    "schedule_transition_observed": False,
-                    "committee_removed": len(elected.get("producers") or [])}
+                    "schedule_transition_observed": elected_version != initial_version,
+                    "committee_removed": len(members),
+                    "wait_timeout_seconds": timeout_secs}
         write_evidence("election.json", election)
         if blocks < max(1, observe_secs // 10):
             fail(f"B03: the chain halted after every committee member was "

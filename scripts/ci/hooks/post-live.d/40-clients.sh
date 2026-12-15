@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Client, API and poller parity at LIVE (PKG-4): WharfKit reads, the
 # client-matrix live reads, get_required_keys at LIVE (C22 first half), the
-# push-side matrix captures judged by client-matrix --responses: all validators
-# report execution_failed, and at least one validator's API returns the exact
-# #75 reason. Then the B01
+# push-side matrix captures judged by client-matrix --responses: every
+# endpoint refuses each invalid push at submission with the exact #75 reason.
+# Then the B01
 # chain-id pair (signed with the source chain id refused, signed with the
 # get_info id included), and the C19 exchange poller over fresh deposits.
 # Push captures and the poller need the real eosio.token, so they run only
@@ -25,7 +25,7 @@ if [[ "${1:-}" == --self-test ]]; then
     node "$clients/required-keys.mjs" --self-test
     node "$clients/idle-expiry.mjs" --self-test
     tmp="$(mktemp -d)"
-    python3 -I -c 'import json,sys; json.dump({"overdraft":{"status":200,"body":{"status":"execution_failed","error":"a peer reported that transaction execution failed"},"node_statuses":{"node1":"execution_failed"},"node_errors":{"node1":"apply error: eosio assert failed: overdrawn balance"}}}, open(sys.argv[1],"w"))' "$tmp/responses.json"
+    python3 -I -c 'import json,sys; msg="transaction error: apply error: eosio assert failed: overdrawn balance"; body={"code":500,"message":"Internal Service Error","error":{"code":3040000,"name":"transaction_exception","what":"Transaction exception","details":[{"message":msg}]}}; json.dump({"overdraft":{"nodes":{"node1":{"http_status":500,"body":body}}}}, open(sys.argv[1],"w"))' "$tmp/responses.json"
     node "$clients/client-matrix.mjs" --responses "$tmp/responses.json"
     rm -rf "$tmp"
     echo "post-live clients: self-test ok (judges go red on regressions; live legs need the network)"
@@ -98,8 +98,6 @@ import urllib.request
 
 (url, expected_chain, probe, key_path, evidence, fixture, fixture_dir,
  leap_v1, leap_v2, cut_h, v1_urls_raw) = sys.argv[1:12]
-sys.path.insert(0, str(pathlib.Path(sys.argv[12]) / "scripts/ci/lib"))
-from post_cut_judge import judge_execution_failed_poll
 
 base = url.rstrip("/")
 status_roots = [root.rstrip("/") for root in v1_urls_raw.split() if root.strip()]
@@ -176,11 +174,49 @@ def push_params(params):
         "packed_context_free_data": params["packed_context_free_data"],
         "packed_trx": params["packed_trx"]})
 
-def push_raw(code, action, actor, data, chain_id=None):
-    params, txid = probe_tx(
+def raw_params(code, action, actor, data, chain_id=None):
+    return probe_tx(
         ["raw", code, action, actor, data.hex()], (chain_id or expected_chain).lower())
+
+def push_raw(code, action, actor, data, chain_id=None):
+    params, txid = raw_params(code, action, actor, data, chain_id=chain_id)
     status, body = push_params(params)
     return status, body, txid
+
+def push_params_at(root, params):
+    return post("/v1/chain/push_transaction", {
+        "signatures": params["signatures"], "compression": "none",
+        "packed_context_free_data": params["packed_context_free_data"],
+        "packed_trx": params["packed_trx"]}, root=root)
+
+def push_error_detail(body):
+    error = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(error, dict):
+        return ""
+    details = error.get("details")
+    parts = []
+    if isinstance(details, list):
+        for item in details:
+            if isinstance(item, dict) and isinstance(item.get("message"), str):
+                parts.append(item["message"])
+    return " ".join(parts) or str(error.get("what") or "")
+
+def refuse_everywhere(params, label, required_error):
+    nodes = {}
+    for root in status_roots:
+        status, body = push_params_at(root, params)
+        nodes[root] = {"http_status": status, "body": body}
+        if status == 200:
+            fail(f"{label}: push was admitted at {root} instead of refused")
+        error = body.get("error") if isinstance(body, dict) else None
+        if status != 500 or not isinstance(error, dict) or error.get("name") != "transaction_exception":
+            fail(f"{label}: push at {root} did not answer 500 transaction_exception: "
+                 f"HTTP {status} {body}")
+        detail = push_error_detail(body)
+        if required_error not in detail:
+            fail(f"{label}: push at {root} lacks the exact message {required_error!r}: "
+                 f"{detail[:400]}")
+    return {"nodes": nodes}
 
 def wait_included(txid, label):
     deadline = time.monotonic() + 60
@@ -189,61 +225,11 @@ def wait_included(txid, label):
         state = body.get("status") if status == 200 else None
         if state == "included":
             return
-        if state in ("expired", "execution_failed"):
-            detail = body.get("error") or json.dumps(body, sort_keys=True)
+        if state == "expired":
+            detail = body.get("last_error") or json.dumps(body, sort_keys=True)
             fail(f"{label}: transaction {txid} ended {state}: {detail}")
         time.sleep(1)
     fail(f"{label}: transaction {txid} never read included")
-
-def wait_execution_failed(txid, label, required_error=None):
-    deadline = time.monotonic() + 90
-    last_states = {}
-    last_errors = {}
-    while time.monotonic() < deadline:
-        failures = {}
-        for root in status_roots:
-            http_status, body = post("/v1/chain/get_transaction_status", {"id": txid},
-                                     root=root, timeout=3)
-            state = body.get("status") if http_status == 200 else None
-            last_states[root] = state or f"http_{http_status}"
-            if state == "execution_failed":
-                failures[root] = body
-                last_errors[root] = str(body.get("error") or "")
-        verdict, detail = judge_execution_failed_poll(last_states, status_roots)
-        if verdict == "fail":
-            fail(f"{label}: incompatible final status for transaction {txid}: {detail}; "
-                 f"last statuses: {last_states}")
-        if verdict == "pass":
-            if required_error is None or any(required_error in error for error in last_errors.values()):
-                return 200, failures, dict(last_states)
-        time.sleep(1)
-    if required_error and all(state == "execution_failed" for state in last_states.values()):
-        fail(f"{label}: every PulseVM endpoint reported execution_failed, but none exposed "
-             f"the required error {required_error!r}; last errors: {last_errors}")
-    fail(f"{label}: transaction {txid} did not reach execution_failed on every "
-         f"PulseVM endpoint ({len(status_roots)} required); last statuses: {last_states}")
-
-def source_execution_error(txid):
-    # Keep the originating transaction error as diagnostic evidence if peer
-    # status gossip caused every API endpoint to expose only a generic reason.
-    work_dir = pathlib.Path(os.environ["HANDOVER_WORK_DIR"])
-    needle = f"transaction {txid} failed to execute, dropping:"
-    for log_path in sorted(work_dir.glob("node-restart-*.log")):
-        try:
-            with log_path.open(errors="replace") as log:
-                for line in log:
-                    if needle in line:
-                        detail = line.split(needle, 1)[1].strip()
-                        return detail[:1024], log_path.name
-        except OSError:
-            continue
-    fail(f"transaction {txid}: validator logs contain no local execution-failure detail")
-
-def failure_response(status, bodies, node_statuses):
-    errors = {root: str(body.get("error") or "") for root, body in bodies.items()}
-    selected = next(iter(bodies.values()), {})
-    return {"status": status, "body": selected, "node_statuses": node_statuses,
-            "node_errors": errors}
 
 def write_evidence(suffix, doc):
     pathlib.Path(f"{evidence}.{suffix}").write_text(json.dumps(doc, indent=2) + "\n")
@@ -304,37 +290,21 @@ if is_fixture:
     balance_units, symbol = token_symbol()
     responses = {}
 
-    status, body, txid = push_raw("eosio.token", "transfer", "eosio",
+    params, _txid = raw_params("eosio.token", "transfer", "eosio",
         transfer_data("eosio", "vtra", balance_units + 1, symbol, b"overdraft"))
-    if status != 200:
-        fail(f"overdraft: push admission returned HTTP {status}: {body}")
-    terminal_status, terminal_bodies, node_statuses = wait_execution_failed(
-        txid, "overdraft", "overdrawn balance")
-    responses["overdraft"] = failure_response(terminal_status, terminal_bodies, node_statuses)
+    responses["overdraft"] = refuse_everywhere(params, "overdraft", "overdrawn balance")
 
-    status, body, txid = push_raw("eosio", "linkauth", "eosio",
+    params, _txid = raw_params("eosio", "linkauth", "eosio",
         struct.pack("<QQQQ", name("eosio"), name("eosio.token"),
                     name("transfer"), name("nosuchperm")))
-    if status != 200:
-        fail(f"linkauth missing permission: push admission returned HTTP {status}: {body}")
-    terminal_status, terminal_bodies, node_statuses = wait_execution_failed(
-        txid, "linkauth missing permission", "failed to retrieve permission:")
-    source_error, source_log = source_execution_error(txid)
-    responses["linkauth_missing_permission"] = {**failure_response(terminal_status, terminal_bodies, node_statuses),
-                                                 "source_error_evidence": source_error,
-                                                 "source_error_log": source_log}
+    responses["linkauth_missing_permission"] = refuse_everywhere(
+        params, "linkauth missing permission", "failed to retrieve permission: nosuchperm")
 
-    status, body, txid = push_raw("eosio", "linkauth", "eosio",
+    params, _txid = raw_params("eosio", "linkauth", "eosio",
         struct.pack("<QQQQ", name("eosio"), name("nosuchcode"),
                     name("transfer"), name("active")))
-    if status != 200:
-        fail(f"linkauth missing code: push admission returned HTTP {status}: {body}")
-    terminal_status, terminal_bodies, node_statuses = wait_execution_failed(
-        txid, "linkauth missing code", "failed to retrieve code for account:")
-    source_error, source_log = source_execution_error(txid)
-    responses["linkauth_missing_code"] = {**failure_response(terminal_status, terminal_bodies, node_statuses),
-                                            "source_error_evidence": source_error,
-                                            "source_error_log": source_log}
+    responses["linkauth_missing_code"] = refuse_everywhere(
+        params, "linkauth missing code", "failed to retrieve code for account: nosuchcode")
 
     # deleteauth of a linked permission: make eosio@spending, link it, then
     # capture the refusal; unlink + delete afterwards (best effort, logged).
@@ -352,13 +322,10 @@ if is_fixture:
     if status != 200:
         fail(f"deleteauth setup: linkauth eosio@spending returned HTTP {status}")
     wait_included(txid, "deleteauth setup linkauth")
-    status, body, txid = push_raw("eosio", "deleteauth", "eosio",
+    params, _txid = raw_params("eosio", "deleteauth", "eosio",
         struct.pack("<QQ", name("eosio"), name("spending")))
-    if status != 200:
-        fail(f"deleteauth linked: push admission returned HTTP {status}: {body}")
-    terminal_status, terminal_bodies, node_statuses = wait_execution_failed(
-        txid, "deleteauth linked", "cannot delete a linked authority; unlink it first.")
-    responses["deleteauth_linked"] = failure_response(terminal_status, terminal_bodies, node_statuses)
+    responses["deleteauth_linked"] = refuse_everywhere(
+        params, "deleteauth linked", "cannot delete a linked authority; unlink it first.")
     for action, data in (
         ("unlinkauth", struct.pack("<QQQ", name("eosio"), name("eosio.token"), name("transfer"))),
         ("deleteauth", struct.pack("<QQ", name("eosio"), name("spending"))),
@@ -368,7 +335,7 @@ if is_fixture:
             print(f"post-live clients: WARNING deleteauth cleanup {action} "
                   f"returned HTTP {cstatus}; eosio@spending may remain")
     write_evidence("responses.json", responses)
-    print("post-live clients: captured overdraft/linkauth/deleteauth terminal execution results")
+    print("post-live clients: captured overdraft/linkauth/deleteauth push refusals")
 else:
     print("post-live clients: SKIP push captures (requires HANDOVER_FIXTURE=xpr)")
 
@@ -454,7 +421,7 @@ else:
 PYEOF
 
 if [[ "${HANDOVER_FIXTURE:-}" == xpr ]]; then
-    echo "post-live clients: judging terminal push outcomes (exact #75 messages, overdrawn balance)"
+    echo "post-live clients: judging push refusals (exact #75 messages, overdrawn balance)"
     node "$clients_dir/client-matrix.mjs" --responses "$evidence.responses.json"
 
     echo "post-live clients: C19 exchange poller (no restart leg here; see header)"

@@ -151,10 +151,6 @@ async fn admitted_or_included_status(
             TransactionStatus::Admitted | TransactionStatus::Included => {
                 return Ok(response.status);
             }
-            TransactionStatus::ExecutionFailed => bail!(
-                "transaction {tx_id} failed during block execution: {}",
-                response.error.unwrap_or_else(|| "no error detail".into())
-            ),
             // An admitted transaction the pool dropped at expiry: the soak must
             // not wait out the deadline on something that can no longer land.
             TransactionStatus::Expired => {
@@ -306,10 +302,6 @@ async fn main() -> Result<()> {
                 let status = client.get_transaction_status(&tx_id).await?;
                 match status.status {
                     TransactionStatus::Included if status.block_num.is_some() => return Ok(()),
-                    TransactionStatus::ExecutionFailed => bail!(
-                        "transaction {tx_id} finished with execution failure: {}",
-                        status.error.unwrap_or_else(|| "no error detail".into())
-                    ),
                     TransactionStatus::Expired => bail!(
                         "transaction {tx_id} expired in the mempool before it was included"
                     ),

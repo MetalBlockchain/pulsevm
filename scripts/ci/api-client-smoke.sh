@@ -56,7 +56,7 @@ wait_included() { # $1=label $2=txid
     while ((SECONDS < stop)); do
         st="$(post /v1/chain/get_transaction_status "{\"id\":\"$2\"}" | jget status || true)"
         [[ "$st" == "included" ]] && { ok "$1: get_transaction_status included"; return 0; }
-        [[ "$st" == "execution_failed" || "$st" == "expired" ]] && break
+        [[ "$st" == "expired" ]] && break
         sleep 1
     done
     fail "$1: get_transaction_status is '$st' (want included)"

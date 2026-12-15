@@ -659,6 +659,9 @@ enum TransactionResourceMode {
     /// Locally produced/admitted transaction: measure resources and retain the
     /// node-local wall-clock watchdog.
     Measure,
+    /// Speculative execution at push: measure exactly as block production
+    /// would, but do not retain a subjective bill or any state when it fails.
+    Preflight,
     /// First-time block validation: deterministically measure resources without
     /// a subjective wall-clock rejection, then compare with the block receipt.
     ValidateReceipt { cpu_us: u32, net_words: u32 },
@@ -3343,33 +3346,36 @@ impl Controller {
                         error: e.to_string(),
                     });
                     warn!(
-                        "transaction {} failed to execute, dropping: {}",
+                        "transaction {} failed to execute, keeping pooled: {}",
                         transaction.id(),
                         e
                     );
 
                     db.arena_undo(); // a failed tx leaves no trace
+                    // A transaction that passed push preflight but fails later
+                    // stays pooled until its expiry, so an order-dependent
+                    // transaction can succeed once its predecessor lands and
+                    // the reported status remains admitted with a reason.
+                    deferred.push(transaction);
                 }
             }
         }
 
         // Return deferred transactions to the mempool for a later block.
-        let had_deferred_transactions = !deferred.is_empty();
         for tx in deferred {
             mempool.add_transaction(tx);
         }
 
-        let rejected_batch_without_deferred =
-            rejected_input_transaction && !had_deferred_transactions;
+        let rejected_batch_without_deferred = rejected_input_transaction;
 
         // Rate-limit empty-pool builds to one per `empty_block_interval_ms`
         // (five seconds by default). This keeps head time current for clients after quiet periods.
-        // If woken by transactions and every input transaction was rejected during
+        // If woken by transactions and every input transaction failed during
         // execution, return an empty block instead of an RPC build error.
-        // Otherwise the VM reports a failed build after correctly dropping the
-        // bad transactions; the engine may stop its current production attempt
-        // even though the mempool is now clean. Empty blocks are valid on the
-        // verification path.
+        // Otherwise the VM reports a failed build after correctly deferring
+        // the failed transactions; the engine may stop its current production
+        // attempt even though the mempool is now clean. Empty blocks are valid
+        // on the verification path.
         if transaction_receipts.is_empty()
             && !rejected_batch_without_deferred
             && timestamp.slot().saturating_sub(parent_timestamp.slot()) < empty_block_interval_slots
@@ -5017,6 +5023,43 @@ impl Controller {
         result
     }
 
+    /// Speculatively execute a transaction at push against the current state
+    /// and roll back every effect. A failure is returned to the sender with
+    /// the same error block production would produce; unlike `push_transaction`
+    /// it does not retain a subjective bill, because a refused push was never
+    /// admitted and must not charge the payer for an attempt.
+    pub fn preflight_transaction_for_mempool(
+        &mut self,
+        transaction: &PackedTransaction,
+        pending_block_timestamp: &BlockTimestamp,
+    ) -> Result<(), ChainError> {
+        let parent_id = self.preferred_id;
+        let mut replay_mempool = Mempool::new();
+        self.replay_accepted_state_to(parent_id, &BlockStatus::Building, &mut replay_mempool)?;
+        let block_height = BlockHeader::num_from_id(&parent_id) + 1;
+        let protocol_context = self.ensure_protocol_version_supported(block_height)?;
+        let schedule_state = self.schedule_state_for_parent(&parent_id)?;
+        self.block_active_schedule = schedule_state.active;
+        self.block_pending_schedule = schedule_state.pending;
+        let db = self.db.clone();
+        db.arena_start_undo_session();
+        if let Err(error) = self.prepare_protocol_execution() {
+            db.arena_undo();
+            return Err(error);
+        }
+        let result = self.execute_transaction_with_protocol(
+            transaction,
+            protocol_context,
+            pending_block_timestamp,
+            &BlockStatus::Building,
+            TransactionResourceMode::Preflight,
+            AuthorizationCheck::Required,
+            None,
+        );
+        db.arena_undo();
+        result.map(|_| ())
+    }
+
     /// Advisory execution with an explicit CPU budget in metering points.
     /// Same preamble and discard semantics as [`Self::push_transaction`],
     /// but the metering budget comes from the caller instead of chain-state
@@ -5347,7 +5390,7 @@ impl Controller {
             self.set_context_active_schedule(&trx_context)?;
 
             match resource_mode {
-                TransactionResourceMode::Measure => {}
+                TransactionResourceMode::Measure | TransactionResourceMode::Preflight => {}
                 TransactionResourceMode::ValidateReceipt { .. } => {
                     trx_context.disable_subjective_deadline()?;
                 }
@@ -5399,8 +5442,9 @@ impl Controller {
                 // but it must never span this fallback boundary.
                 trx_context.clear_xpr_inline_authorization_cache();
                 if let Err(error) = trx_context.exec(&trx) {
-                    if track_subjective_failure {
+                    if track_subjective_failure && !error.is_block_resource_exhausted() {
                         self.record_subjective_failure(
+                            packed_transaction.id().0.0,
                             &trx_context,
                             pending_block_timestamp,
                             cpu_window,
@@ -5413,8 +5457,9 @@ impl Controller {
             let result = match trx_context.finalize() {
                 Ok(result) => result,
                 Err(error) => {
-                    if track_subjective_failure {
+                    if track_subjective_failure && !error.is_block_resource_exhausted() {
                         self.record_subjective_failure(
+                            packed_transaction.id().0.0,
                             &trx_context,
                             pending_block_timestamp,
                             cpu_window,
@@ -5477,13 +5522,15 @@ impl Controller {
 
     fn record_subjective_failure(
         &mut self,
+        tx_id: [u8; 32],
         trx_context: &TransactionContext,
         pending_block_timestamp: &BlockTimestamp,
         cpu_window: u32,
         net_window: u32,
     ) -> Result<(), ChainError> {
         let bill = trx_context.failure_bill()?;
-        self.subjective_billing.bill_failure(
+        self.subjective_billing.bill_failure_once(
+            tx_id,
             bill.account.as_u64(),
             bill.cpu_usage,
             bill.net_usage,
@@ -9829,48 +9876,57 @@ mod tests {
         let cost = u64::from(probed.block.transactions[0].cpu_usage_us());
         assert!(cost > 0, "account creation must bill something");
 
-        // Half again one transaction's cost: even with a free onblock, at
-        // most one of the two fits, and the other one must survive.
+        // Twice one transaction's cost: the block's own onblock work plus the
+        // first transaction fits, and the second cannot.
         let (mut controller, private_key, chain_id, _temp) =
-            init_controller_with_block_cpu_limit(cost + cost / 2)?;
+            init_controller_with_block_cpu_limit(cost * 2)?;
         let first = create_account(&private_key, Name::from_str("fits")?, chain_id.clone())?;
         let second = create_account(&private_key, Name::from_str("waits")?, chain_id)?;
         let mut mempool = Mempool::new();
         mempool.add_transaction(first.clone());
         mempool.add_transaction(second.clone());
 
-        let outcome = controller.build_block_with_outcomes(&mut mempool).await;
-
-        let included: Vec<Id> = match outcome {
-            Ok(outcome) => {
-                assert!(
-                    outcome.failed_transactions.is_empty(),
-                    "a block out of budget is not an execution failure"
-                );
-                outcome
-                    .block
-                    .transactions
-                    .iter()
-                    .map(|receipt| receipt.transaction_id().clone())
-                    .collect()
-            }
-            Err(error) => {
-                assert!(error.is_empty_block_skipped(), "{error}");
-                Vec::new()
-            }
-        };
-        let pooled = |tx: &PackedTransaction| mempool.contains(tx.id());
-        for tx in [&first, &second] {
-            assert!(
-                pooled(tx) || included.contains(tx.id()),
-                "transaction {} was neither built nor kept for the next block",
-                tx.id()
-            );
-        }
+        let outcome = controller
+            .build_block_with_outcomes(&mut mempool)
+            .await
+            .expect("the first transaction fits the block");
         assert!(
-            !included.is_empty() || pooled(&second),
-            "something must have been deferred: the block cannot hold both"
+            outcome.failed_transactions.is_empty(),
+            "a block out of budget is not an execution failure"
         );
+        assert_eq!(
+            outcome.block.transactions.len(),
+            1,
+            "the block holds exactly one of the two account creations"
+        );
+        assert_eq!(
+            outcome.block.transactions[0].transaction_id(),
+            first.id(),
+            "the first transaction is the one the block holds"
+        );
+        assert!(
+            mempool.contains(second.id()),
+            "the transaction that does not fit must stay pooled"
+        );
+        let included: Vec<Id> = outcome
+            .block
+            .transactions
+            .iter()
+            .map(|receipt| receipt.transaction_id().clone())
+            .collect();
+        assert_eq!(included, vec![first.id().clone()]);
+
+        // The next block has a fresh budget and must carry the deferred one.
+        controller.set_preferred_id(outcome.block.id()?);
+        let next = controller.build_block_with_outcomes(&mut mempool).await?;
+        assert!(next.failed_transactions.is_empty());
+        assert_eq!(
+            next.block.transactions.len(),
+            1,
+            "the deferred transaction is included in the next block"
+        );
+        assert_eq!(next.block.transactions[0].transaction_id(), second.id());
+        assert!(!mempool.contains(second.id()));
         Ok(())
     }
 
@@ -19587,6 +19643,52 @@ mod tests {
             .is_known_unexpired_transaction(&result.trace.id.0.0)?;
         assert!(!found);
 
+        Ok(())
+    }
+
+    // Push preflight executes the action speculatively, rolls back all state
+    // and does not retain a subjective bill, whether it succeeds or fails.
+    #[tokio::test]
+    async fn preflight_transaction_rolls_back_and_does_not_bill() -> Result<(), ChainError> {
+        let (mut controller, private_key, chain_id, _temp) = init_test_controller()?;
+        let timestamp = controller.last_accepted_block().timestamp().clone();
+        let pending_slot = timestamp.slot().saturating_add(1);
+
+        let good = create_account(&private_key, Name::from_str("preflight")?, chain_id.clone())?;
+        controller.preflight_transaction_for_mempool(&good, &timestamp)?;
+        assert!(
+            !controller
+                .database()
+                .arena_account_exists(Name::from_str("preflight")?.as_u64())
+        );
+        assert!(
+            !controller
+                .database()
+                .is_known_unexpired_transaction(&good.id().0.0)?
+        );
+
+        let failing = create_account(&private_key, Name::from_str("pulse")?, chain_id)?;
+        let error = controller
+            .preflight_transaction_for_mempool(&failing, &timestamp)
+            .expect_err("creating the existing pulse account must fail execution");
+        assert!(error.to_string().contains("already taken"), "{error}");
+
+        let cpu_window = controller
+            .database()
+            .get_account_cpu_usage_average_window()?;
+        let net_window = controller
+            .database()
+            .get_account_net_usage_average_window()?;
+        assert_eq!(
+            controller.subjective_billing.get_bill(
+                PULSE_NAME.as_u64(),
+                pending_slot,
+                cpu_window,
+                net_window,
+            ),
+            SubjectiveBill::default(),
+            "a refused push must not leave a node-local bill"
+        );
         Ok(())
     }
 

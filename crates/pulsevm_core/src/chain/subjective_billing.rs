@@ -1,5 +1,9 @@
 use std::{
-    collections::HashMap,
+    collections::{
+        HashMap,
+        HashSet,
+        VecDeque,
+    },
     sync::{
         Arc,
         Mutex,
@@ -15,9 +19,13 @@ use pulsevm_constants::RATE_LIMITING_PRECISION;
 /// state because they do not appear in the produced block. This ledger keeps
 /// the charge local to the node that did the speculative work and applies the
 /// same decay used by the chain resource accumulators.
+const MAX_BILLED_FAILURE_TXIDS: usize = 100_000;
+
 #[derive(Default)]
 pub(super) struct SubjectiveBilling {
     accounts: HashMap<u64, AccountBill>,
+    billed_failures: HashSet<[u8; 32]>,
+    billed_failure_order: VecDeque<[u8; 32]>,
 }
 
 /// The ledger behind a lock, shared by the controller (which records failures
@@ -48,6 +56,7 @@ impl SharedSubjectiveBilling {
             .get_bill(account, ordinal, cpu_window, net_window)
     }
 
+    #[cfg(test)]
     pub fn bill_failure(
         &self,
         account: u64,
@@ -59,6 +68,24 @@ impl SharedSubjectiveBilling {
     ) {
         self.lock().bill_failure(
             account, cpu_usage, net_usage, ordinal, cpu_window, net_window,
+        );
+    }
+
+    /// Bill a transaction's first failed attempt only. A transaction kept
+    /// pooled and retried in later blocks must not charge its payer again for
+    /// each block it waits.
+    pub fn bill_failure_once(
+        &self,
+        tx_id: [u8; 32],
+        account: u64,
+        cpu_usage: u64,
+        net_usage: u64,
+        ordinal: u32,
+        cpu_window: u32,
+        net_window: u32,
+    ) {
+        self.lock().bill_failure_once(
+            tx_id, account, cpu_usage, net_usage, ordinal, cpu_window, net_window,
         );
     }
 
@@ -121,8 +148,34 @@ impl SubjectiveBilling {
         bill.net.add(net_usage, ordinal, net_window);
     }
 
+    pub fn bill_failure_once(
+        &mut self,
+        tx_id: [u8; 32],
+        account: u64,
+        cpu_usage: u64,
+        net_usage: u64,
+        ordinal: u32,
+        cpu_window: u32,
+        net_window: u32,
+    ) {
+        if !self.billed_failures.insert(tx_id) {
+            return;
+        }
+        self.billed_failure_order.push_back(tx_id);
+        if self.billed_failure_order.len() > MAX_BILLED_FAILURE_TXIDS
+            && let Some(oldest) = self.billed_failure_order.pop_front()
+        {
+            self.billed_failures.remove(&oldest);
+        }
+        self.bill_failure(
+            account, cpu_usage, net_usage, ordinal, cpu_window, net_window,
+        );
+    }
+
     pub fn clear(&mut self) {
         self.accounts.clear();
+        self.billed_failures.clear();
+        self.billed_failure_order.clear();
     }
 }
 
@@ -211,6 +264,31 @@ mod tests {
         assert_eq!(
             billing.get_bill(7, 10, 100, 100),
             SubjectiveBill { cpu: 300, net: 100 }
+        );
+    }
+
+    #[test]
+    fn a_pooled_transaction_is_billed_once_not_every_block() {
+        let mut billing = SubjectiveBilling::default();
+        let tx = [9u8; 32];
+        billing.bill_failure_once(tx, 7, 100, 40, 10, 100, 100);
+        billing.bill_failure_once(tx, 7, 100, 40, 11, 100, 100);
+        billing.bill_failure_once(tx, 7, 100, 40, 12, 100, 100);
+
+        assert_eq!(
+            billing.get_bill(7, 12, 100, 100),
+            billing.get_bill(7, 10, 100, 100)
+        );
+
+        // A different transaction still accumulates for the same payer, and
+        // clear() resets the once-only tracking as well.
+        billing.bill_failure_once([10u8; 32], 7, 100, 40, 12, 100, 100);
+        assert!(billing.get_bill(7, 12, 100, 100).cpu > SubjectiveBill { cpu: 100, net: 40 }.cpu);
+        billing.clear();
+        billing.bill_failure_once(tx, 7, 100, 40, 12, 100, 100);
+        assert_eq!(
+            billing.get_bill(7, 12, 100, 100),
+            SubjectiveBill { cpu: 100, net: 40 }
         );
     }
 }

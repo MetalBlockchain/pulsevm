@@ -106,7 +106,6 @@ const waitIncluded = async (txid) => {
     const st = (await post('/v1/chain/get_transaction_status', { id: txid })).body.status;
     if (st === 'included') return;
     if (st === 'expired') throw new Error('expired_tx_exception (status after admission)');
-    if (st === 'execution_failed') throw new Error(`execution_failed for ${txid}`);
     if (Date.now() > deadline) throw new Error(`transaction ${txid} still ${st} after 180 s`);
     await new Promise((r) => setTimeout(r, 2000));
   }

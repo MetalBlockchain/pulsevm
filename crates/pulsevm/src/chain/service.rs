@@ -84,9 +84,7 @@ use crate::{
     chain::{
         GossipType,
         Gossipable,
-        MAX_TRANSACTION_FAILURE_GOSSIP_IDS,
         NetworkManager,
-        TransactionFailureNotice,
     },
 };
 
@@ -233,7 +231,11 @@ pub(crate) fn admission_error(error: ChainError) -> ErrorObjectOwned {
         {
             Some(&TX_EXP_TOO_FAR)
         }
-        ChainError::TransactionError(_) => Some(&TRANSACTION_EXCEPTION),
+        ChainError::TransactionError(_)
+        | ChainError::ApplyError(_)
+        | ChainError::ActionValidationError(_)
+        | ChainError::DeadlineError(_)
+        | ChainError::BlockResourceExhausted(_) => Some(&TRANSACTION_EXCEPTION),
         ChainError::DatabaseError(message) if message == "duplicate tx" => Some(&TX_DUPLICATE),
         _ => None,
     };
@@ -357,28 +359,30 @@ impl TransactionStatusStore {
         self.evict_oldest();
     }
 
-    /// Apply a peer's execution-failure hint only to transactions this node
-    /// already admitted. The hint is local status metadata: accepted inclusion
-    /// remains authoritative and replaces it in `note_accepted_block`.
-    fn note_peer_execution_failures(&mut self, ids: impl Iterator<Item = Id>) -> Vec<Id> {
-        let mut newly_failed = Vec::new();
-        for id in ids {
-            if !self
-                .entries
-                .get(&id)
-                .is_some_and(|status| status.status == TransactionStatus::Admitted)
-            {
-                continue;
+    /// Record a local execution failure as advisory detail on an admitted
+    /// transaction. The reported status stays `admitted`: this node will keep
+    /// the transaction pooled until it is included or expires.
+    fn note_execution_failure(&mut self, id: &Id, error: String) {
+        if let Some(entry) = self.entries.get_mut(id) {
+            if entry.status == TransactionStatus::Admitted {
+                entry.last_error = Some(bounded_transaction_error(error));
             }
-            self.insert(GetTransactionStatusResponse {
-                tx_id: id.clone(),
-                status: TransactionStatus::ExecutionFailed,
-                block_num: None,
-                error: Some("a peer reported that transaction execution failed".into()),
-            });
-            newly_failed.push(id);
         }
-        newly_failed
+    }
+
+    /// Apply a peer's execution-failure hint only as advisory detail on
+    /// transactions this node already admitted. It never changes a status and
+    /// is never relayed: an unauthenticated peer must not be able to decide
+    /// what an exchange sees.
+    fn note_peer_execution_failures(&mut self, ids: impl Iterator<Item = Id>) {
+        for id in ids {
+            let Some(entry) = self.entries.get_mut(&id) else {
+                continue;
+            };
+            if entry.status == TransactionStatus::Admitted && entry.last_error.is_none() {
+                entry.last_error = Some("a peer reported that transaction execution failed".into());
+            }
+        }
     }
 
     fn admit(&mut self, tx_id: Id, expiration: TimePoint) {
@@ -400,7 +404,7 @@ impl TransactionStatusStore {
                     tx_id,
                     status: TransactionStatus::Admitted,
                     block_num: None,
-                    error: None,
+                    last_error: None,
                 },
             );
         }
@@ -430,7 +434,7 @@ impl TransactionStatusStore {
                 tx_id,
                 status: TransactionStatus::Included,
                 block_num: Some(block_num),
-                error: None,
+                last_error: None,
             });
         }
         if self.accepted_head_time.is_none_or(|head| head < timestamp) {
@@ -444,9 +448,9 @@ impl TransactionStatusStore {
     /// would let the next accepted block past its expiration report `expired`
     /// for a transaction that executed, and a client that re-signs on
     /// `expired` pays twice. So those entries are forgotten and read `unknown`
-    /// (or `admitted` while still pooled), which claims nothing. Peer-reported
-    /// `ExecutionFailed` is also forgotten because a state sync changes the
-    /// state against which that advisory result was observed. `Included` and
+    /// (or `admitted` while still pooled), which claims nothing. Any advisory
+    /// `last_error` on an admitted entry goes with it because the state
+    /// against which it was observed did not survive the sync. `Included` and
     /// `Expired` entries remain valid decisions from blocks this node accepted.
     /// The synced block itself is recorded as accepted.
     fn note_state_synced(
@@ -456,12 +460,7 @@ impl TransactionStatusStore {
         timestamp: TimePoint,
     ) {
         let entries = &mut self.entries;
-        entries.retain(|_, status| {
-            !matches!(
-                status.status,
-                TransactionStatus::Admitted | TransactionStatus::ExecutionFailed
-            )
-        });
+        entries.retain(|_, status| status.status != TransactionStatus::Admitted);
         self.order.retain(|id| entries.contains_key(id));
         self.admitted_expiry.clear();
         self.note_accepted_block(block_num, included, timestamp);
@@ -485,11 +484,15 @@ impl TransactionStatusStore {
         if !still_admitted || head < expiration {
             return None;
         }
+        let last_error = self
+            .entries
+            .get(tx_id)
+            .and_then(|entry| entry.last_error.clone());
         let expired = GetTransactionStatusResponse {
             tx_id: tx_id.clone(),
             status: TransactionStatus::Expired,
             block_num: None,
-            error: None,
+            last_error,
         };
         self.insert(expired.clone());
         Some(expired)
@@ -571,20 +574,20 @@ impl RpcService {
         self.admission_metrics.snapshot()
     }
 
-    fn remember_transaction_status(&self, status: GetTransactionStatusResponse) {
+    fn remember_transaction_failure(&self, tx_id: Id, error: String) {
         self.transaction_statuses
             .write()
             .expect("transaction status lock poisoned")
-            .insert(status);
+            .note_execution_failure(&tx_id, error);
     }
 
-    /// Record peer-reported execution failures for locally admitted ids and
-    /// return the ids newly changed so the caller can relay them once.
-    pub fn note_peer_transaction_failures(&self, ids: &[Id]) -> Vec<Id> {
+    /// Apply peer-reported execution-failure hints as advisory detail only.
+    /// They never change a reported status and are not relayed.
+    pub fn note_peer_transaction_failures(&self, ids: &[Id]) {
         self.transaction_statuses
             .write()
             .expect("transaction status lock poisoned")
-            .note_peer_execution_failures(ids.iter().cloned())
+            .note_peer_execution_failures(ids.iter().cloned());
     }
 
     /// Record transactions from a block accepted by this node. Status is
@@ -645,7 +648,7 @@ impl RpcService {
             tx_id: tx_id.clone(),
             status: TransactionStatus::Admitted,
             block_num: None,
-            error: None,
+            last_error: None,
         };
         {
             let mut statuses = self
@@ -659,9 +662,6 @@ impl RpcService {
                 // An admitted transaction this pool has already let go of is
                 // still undecided until the window closes: a block stamped
                 // before its expiration, from any producer, may yet carry it.
-                if status.status == TransactionStatus::Admitted {
-                    return Ok(admitted);
-                }
                 return Ok(status.clone());
             }
         }
@@ -673,7 +673,7 @@ impl RpcService {
             tx_id,
             status: TransactionStatus::Unknown,
             block_num: None,
-            error: None,
+            last_error: None,
         })
     }
 
@@ -743,7 +743,7 @@ impl RpcService {
             match admission_state {
                 Some(state) => {
                     metrics.state_preflights.fetch_add(1, Ordering::Relaxed);
-                    state.validate_transaction(&trx_for_exec, &pending_block_timestamp)
+                    state.validate_transaction(&trx_for_exec, &pending_block_timestamp)?;
                 }
                 // Tests and callers that construct RpcService before controller
                 // initialization retain the safe, serialized fallback until the
@@ -753,7 +753,7 @@ impl RpcService {
                         .fallback_controller_preflights
                         .fetch_add(1, Ordering::Relaxed);
                     let lock_started = Instant::now();
-                    let controller = controller.blocking_read();
+                    let controller_guard = controller.blocking_read();
                     let waited = lock_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                     metrics
                         .controller_lock_wait_nanos
@@ -761,9 +761,24 @@ impl RpcService {
                     metrics
                         .max_controller_lock_wait_nanos
                         .fetch_max(waited, Ordering::Relaxed);
-                    controller
-                        .validate_transaction_for_mempool(&trx_for_exec, &pending_block_timestamp)
+                    controller_guard.validate_transaction_for_mempool(
+                        &trx_for_exec,
+                        &pending_block_timestamp,
+                    )?;
                 }
+            }
+            // Like nodeos, execute the transaction speculatively against this
+            // node's current state before admitting it. A failure is refused to
+            // the sender now rather than turning into a non-final status later.
+            // A transaction that is valid but does not fit the pending block is
+            // admitted: it belongs in a later block.
+            let mut controller = controller.blocking_write();
+            match controller
+                .preflight_transaction_for_mempool(&trx_for_exec, &pending_block_timestamp)
+            {
+                Ok(()) => Ok(()),
+                Err(error) if error.is_block_resource_exhausted() => Ok(()),
+                Err(error) => Err(error),
             }
         })
         .await
@@ -828,48 +843,11 @@ impl RpcService {
         self.mempool.write().await.finish_batch(batch);
         match result {
             Ok(outcome) => {
-                let failed_ids = outcome
-                    .failed_transactions
-                    .iter()
-                    .map(|failure| failure.id.clone())
-                    .collect::<Vec<_>>();
+                // Failures are advisory detail on the still-admitted
+                // transaction. The builder keeps the transaction pooled, so its
+                // status stays `admitted` until inclusion or expiry.
                 for failure in outcome.failed_transactions {
-                    self.remember_transaction_status(GetTransactionStatusResponse {
-                        tx_id: failure.id,
-                        status: TransactionStatus::ExecutionFailed,
-                        block_num: None,
-                        error: Some(bounded_transaction_error(failure.error)),
-                    });
-                }
-                if !failed_ids.is_empty() {
-                    let network = Arc::clone(&self.network_manager);
-                    tokio::spawn(async move {
-                        for ids in failed_ids.chunks(MAX_TRANSACTION_FAILURE_GOSSIP_IDS) {
-                            let notice = TransactionFailureNotice {
-                                transaction_ids: ids.to_vec(),
-                            };
-                            let gossipable = match Gossipable::new(
-                                GossipType::TransactionExecutionFailures,
-                                notice,
-                            ) {
-                                Ok(message) => message,
-                                Err(error) => {
-                                    spdlog::warn!(
-                                        "failed to encode transaction failure gossip: {error}"
-                                    );
-                                    continue;
-                                }
-                            };
-                            if let Err(error) =
-                                NetworkManager::gossip_transaction_failures(&network, gossipable)
-                                    .await
-                            {
-                                spdlog::warn!(
-                                    "failed to gossip transaction execution failures: {error}"
-                                );
-                            }
-                        }
-                    });
+                    self.remember_transaction_failure(failure.id, failure.error);
                 }
                 Ok(outcome.block)
             }
@@ -1661,12 +1639,9 @@ mod tests {
     use pulsevm_serialization::Write;
     use serde_json::json;
     use std::time::Duration;
-    use tokio::{
-        sync::oneshot,
-        time::{
-            sleep,
-            timeout,
-        },
+    use tokio::time::{
+        sleep,
+        timeout,
     };
 
     const GENESIS_KEY: &str = "PVT_K1_5G7JEG7CWZkGfnaQePCcJSNgocGFoeCxG1pU7r1B6rY2gueez";
@@ -2037,53 +2012,34 @@ mod tests {
         );
     }
 
-    // Admission intentionally does not execute actions. This transaction has a
-    // valid lifetime, account references, and signature, but attempts to create
-    // the already-existing `pulse` account and therefore fails only when the
-    // producer attempts to build a block. Keeping this distinction prevents
-    // every successfully produced transaction from paying for a speculative
-    // execute-and-revert first.
+    // Paul, 2026-12-14: execute the transaction speculatively at push, as
+    // nodeos does. A transaction that fails against current state is refused
+    // to the sender with the nodeos transaction exception and never admitted;
+    // there is no transaction id to poll as `execution_failed` later.
     #[tokio::test]
-    async fn admit_transaction_defers_action_execution_to_block_production() {
+    async fn admit_transaction_executes_speculatively_and_refuses_failures() {
         let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
         let invalid_at_execution = newaccount_tx(&genesis_key, &genesis_key, "pulse", &chain_id);
 
-        assert!(
-            service
-                .admit_transaction(invalid_at_execution.clone())
-                .await
-                .unwrap(),
-            "static preflight should admit a transaction without executing its action"
-        );
-        assert!(mempool.read().await.contains(invalid_at_execution.id()));
-        let admitted_status = service
-            .get_transaction_status_compat(invalid_at_execution.id().clone())
+        let error = service
+            .admit_transaction(invalid_at_execution.clone())
             .await
-            .unwrap();
-        assert_eq!(admitted_status.status, TransactionStatus::Admitted);
-
-        let rejected_batch_block = service
-            .build_block()
-            .await
-            .expect("a batch of rejected transactions should still complete block production");
-        assert_eq!(rejected_batch_block.block_num(), 2);
+            .expect_err("a transaction that fails execution must be refused at push");
         assert!(
-            rejected_batch_block.transactions.is_empty(),
-            "rejected transactions must not be included in the block"
+            error.to_string().contains("already taken"),
+            "the push refusal carries the execution assertion: {error}"
         );
         assert!(
             !mempool.read().await.contains(invalid_at_execution.id()),
-            "a transaction rejected during block production must not remain queued"
+            "a refused transaction must never enter the mempool"
         );
-        let failed_status = service
+        let status = service
             .get_transaction_status_compat(invalid_at_execution.id().clone())
             .await
             .unwrap();
-        assert_eq!(failed_status.status, TransactionStatus::ExecutionFailed);
-        assert!(
-            failed_status.error.unwrap().contains("already taken"),
-            "the submitter can retrieve the execution assertion"
-        );
+        assert_eq!(status.status, TransactionStatus::Unknown);
+        assert!(status.last_error.is_none());
+
         let (status_code, status_json) = nodeos_response(
             &service,
             "/v1/chain/get_transaction_status",
@@ -2091,31 +2047,30 @@ mod tests {
         )
         .await;
         assert_eq!(status_code, 200);
-        assert_eq!(status_json["status"], "execution_failed");
+        assert_eq!(status_json["status"], "unknown");
+
+        let (push_code, push_json) = nodeos_response(
+            &service,
+            "/v1/chain/push_transaction",
+            &push_body(&invalid_at_execution),
+        )
+        .await;
+        assert_typed(
+            push_code,
+            &push_json,
+            500,
+            3_040_000,
+            "transaction_exception",
+        );
         assert!(
-            status_json["error"]
+            push_json["error"]["details"][0]["message"]
                 .as_str()
                 .unwrap_or_default()
-                .contains("already taken")
+                .contains("already taken"),
+            "{push_json}"
         );
 
-        assert!(
-            service
-                .admit_transaction(invalid_at_execution.clone())
-                .await
-                .unwrap(),
-            "a resubmitted transaction is a new admission attempt"
-        );
-        assert_eq!(
-            service
-                .get_transaction_status_compat(invalid_at_execution.id().clone())
-                .await
-                .unwrap()
-                .status,
-            TransactionStatus::Admitted
-        );
-
-        // The rejected batch must not leave the controller or producer loop
+        // The refused push must not leave the controller or producer loop
         // wedged. A subsequent executable transaction must build immediately.
         let executable = newaccount_tx(&genesis_key, &genesis_key, "alice", &chain_id);
         assert!(service.admit_transaction(executable.clone()).await.unwrap());
@@ -2125,11 +2080,49 @@ mod tests {
             .expect("a later executable transaction must build immediately");
         assert_eq!(block.block_num(), 2);
         assert_eq!(block.transactions.len(), 1);
-        assert_eq!(
-            block.transactions[0].transaction_id(),
-            executable.id(),
-            "the failed transaction must not block a later valid transaction"
+        assert_eq!(block.transactions[0].transaction_id(), executable.id());
+    }
+
+    // A transaction that passed push preflight can still fail later when
+    // another admitted transaction changes the state it depends on. It stays
+    // `admitted` with an advisory `last_error` (never `execution_failed`) and
+    // stays pooled until its expiry.
+    #[tokio::test]
+    async fn a_build_failure_keeps_the_transaction_admitted_with_last_error() {
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let first =
+            expiring_newaccount_tx(&genesis_key, "race", TimePointSec::maximum(), &chain_id);
+        let second = expiring_newaccount_tx(
+            &genesis_key,
+            "race",
+            TimePointSec::new(TimePointSec::maximum().sec_since_epoch() - 1),
+            &chain_id,
         );
+        assert_ne!(first.id(), second.id());
+        assert!(service.admit_transaction(first.clone()).await.unwrap());
+        assert!(service.admit_transaction(second.clone()).await.unwrap());
+
+        let block = service.build_block().await.unwrap();
+        assert_eq!(block.transactions.len(), 1);
+        service.note_accepted_block(&block);
+
+        assert!(
+            mempool.read().await.contains(second.id()),
+            "a transaction that failed at block build must stay pooled"
+        );
+        let status = service
+            .get_transaction_status_compat(second.id().clone())
+            .await
+            .unwrap();
+        assert_eq!(status.status, TransactionStatus::Admitted);
+        assert!(
+            status
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("already taken")),
+            "the local failure is exposed as advisory last_error: {status:?}"
+        );
+        assert_eq!(serde_json::to_value(&status).unwrap()["status"], "admitted");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2137,8 +2130,6 @@ mod tests {
         use std::collections::BTreeSet;
 
         let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
-        let rejected = newaccount_tx(&genesis_key, &genesis_key, "pulse", &chain_id);
-        assert!(service.admit_transaction(rejected.clone()).await.unwrap());
 
         const BATCHES: usize = 5;
         const TRANSACTIONS_PER_BATCH: usize = 8;
@@ -2203,8 +2194,6 @@ mod tests {
         }
 
         assert_eq!(all_included, all_admitted);
-        assert!(!all_included.contains(&rejected.id().0.0));
-        assert!(!mempool.read().await.contains(rejected.id()));
     }
 
     #[tokio::test]
@@ -2254,52 +2243,33 @@ mod tests {
         );
     }
 
-    // Admission uses the synchronized database handle installed at controller
-    // initialization rather than taking the controller RwLock. Holding that
-    // lock models the full duration of build_block/verify_block execution.
+    // Push preflight executes the transaction, so admission waits for the
+    // controller execution lock rather than observing a mid-build state. Once
+    // build/verify releases it the admission proceeds with the same preflight.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn admission_progresses_while_controller_execution_lock_is_held() {
+    async fn admission_waits_for_the_controller_execution_lock_then_preflights() {
         let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
         let transaction = newaccount_tx(&genesis_key, &genesis_key, "alice", &chain_id);
         let controller_guard = service.controller.write().await;
 
-        let (complete_tx, mut complete_rx) = oneshot::channel();
         let admission_service = service.clone();
-        tokio::spawn(async move {
-            let _ = complete_tx.send(admission_service.admit_transaction(transaction).await);
-        });
-
-        let mut result = None;
-        for _ in 0..100 {
-            match complete_rx.try_recv() {
-                Ok(admission) => {
-                    result = Some(admission);
-                    break;
-                }
-                Err(oneshot::error::TryRecvError::Empty) => {
-                    std::thread::sleep(Duration::from_millis(1))
-                }
-                Err(oneshot::error::TryRecvError::Closed) => {
-                    panic!("admission task exited before returning a result")
-                }
-            }
-        }
-
+        let admission =
+            tokio::spawn(async move { admission_service.admit_transaction(transaction).await });
+        sleep(Duration::from_millis(50)).await;
         assert!(
-            result
-                .expect("admission remained blocked on the controller execution lock")
-                .expect("admission failed")
+            !admission.is_finished(),
+            "speculative execution must wait for exclusive controller state"
         );
+        drop(controller_guard);
+        assert!(admission.await.unwrap().expect("admission failed"));
         assert!(mempool.read().await.has_transactions());
         let metrics = service.admission_metrics();
         assert_eq!(metrics.state_preflights, 1);
         assert_eq!(metrics.fallback_controller_preflights, 0);
-        assert_eq!(metrics.controller_lock_wait_nanos, 0);
-        drop(controller_guard);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn concurrent_ingress_progresses_during_controller_execution() {
+    async fn concurrent_ingress_waits_for_controller_execution_then_admits() {
         let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
         let controller_guard = service.controller.write().await;
 
@@ -2311,16 +2281,16 @@ mod tests {
                 admission_service.admit_transaction(transaction).await
             }));
         }
-
+        sleep(Duration::from_millis(50)).await;
+        assert!(admissions.iter().all(|admission| !admission.is_finished()));
+        drop(controller_guard);
         for admission in admissions {
             assert!(admission.await.unwrap().unwrap());
         }
         let metrics = service.admission_metrics();
         assert_eq!(metrics.state_preflights, 5);
         assert_eq!(metrics.fallback_controller_preflights, 0);
-        assert_eq!(metrics.controller_lock_wait_nanos, 0);
         assert_eq!(mempool.read().await.has_transactions(), true);
-        drop(controller_guard);
     }
 
     // This exercises the exact path called by Vm::build_block. The controller
@@ -2351,24 +2321,13 @@ mod tests {
                 tokio::spawn(async move { service.admit_transaction(transaction).await })
             })
             .collect();
+        sleep(Duration::from_millis(50)).await;
+        assert!(admissions.iter().all(|admission| !admission.is_finished()));
+        drop(controller_guard);
+        let block = build.await.unwrap().unwrap();
         for admission in admissions {
             assert!(admission.await.unwrap().unwrap());
         }
-        let live_mempool = mempool.read().await;
-        assert!(
-            late_transactions
-                .iter()
-                .all(|transaction| live_mempool.contains(transaction.id())),
-            "ingress must remain visible while production is waiting for the controller"
-        );
-        drop(live_mempool);
-        let metrics = service.admission_metrics();
-        assert_eq!(metrics.state_preflights, 6);
-        assert_eq!(metrics.fallback_controller_preflights, 0);
-        assert_eq!(metrics.controller_lock_wait_nanos, 0);
-
-        drop(controller_guard);
-        let block = build.await.unwrap().unwrap();
         assert_eq!(
             block.transactions.len(),
             1,
@@ -2385,6 +2344,9 @@ mod tests {
                 .all(|transaction| mempool.contains(transaction.id())),
             "transactions admitted during production must remain queued for the next block"
         );
+        let metrics = service.admission_metrics();
+        assert_eq!(metrics.state_preflights, 6);
+        assert_eq!(metrics.fallback_controller_preflights, 0);
     }
 
     // Verify uses the same production batch handoff. Produce the block on an
@@ -2411,15 +2373,20 @@ mod tests {
         wait_for_batch_detach(&verifier_pool).await;
 
         let late = newaccount_tx(&verifier_key, &verifier_key, "carol", &verifier_chain_id);
-        assert!(verifier.admit_transaction(late.clone()).await.unwrap());
+        let admission_service = verifier.clone();
+        let late_clone = late.clone();
+        let admission =
+            tokio::spawn(async move { admission_service.admit_transaction(late_clone).await });
+        sleep(Duration::from_millis(50)).await;
+        assert!(!admission.is_finished());
+
+        drop(controller_guard);
+        verify.await.unwrap().unwrap();
+        assert!(admission.await.unwrap().unwrap());
         assert!(verifier_pool.read().await.contains(late.id()));
         let metrics = verifier.admission_metrics();
         assert_eq!(metrics.state_preflights, 2);
         assert_eq!(metrics.fallback_controller_preflights, 0);
-        assert_eq!(metrics.controller_lock_wait_nanos, 0);
-
-        drop(controller_guard);
-        verify.await.unwrap().unwrap();
         let mempool = verifier_pool.read().await;
         assert!(mempool.contains(queued.id()));
         assert!(mempool.contains(late.id()));
@@ -2447,6 +2414,9 @@ mod tests {
                 tokio::spawn(async move { service.admit_transaction(duplicate).await })
             })
             .collect();
+        sleep(Duration::from_millis(50)).await;
+        assert!(admissions.iter().all(|admission| !admission.is_finished()));
+        drop(controller_guard);
         let mut newly_admitted = 0;
         for admission in admissions {
             newly_admitted += admission.await.unwrap().unwrap() as usize;
@@ -2456,8 +2426,6 @@ mod tests {
             "exactly one concurrent duplicate may enter the pool"
         );
         assert!(mempool.read().await.contains(duplicate.id()));
-
-        drop(controller_guard);
         build.await.unwrap().unwrap();
         assert!(mempool.read().await.contains(duplicate.id()));
     }
@@ -3025,7 +2993,7 @@ mod tests {
             tx_id: id.clone(),
             status: TransactionStatus::Included,
             block_num: Some(7),
-            error: None,
+            last_error: None,
         });
         store.note_accepted_block(8, std::iter::empty(), at_sec(99));
         assert!(store.expire_if_window_closed(&id).is_none());
@@ -3034,7 +3002,7 @@ mod tests {
     }
 
     #[test]
-    fn peer_failure_hints_only_mark_admitted_transactions_and_inclusion_wins() {
+    fn peer_failure_hints_only_annotate_admitted_entries_and_never_change_status() {
         let mut store = TransactionStatusStore::default();
         let admitted = tx_id(1);
         let included = tx_id(2);
@@ -3042,23 +3010,21 @@ mod tests {
         store.admit(admitted.clone(), at_sec(100));
         store.note_accepted_block(9, [included.clone()].into_iter(), at_sec(50));
 
-        let newly_failed = store.note_peer_execution_failures(
+        store.note_peer_execution_failures(
             [admitted.clone(), included.clone(), unknown].into_iter(),
         );
-        assert_eq!(newly_failed, vec![admitted.clone()]);
+        assert_eq!(store.entries[&admitted].status, TransactionStatus::Admitted);
         assert_eq!(
-            store.entries[&admitted].status,
-            TransactionStatus::ExecutionFailed
+            store.entries[&admitted].last_error.as_deref(),
+            Some("a peer reported that transaction execution failed")
         );
         assert_eq!(store.entries[&included].status, TransactionStatus::Included);
-        assert!(
-            store
-                .note_peer_execution_failures([admitted.clone()].into_iter())
-                .is_empty()
-        );
+        assert!(store.entries[&included].last_error.is_none());
+        assert!(!store.entries.contains_key(&unknown));
 
         store.note_accepted_block(10, [admitted.clone()].into_iter(), at_sec(60));
         assert_eq!(store.entries[&admitted].status, TransactionStatus::Included);
+        assert!(store.entries[&admitted].last_error.is_none());
     }
 
     fn tx_id(byte: u8) -> Id {
@@ -3073,24 +3039,19 @@ mod tests {
     #[test]
     fn a_state_sync_forgets_admitted_entries_and_keeps_decided_ones() {
         let mut store = TransactionStatusStore::default();
-        let (skipped, included, synced, later, failed) =
+        let (skipped, included, synced, later, annotated) =
             (tx_id(1), tx_id(2), tx_id(3), tx_id(4), tx_id(5));
         store.admit(skipped.clone(), at_sec(100));
         store.admit(included.clone(), at_sec(100));
-        store.admit(failed.clone(), at_sec(100));
+        store.admit(annotated.clone(), at_sec(100));
         store.note_accepted_block(5, [included.clone()].into_iter(), at_sec(50));
-        store.insert(GetTransactionStatusResponse {
-            tx_id: failed.clone(),
-            status: TransactionStatus::ExecutionFailed,
-            block_num: None,
-            error: Some("local failure".into()),
-        });
+        store.note_execution_failure(&annotated, "local failure".into());
 
         store.note_state_synced(900, [synced.clone()].into_iter(), at_sec(90));
 
         assert!(!store.entries.contains_key(&skipped));
         assert!(!store.order.contains(&skipped));
-        assert!(!store.entries.contains_key(&failed));
+        assert!(!store.entries.contains_key(&annotated));
         assert!(store.admitted_expiry.is_empty());
         assert_eq!(store.entries[&included].block_num, Some(5));
         assert_eq!(store.entries[&synced].status, TransactionStatus::Included);
@@ -3364,15 +3325,9 @@ mod tests {
             .unwrap();
         assert_eq!(included.status, TransactionStatus::Included);
 
-        // The block builder reports a second copy of the same transaction as
-        // failed (it hits the dedupe row), and a late admission of that copy
-        // records Admitted. Neither may overwrite the inclusion.
-        service.remember_transaction_status(GetTransactionStatusResponse {
-            tx_id: packed.id().clone(),
-            status: TransactionStatus::ExecutionFailed,
-            block_num: None,
-            error: Some("duplicate".into()),
-        });
+        // A local failure report and a late admission of a duplicate must
+        // neither overwrite the inclusion nor attach a stale error to it.
+        service.remember_transaction_failure(packed.id().clone(), "duplicate".into());
         service
             .transaction_statuses
             .write()
@@ -3385,7 +3340,7 @@ mod tests {
             .unwrap();
         assert_eq!(status.status, TransactionStatus::Included);
         assert_eq!(status.block_num, Some(block.block_num()));
-        assert!(status.error.is_none());
+        assert!(status.last_error.is_none());
     }
 
     #[tokio::test]
@@ -3893,6 +3848,10 @@ mod tests {
             classify(ChainError::TransactionError("anything else".into())),
             Some(&TRANSACTION_EXCEPTION)
         );
+        assert_eq!(
+            classify(ChainError::ApplyError("eosio assert failed".into())),
+            Some(&TRANSACTION_EXCEPTION)
+        );
         // An internal fault is not dressed up as a client error.
         assert_eq!(classify(ChainError::InternalError("boom".into())), None);
     }
@@ -3904,30 +3863,25 @@ mod tests {
             tx_id: id.clone(),
             status,
             block_num,
-            error: None,
+            last_error: None,
         };
         let mut store = TransactionStatusStore::default();
         store.insert(status(TransactionStatus::Included, Some(7)));
 
-        store.insert(status(TransactionStatus::ExecutionFailed, None));
-        store.admit(id.clone(), at_sec(u32::MAX));
         store.insert(status(TransactionStatus::Unknown, None));
+        store.admit(id.clone(), at_sec(u32::MAX));
 
         let kept = &store.entries[&id];
         assert_eq!(kept.status, TransactionStatus::Included);
         assert_eq!(kept.block_num, Some(7));
 
-        // A failed run can still be retried, and a later inclusion (a reorg
-        // moving the transaction) replaces an earlier one.
+        // An admitted duplicate can still be retried, and a later inclusion
+        // (a reorg moving the transaction) replaces an earlier one.
         let other = Id::from_str(&"11".repeat(32)).unwrap();
-        store.insert(GetTransactionStatusResponse {
-            tx_id: other.clone(),
-            status: TransactionStatus::ExecutionFailed,
-            block_num: None,
-            error: Some("failed".into()),
-        });
         store.admit(other.clone(), at_sec(u32::MAX));
+        store.note_execution_failure(&other, "failed".into());
         assert_eq!(store.entries[&other].status, TransactionStatus::Admitted);
+        assert_eq!(store.entries[&other].last_error.as_deref(), Some("failed"));
         store.insert(status(TransactionStatus::Included, Some(9)));
         assert_eq!(store.entries[&id].block_num, Some(9));
     }

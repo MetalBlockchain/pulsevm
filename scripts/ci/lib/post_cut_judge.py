@@ -33,7 +33,7 @@ class JudgeError(Exception):
     pass
 
 
-TERMINAL = {"included", "execution_failed", "expired"}
+TERMINAL = {"included", "expired"}
 HEX64 = re.compile(r"\A[0-9a-f]{64}\Z")
 
 # A14: Paul's measured eosio.msig::propose point totals (#70 c5514380826),
@@ -106,7 +106,7 @@ def judge_ledger(records, require_all_included=False):
     counts = {status: sum(value == status for value in admitted.values()) for status in sorted(TERMINAL)}
     _require(
         len(admitted) == sum(counts.values()),
-        "admitted count does not equal included + execution_failed + expired",
+        "admitted count does not equal included + expired",
     )
     if require_all_included:
         _require(bool(records), "execution ledger is empty")
@@ -115,23 +115,6 @@ def judge_ledger(records, require_all_included=False):
         _require(counts["included"] == len(admitted),
                  f"only {counts['included']}/{len(admitted)} admitted transactions were included")
     return {"passed": True, "submitted": len(records), "admitted": len(admitted), **counts}
-
-
-def judge_execution_failed_poll(statuses, required_nodes):
-    """Classify one poll of node-local transaction status.
-
-    One `execution_failed` is not a network-wide result if another endpoint
-    still says `admitted`. Wait until all required endpoints agree, fail on a
-    conflicting final result, and otherwise keep polling.
-    """
-    terminals = [(node, statuses.get(node)) for node in required_nodes
-                 if statuses.get(node) in ("included", "expired")]
-    if terminals:
-        return "fail", terminals
-    if required_nodes and all(statuses.get(node) == "execution_failed"
-                              for node in required_nodes):
-        return "pass", []
-    return "pending", []
 
 
 def judge_cpu_burst(doc):
@@ -221,8 +204,8 @@ def judge_liveness(doc):
     if doc.get("require_schedule_advance"):
         versions = doc.get("schedule_versions")
         _require(isinstance(versions, list) and versions, "liveness evidence needs schedule_versions")
-        _require(max(versions) > min(versions) or doc.get("new_producers_seen") is True,
-                 f"schedule_version never advanced ({versions!r}) and no header carried new_producers")
+        _require(max(versions) > min(versions),
+                 f"schedule_version never advanced ({versions!r}); B02 requires a post-cut producer election")
     return {"passed": True, "blocks_observed": blocks, "observed_seconds": seconds}
 
 
@@ -365,24 +348,9 @@ def check(label, fn, should_pass):
 
 def self_test():
     required = ["validator-1", "validator-2", "api"]
-    check("one failed validator with admitted/unknown peers is pending",
-          lambda: _require(
-              judge_execution_failed_poll(
-                  {"validator-1": "execution_failed", "validator-2": "admitted", "api": "unknown"},
-                  required)[0] == "pending", "should wait for all endpoints"), True)
-    check("all endpoints reporting execution_failed passes",
-          lambda: _require(
-              judge_execution_failed_poll(
-                  {node: "execution_failed" for node in required}, required)[0] == "pass",
-              "all endpoints should agree"), True)
-    check("included conflicting with execution_failed fails",
-          lambda: _require(
-              judge_execution_failed_poll(
-                  {"validator-1": "execution_failed", "validator-2": "included", "api": "execution_failed"},
-                  required)[0] == "fail", "conflicting final result should fail"), True)
     good = [
         {"txid": "a" * 64, "http_status": 200, "status": "included"},
-        {"txid": "b" * 64, "http_status": 200, "status": "execution_failed"},
+        {"txid": "b" * 64, "http_status": 200, "status": "expired"},
         {"txid": "c" * 64, "http_status": 200, "status": "expired"},
         {"txid": "d" * 64, "http_status": 400, "status": "rejected"},
     ]
@@ -486,8 +454,9 @@ def self_test():
     check("head slower than 1 block per 10s fails", lambda: judge_liveness(bad), False)
     bad = dict(live, schedule_versions=[1, 1])
     check("schedule never advancing fails", lambda: judge_liveness(bad), False)
-    ok = dict(live, schedule_versions=[1, 1], new_producers_seen=True)
-    check("new_producers header satisfies schedule advance", lambda: judge_liveness(ok), True)
+    bad = dict(live, schedule_versions=[0, 0], new_producers_seen=True)
+    check("new_producers header without a schedule version advance fails",
+          lambda: judge_liveness(bad), False)
     bad = dict(live, protocol_version=2)
     check("protocol_version 2 after the cut fails", lambda: judge_liveness(bad), False)
 
@@ -540,7 +509,7 @@ def self_test():
     check("cap enforced as 1 point (billed 1) fails",
           lambda: judge_b18_cap(dict(b18, receipt_cpu_usage_us=1)), False)
     check("cap enforced as 1 point (tx failed) fails",
-          lambda: judge_b18_cap(dict(b18, status="execution_failed")), False)
+          lambda: judge_b18_cap(dict(b18, status="expired")), False)
     check("receipt over the converted 1 ms cap fails",
           lambda: judge_b18_cap(dict(b18, receipt_cpu_usage_us=B18_ONE_MS_POINTS + 1)), False)
     check("receipt exactly at the converted cap passes",

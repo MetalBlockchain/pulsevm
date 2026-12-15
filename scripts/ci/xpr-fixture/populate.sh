@@ -60,8 +60,11 @@ source = pathlib.Path(os.environ["XPR_POPULATE_SRC"])
 system = pathlib.Path(os.environ["XPR_POPULATE_SYSTEM"])
 wasm = pathlib.Path(os.environ["XPR_POPULATE_WASM"])
 sidecar_enabled = os.environ.get("HANDOVER_SIDECAR", "0") == "1"
-# XPR_FIXTURE_ASSEMBLY=1 makes the large staker assemble the producer
-# committee through voteprodsys instead of voting with voteproducer.
+# XPR_FIXTURE_ASSEMBLY=1 makes the large staker activate the chain through
+# voteprodsys instead of voting with voteproducer, keeping the source schedule
+# at [eosio] so the single running Leap producer does not stall LIB. It records
+# that source schedule in assembly.json; post-cut B02/B03 elect the small
+# 21-member committee (eosio plus 20 fixture producers).
 assembly = os.environ.get("XPR_FIXTURE_ASSEMBLY", "0") == "1"
 eosio_key = pathlib.Path(os.environ["XPR_POPULATE_KEY_FILE"]).read_text().strip().split()[0]
 host = "0.0.0.0:8888"
