@@ -3013,9 +3013,24 @@ cmd_verify_restarts() {
         for url in $(node_rpc_urls); do out="$out $(head_of "$url")"; done
         printf '%s' "$out"
     }
+    # The XPR fixture installs the real eosio.system contract, whose
+    # newaccount bills RAM; the native fixture accepts plain newaccount. A
+    # push that fails execution is now refused at admission (preflight), so
+    # post-cutover helpers must build a transaction this chain will execute.
+    probe_newaccount() {
+        if xpr_fixture_enabled; then
+            "$PROBE_BIN" newaccount-ram "$@"
+        else
+            "$PROBE_BIN" newaccount "$@"
+        fi
+    }
+    rpc_transaction_succeeded() { # response body
+        printf '%s' "$1" | python3 -c 'import json,sys; sys.exit(0 if "result" in json.load(sys.stdin) else 1)' 2>/dev/null
+    }
+
     # Submit $2 fresh accounts named from prefix $1, spaced so blocks form.
     send_txs() {
-        local prefix="$1" count="$2" i name info chain head head_id ref exp tx
+        local prefix="$1" count="$2" i name info chain head head_id ref exp tx out
         info="$(rpc_call "$rpc_url" '{"jsonrpc":"2.0","id":1,"method":"pulsevm.getInfo","params":{}}')" \
             || fail "verify-restarts: getInfo failed before submitting"
         read -r chain head head_id <<<"$(printf '%s' "$info" \
@@ -3030,9 +3045,11 @@ for _ in range(8):
     s = '12345'[e % 5] + s
     e //= 5
 print('$prefix' + s)")"
-            tx="$("$PROBE_BIN" newaccount "$chain" "$PULSEVM_PRODUCER_KEY" "$head" "$ref" "$exp" "$name")" \
+            tx="$(probe_newaccount "$chain" "$PULSEVM_PRODUCER_KEY" "$head" "$ref" "$exp" "$name")" \
                 || fail "verify-restarts: could not build a transaction"
-            rpc_call "$rpc_url" "$tx" >/dev/null || echo "handover: verify-restarts: a submission was refused (continuing)"
+            out="$(rpc_call "$rpc_url" "$tx" 2>/dev/null || true)"
+            rpc_transaction_succeeded "$out" \
+                || echo "handover: verify-restarts: a submission was refused (continuing): $out"
             # Rewrite one contract table row every time, at a size that varies. A
             # new account only appends. Rewriting a contract row frees its slot
             # and takes one again, the free-and-reuse a restart used to lose
@@ -3049,7 +3066,9 @@ print((n.to_bytes(2, 'big') + bytes([n % 251]) * length).hex())")"
             tx="$("$PROBE_BIN" raw "$chain" "$PULSEVM_PRODUCER_KEY" "$head" "$ref" \
                 "$((exp - churn_n - RANDOM % 1000))" "$churn_account" go "$churn_account" "$data_hex")" \
                 || fail "verify-restarts: could not build a contract call"
-            rpc_call "$rpc_url" "$tx" >/dev/null || echo "handover: verify-restarts: a contract call was refused (continuing)"
+            out="$(rpc_call "$rpc_url" "$tx" 2>/dev/null || true)"
+            rpc_transaction_succeeded "$out" \
+                || echo "handover: verify-restarts: a contract call was refused (continuing): $out"
             sleep 0.7
         done
     }
@@ -3076,19 +3095,21 @@ print((n.to_bytes(2, 'big') + bytes([n % 251]) * length).hex())")"
     # the churn contract, before any restart.
     local churn_account="rschurn" churn_n=0
     {
-        local info chain head head_id ref wasm_exp
+        local info chain head head_id ref wasm_exp out
         info="$(rpc_call "$rpc_url" '{"jsonrpc":"2.0","id":1,"method":"pulsevm.getInfo","params":{}}')" \
             || fail "verify-restarts: getInfo failed"
         read -r chain head head_id <<<"$(printf '%s' "$info" \
             | python3 -c 'import json,sys; r=json.load(sys.stdin)["result"]; print(r["chain_id"], r["head_block_num"], r["head_block_id"])')"
         ref="$(python3 -c "import sys; print(int.from_bytes(bytes.fromhex('$head_id')[8:12], 'little'))")"
         wasm_exp="$(($(date +%s) + 1800))"
-        rpc_call "$rpc_url" "$("$PROBE_BIN" newaccount "$chain" "$PULSEVM_PRODUCER_KEY" "$head" "$ref" "$wasm_exp" "$churn_account")" >/dev/null \
-            || fail "verify-restarts: could not create the churn account"
+        out="$(rpc_call "$rpc_url" "$(probe_newaccount "$chain" "$PULSEVM_PRODUCER_KEY" "$head" "$ref" "$wasm_exp" "$churn_account")" 2>/dev/null || true)"
+        rpc_transaction_succeeded "$out" \
+            || fail "verify-restarts: could not create the churn account: $out"
         sleep 5
-        rpc_call "$rpc_url" "$("$PROBE_BIN" setcode "$chain" "$PULSEVM_PRODUCER_KEY" "$head" "$ref" "$((wasm_exp - 1))" \
-            "$churn_account" "$SCRIPT_DIR/fixtures/churn.wasm")" >/dev/null \
-            || fail "verify-restarts: could not deploy the churn contract"
+        out="$(rpc_call "$rpc_url" "$("$PROBE_BIN" setcode "$chain" "$PULSEVM_PRODUCER_KEY" "$head" "$ref" "$((wasm_exp - 1))" \
+            "$churn_account" "$SCRIPT_DIR/fixtures/churn.wasm")" 2>/dev/null || true)"
+        rpc_transaction_succeeded "$out" \
+            || fail "verify-restarts: could not deploy the churn contract: $out"
         sleep 5
     }
 
@@ -3158,7 +3179,7 @@ print((n.to_bytes(2, 'big') + bytes([n % 251]) * length).hex())")"
     # first version of the state-sync stage sent to a different node and passed on
     # a build with the stall put back. Prints how many the node accepted.
     flood_node() { # node, seconds
-        local node="$1" stop_at=$((SECONDS + $2)) port chain_id url info chain head head_id ref exp tx name out accepted=0 tried=0
+        local node="$1" stop_at=$((SECONDS + $2)) port chain_id url info chain head head_id ref exp tx name out accepted=0 tried=0 first_refusal=""
         port="$(jq -er '.["http-port"]' "$netdir/node$node/configs/config.json")" || fail "faults: no http-port for node$node"
         chain_id="$(sed -E 's#.*/ext/bc/([^/]+)/rpc.*#\1#' <<<"$rpc_url")"
         url="http://127.0.0.1:$port/ext/bc/$chain_id/rpc"
@@ -3175,15 +3196,20 @@ for _ in range(8):
     s = '12345'[e % 5] + s
     e //= 5
 print('fl' + s)")"
-            tx="$("$PROBE_BIN" newaccount "$chain" "$PULSEVM_PRODUCER_KEY" "$head" "$ref" "$exp" "$name")" || continue
+            tx="$(probe_newaccount "$chain" "$PULSEVM_PRODUCER_KEY" "$head" "$ref" "$exp" "$name")" || continue
             tried=$((tried + 1))
             out="$(rpc_call "$url" "$tx" 2>/dev/null || true)"
-            if printf '%s' "$out" | python3 -c 'import json,sys; sys.exit(0 if "result" in json.load(sys.stdin) else 1)' 2>/dev/null; then
+            if rpc_transaction_succeeded "$out"; then
                 accepted=$((accepted + 1))
+            elif [[ -z "$first_refusal" ]]; then
+                first_refusal="${out:-<no response>}"
             fi
             sleep 0.3
         done
         echo "handover: faults: node$node's own pool took $accepted of $tried transactions sent straight to it"
+        if [[ -n "$first_refusal" ]]; then
+            echo "handover: faults: node$node's first refused transaction: $first_refusal"
+        fi
         echo "$accepted" >"$WORK_DIR/flood-accepted-$node"
     }
 
