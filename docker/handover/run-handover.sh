@@ -3129,15 +3129,17 @@ print((n.to_bytes(2, 'big') + bytes([n % 251]) * length).hex())")"
         rpc_transaction_succeeded "$out" \
             || fail "verify-restarts: could not create the churn account: $out"
         sleep 5
-        # A real eosio.system newaccount leaves the new account with no CPU/NET
-        # stake, so it cannot pay for its own setcode or churn actions. The
-        # producer delegatebw gives it both before it authorizes anything.
-        delegate_hex="$(eosio_delegatebw_hex eosio "$churn_account" 100000000 100000000)"
-        out="$(rpc_call "$rpc_url" "$("$PROBE_BIN" raw "$chain" "$PULSEVM_PRODUCER_KEY" "$head" "$ref" \
-            "$((wasm_exp - 1))" eosio delegatebw eosio "$delegate_hex")" 2>/dev/null || true)"
-        rpc_transaction_succeeded "$out" \
-            || fail "verify-restarts: could not delegate CPU/NET to the churn account: $out"
-        sleep 5
+        if xpr_fixture_enabled; then
+            # A real eosio.system newaccount leaves the new account with no
+            # CPU/NET stake, so it cannot pay for its own setcode or churn
+            # actions. The producer delegatebw gives it both first.
+            delegate_hex="$(eosio_delegatebw_hex eosio "$churn_account" 100000000 100000000)"
+            out="$(rpc_call "$rpc_url" "$("$PROBE_BIN" raw "$chain" "$PULSEVM_PRODUCER_KEY" "$head" "$ref" \
+                "$((wasm_exp - 1))" eosio delegatebw eosio "$delegate_hex")" 2>/dev/null || true)"
+            rpc_transaction_succeeded "$out" \
+                || fail "verify-restarts: could not delegate CPU/NET to the churn account: $out"
+            sleep 5
+        fi
         out="$(rpc_call "$rpc_url" "$("$PROBE_BIN" setcode "$chain" "$PULSEVM_PRODUCER_KEY" "$head" "$ref" "$((wasm_exp - 1))" \
             "$churn_account" "$SCRIPT_DIR/fixtures/churn.wasm")" 2>/dev/null || true)"
         rpc_transaction_succeeded "$out" \
