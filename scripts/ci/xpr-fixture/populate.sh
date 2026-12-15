@@ -280,6 +280,25 @@ def install(account, abi_path, wasm_path, signer=None):
     push_probe("setcode", [account, str(wasm_path)], signer=signer)
 
 
+def install_with_retries(account, abi_path, wasm_path, attempts=5, signer=None):
+    # Deploying eosio.system under amd64 emulation can exceed the source
+    # chain's 150 ms max_transaction_cpu_usage when a hosted runner is busy.
+    # The failure commits nothing and changes with load, so retry the deploy.
+    for attempt in range(1, attempts + 1):
+        try:
+            install(account, abi_path, wasm_path, signer=signer)
+            return
+        except SystemExit:
+            if attempt == attempts:
+                raise
+            print(
+                f"xpr-fixture: retrying {account} install after transient failure "
+                f"({attempt}/{attempts})",
+                file=sys.stderr,
+            )
+            time.sleep(2 * attempt)
+
+
 def feature_digests():
     supported = post("/v1/producer/get_supported_protocol_features", {})
     digests = {}
@@ -401,12 +420,12 @@ activated_features = sorted(
 # Deploy the REAL contracts. Token and msig first, then the real system
 # contract replaces xprfix on eosio (setcode/setabi stay native actions, but
 # every later call in this script goes through the real ABIs).
-install("eosio.token", system / "eosio.token.abi", system / "eosio.token.wasm")
-install("eosio.msig", system / "eosio.msig.abi", system / "eosio.msig.wasm")
-install("eosio", system / "eosio.system.abi", system / "eosio.system.wasm")
+install_with_retries("eosio.token", system / "eosio.token.abi", system / "eosio.token.wasm")
+install_with_retries("eosio.msig", system / "eosio.msig.abi", system / "eosio.msig.wasm")
+install_with_retries("eosio", system / "eosio.system.abi", system / "eosio.system.wasm")
 # eosio.proton goes last: while xprfix still sits on eosio its dispatcher
 # asserts action data <= 60 KiB, and the 83 KiB proton setcode exceeds it.
-install("eosio.proton", system / "eosio.proton.abi", system / "eosio.proton.wasm")
+install_with_retries("eosio.proton", system / "eosio.proton.abi", system / "eosio.proton.wasm")
 # eosio.msig must be privileged to execute approved proposals after the cut.
 raw_action("eosio", "setpriv", "eosio",
            pack_name("eosio.msig") + b"\x01", eosio_key)

@@ -3027,6 +3027,29 @@ cmd_verify_restarts() {
     rpc_transaction_succeeded() { # response body
         printf '%s' "$1" | python3 -c 'import json,sys; sys.exit(0 if "result" in json.load(sys.stdin) else 1)' 2>/dev/null
     }
+    eosio_delegatebw_hex() { # from receiver net-units cpu-units (4,XPR assets)
+        python3 -I - "$1" "$2" "$3" "$4" <<'PYEOF'
+import struct, sys
+def name_to_u64(s):
+    def sym(c):
+        if "a" <= c <= "z": return ord(c) - ord("a") + 6
+        if "1" <= c <= "5": return ord(c) - ord("1") + 1
+        return 0
+    v = 0
+    for i in range(12):
+        v = (v << 5) | sym(s[i] if i < len(s) else ".")
+    return (v << 4) | (sym(s[12]) if len(s) == 13 else 0)
+def asset(units):
+    symbol = 4
+    for i, ch in enumerate("XPR"):
+        symbol |= ord(ch) << (8 * (i + 1))
+    return struct.pack("<qQ", units, symbol)
+frm, to, net_units, cpu_units = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+data = (struct.pack("<Q", name_to_u64(frm)) + struct.pack("<Q", name_to_u64(to))
+        + asset(net_units) + asset(cpu_units) + b"\x00")
+print(data.hex())
+PYEOF
+    }
 
     # Submit $2 fresh accounts named from prefix $1, spaced so blocks form.
     send_txs() {
@@ -3095,7 +3118,7 @@ print((n.to_bytes(2, 'big') + bytes([n % 251]) * length).hex())")"
     # the churn contract, before any restart.
     local churn_account="rschurn" churn_n=0
     {
-        local info chain head head_id ref wasm_exp out
+        local info chain head head_id ref wasm_exp out delegate_hex
         info="$(rpc_call "$rpc_url" '{"jsonrpc":"2.0","id":1,"method":"pulsevm.getInfo","params":{}}')" \
             || fail "verify-restarts: getInfo failed"
         read -r chain head head_id <<<"$(printf '%s' "$info" \
@@ -3105,6 +3128,15 @@ print((n.to_bytes(2, 'big') + bytes([n % 251]) * length).hex())")"
         out="$(rpc_call "$rpc_url" "$(probe_newaccount "$chain" "$PULSEVM_PRODUCER_KEY" "$head" "$ref" "$wasm_exp" "$churn_account")" 2>/dev/null || true)"
         rpc_transaction_succeeded "$out" \
             || fail "verify-restarts: could not create the churn account: $out"
+        sleep 5
+        # A real eosio.system newaccount leaves the new account with no CPU/NET
+        # stake, so it cannot pay for its own setcode or churn actions. The
+        # producer delegatebw gives it both before it authorizes anything.
+        delegate_hex="$(eosio_delegatebw_hex eosio "$churn_account" 100000000 100000000)"
+        out="$(rpc_call "$rpc_url" "$("$PROBE_BIN" raw "$chain" "$PULSEVM_PRODUCER_KEY" "$head" "$ref" \
+            "$((wasm_exp - 1))" eosio delegatebw eosio "$delegate_hex")" 2>/dev/null || true)"
+        rpc_transaction_succeeded "$out" \
+            || fail "verify-restarts: could not delegate CPU/NET to the churn account: $out"
         sleep 5
         out="$(rpc_call "$rpc_url" "$("$PROBE_BIN" setcode "$chain" "$PULSEVM_PRODUCER_KEY" "$head" "$ref" "$((wasm_exp - 1))" \
             "$churn_account" "$SCRIPT_DIR/fixtures/churn.wasm")" 2>/dev/null || true)"
