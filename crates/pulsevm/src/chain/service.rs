@@ -4156,16 +4156,13 @@ mod tests {
             &chain_id,
         );
 
-        // nodeos answers 202 with the failure trace for a transaction it
-        // executed and rejected, whether or not the caller asked for one:
-        // `return_failure_trace` only governs a successful push's trace
-        // (Paul, 2026-12-16).
+        // An explicit `false` answers the typed error, as the conformance
+        // corpus records Leap doing.
         let (code, body) = send(&missing, false).await;
-        assert_eq!(code, 202, "{body}");
-        assert_eq!(body["processed"]["except"]["name"], "transaction_exception");
-        assert_eq!(body["processed"]["except"]["code"], 3_040_000);
+        assert_typed(code, &body, 500, 3_040_000, "transaction_exception");
 
-        // With the flag the answer is the same trace.
+        // With the flag nodeos answers 202 and puts the failure in
+        // `processed.except`.
         let (code, body) = send(&missing, true).await;
         assert_eq!(code, 202, "{body}");
         assert_eq!(body["transaction_id"], missing.id().to_string());
@@ -4173,6 +4170,17 @@ mod tests {
         assert_eq!(body["processed"]["except"]["name"], "transaction_exception");
         assert_eq!(body["processed"]["except"]["code"], 3_040_000);
         assert!(body["processed"]["receipt"].is_null());
+
+        // With the field absent nodeos defaults it to true and answers the
+        // same 202 trace (Paul, 2026-12-16).
+        let body = format!(
+            r#"{{"retry_trx":false,"transaction":{}}}"#,
+            push_body(&missing)
+        );
+        let (code, body) = nodeos_response(&service, "/v1/chain/send_transaction2", &body).await;
+        assert_eq!(code, 202, "{body}");
+        assert_eq!(body["processed"]["except"]["name"], "transaction_exception");
+        assert_eq!(body["processed"]["except"]["code"], 3_040_000);
 
         // Expiry is decided before execution, so it stays an error.
         let expired = action_tx(

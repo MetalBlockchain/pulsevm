@@ -465,11 +465,11 @@ fn raised_during_execution(error: &LeapError) -> bool {
 
 #[derive(Deserialize)]
 struct SendTransaction2Request {
-    // Accepted and ignored: a rejected push always carries its failure trace,
-    // as nodeos does. The flag only governs a successful push's trace, which
-    // this node does not produce.
+    // nodeos defaults this to true when the field is absent: a push with no
+    // `return_failure_trace` answers 202 with the failure trace, while an
+    // explicit `false` answers the typed error (Paul, 2026-12-16; the
+    // conformance corpus records Leap's explicit-false answer as 500).
     #[serde(default, deserialize_with = "opt_bool_flex")]
-    #[allow(dead_code)]
     return_failure_trace: Option<bool>,
     // Accepted and ignored: PulseVM gossips an admitted transaction to every
     // producer and `get_transaction_status` reports its fate, so there is no
@@ -519,11 +519,11 @@ pub(super) async fn handle_send_transaction2(rpc: &RpcService, body: &str) -> (i
         Err(e) => {
             let typed = LeapError::from_rpc(&e).unwrap_or(&TRANSACTION_EXCEPTION);
             // nodeos answers 202 with the failure trace for a transaction it
-            // executed and rejected, whether or not the caller asked for one:
-            // `return_failure_trace` only controls whether the trace is
-            // included for a *successful* push. Answering 500 here made a
-            // contract assert look like a node fault (Paul, 2026-12-16).
-            if raised_during_execution(typed) {
+            // executed and rejected when `return_failure_trace` is true, which
+            // is the default when the field is absent. An explicit `false`
+            // answers the typed error instead (Paul, 2026-12-16).
+            let wants_trace = req.return_failure_trace.unwrap_or(true);
+            if wants_trace && raised_during_execution(typed) {
                 let (block_num, block_time) = pending_block(rpc).await;
                 let except = except_value(typed, e.message());
                 return (

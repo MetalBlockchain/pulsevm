@@ -67,13 +67,14 @@ Notes on individual routes:
   `{id, signed_block_header}` (plus `block_extensions` with
   `include_extensions`).
 - `send_transaction2` answers 202 with `{transaction_id, processed}`. With
-  `return_failure_trace: true`, a failure raised while nodeos would execute the
-  transaction (a transaction exception, expiration too far, unsatisfied
-  authorization) is a 202 whose `processed.except` carries it; expiry, a
-  duplicate and an undecodable transaction stay errors, as in nodeos. Because
-  PulseVM runs a transaction only when its block is built, `processed` has no
-  receipt and no action traces: poll `get_transaction_status`. `retry_trx` is
-  accepted and ignored.
+  `return_failure_trace: true` — the default when the field is absent — a
+  failure raised while nodeos would execute the transaction (a transaction
+  exception, expiration too far, unsatisfied authorization) is a 202 whose
+  `processed.except` carries it; an explicit `false` answers the typed error
+  instead. Expiry, a duplicate and an undecodable transaction stay errors, as
+  in nodeos. Because PulseVM runs a transaction only when its block is built,
+  `processed` has no receipt and no action traces: poll
+  `get_transaction_status`. `retry_trx` is accepted and ignored.
 - **cleos (Leap 5.0.3) prints `failed transaction` for a push that was
   admitted.** cleos's `print_result` starts from `status = "failed"` and only
   replaces it with `processed.receipt.status` when `receipt` is an object
