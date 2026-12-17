@@ -313,7 +313,8 @@ impl PulseVmClient {
         if let Some(height) = p_chain_height {
             params["p_chain_height"] = json!(height);
         }
-        self.rpc_call("pulsevm.aggregateWarpMessage", Some(params)).await
+        self.rpc_call("pulsevm.aggregateWarpMessage", Some(params))
+            .await
     }
 }
 

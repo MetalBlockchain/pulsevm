@@ -74,13 +74,13 @@ use crate::chain::{
     apply_context::ApplyContext,
     id::Id,
     name::Name,
-    warp::WarpManager,
     protocol_features::{
         ProtocolExecutionContext,
         ProtocolFeature,
         ProtocolVersion,
     },
     transaction::Action,
+    warp::WarpManager,
     wasm_bulk_metering::BulkMemoryMetering,
     wasm_tunables::deterministic_tunables,
     webassembly::{

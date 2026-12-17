@@ -478,7 +478,9 @@ impl Vm for VirtualMachine {
             controller.configure_warp(network_id, subnet_id, signer, validator_source);
             controller
                 .configure_warp_aggregator(aggregator)
-                .map_err(|e| Status::internal(format!("could not configure ICM aggregator: {e}")))?;
+                .map_err(|e| {
+                    Status::internal(format!("could not configure ICM aggregator: {e}"))
+                })?;
 
             Ok::<_, Status>(controller.mempool_admission_state())
         })

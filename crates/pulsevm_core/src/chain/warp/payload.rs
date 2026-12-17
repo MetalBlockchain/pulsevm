@@ -5,8 +5,8 @@
 //! a leading version and a type id. Two payload kinds exist upstream:
 //!
 //! * `Hash` (type id 0) — attests to a 32-byte hash (e.g. a block id);
-//! * `AddressedCall` (type id 1) — a message *from* a specific on-chain address,
-//!   carrying an application payload. This is what smart-contract messaging uses.
+//! * `AddressedCall` (type id 1) — a message *from* a specific on-chain address, carrying an
+//!   application payload. This is what smart-contract messaging uses.
 //!
 //! The type-id order is significant: it is the registration order in
 //! AvalancheGo's payload codec and is part of the wire format.

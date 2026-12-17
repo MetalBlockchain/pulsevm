@@ -204,10 +204,10 @@ struct ApplyContextInner {
     // after execution so the node can sign them and a relayer can carry them to
     // the destination chain. See `chain::warp`.
     emitted_warp_messages: Vec<Vec<u8>>,
-    notified: VecDeque<(Name, u32)>,             // List of notified accounts
-    inline_actions: Vec<u32>,                    // List of inline actions
-    context_free_inline_actions: Vec<u32>,       // List of context-free inline actions
-    recurse_depth: u32,                          // The current recursion depth
+    notified: VecDeque<(Name, u32)>, // List of notified accounts
+    inline_actions: Vec<u32>,        // List of inline actions
+    context_free_inline_actions: Vec<u32>, // List of context-free inline actions
+    recurse_depth: u32,              // The current recursion depth
     // The arena mints the key-value iterator handles a contract sees.
     arena_keyval_cache: ArenaIteratorCache,
     // The arena keeps a separate iterator cache per secondary-index type, mirroring

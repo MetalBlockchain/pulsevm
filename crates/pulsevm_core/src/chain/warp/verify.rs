@@ -6,8 +6,8 @@
 //!
 //! 1. resolves which validators signed (from the bitset);
 //! 2. checks their combined stake meets the quorum threshold;
-//! 3. aggregates their public keys and verifies the single aggregate signature
-//!    over the unsigned message bytes.
+//! 3. aggregates their public keys and verifies the single aggregate signature over the unsigned
+//!    message bytes.
 //!
 //! Steps 2 and 3 are both required: a valid signature from too little stake is
 //! rejected, and sufficient stake with an invalid signature is rejected.
@@ -206,8 +206,14 @@ mod tests {
         let vals = vec![keyed(1, 67), keyed(2, 33)];
         // Canonical index of the 67-weight validator:
         let set_preview = CanonicalValidatorSet::new(vec![
-            Validator { public_key: vals[0].sk.public_key(), weight: 67 },
-            Validator { public_key: vals[1].sk.public_key(), weight: 33 },
+            Validator {
+                public_key: vals[0].sk.public_key(),
+                weight: 67,
+            },
+            Validator {
+                public_key: vals[1].sk.public_key(),
+                weight: 33,
+            },
         ]);
         let heavy_idx = set_preview
             .validators()
@@ -234,7 +240,10 @@ mod tests {
         let vals = vec![keyed(1, 10), keyed(2, 10)];
         let (mut msg, set) = build(&vals, &[0, 1], b"hi".to_vec());
         msg.unsigned.payload = b"tampered".to_vec();
-        assert_eq!(verify_message(&msg, &set), Err(VerifyError::InvalidSignature));
+        assert_eq!(
+            verify_message(&msg, &set),
+            Err(VerifyError::InvalidSignature)
+        );
     }
 
     #[test]
@@ -244,7 +253,10 @@ mod tests {
         let vals = vec![keyed(1, 10), keyed(2, 10), keyed(3, 10)];
         let (mut msg, set) = build(&vals, &[0, 1], b"hi".to_vec());
         msg.signature.signers = SignerBitset::from_indices(&[0, 1, 2]).as_bytes().to_vec();
-        assert_eq!(verify_message(&msg, &set), Err(VerifyError::InvalidSignature));
+        assert_eq!(
+            verify_message(&msg, &set),
+            Err(VerifyError::InvalidSignature)
+        );
     }
 
     #[test]

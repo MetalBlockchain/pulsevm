@@ -3,16 +3,14 @@
 //!
 //! Two intrinsics, mirroring AvalancheGo's Warp precompile:
 //!
-//! * [`pulse_send_warp_message`] — a contract emits a cross-chain message. The VM
-//!   builds an `AddressedCall` from the *calling contract account* and the given
-//!   payload, wraps it in an `UnsignedMessage` stamped with this chain's Avalanche
-//!   network and blockchain id, records it for the node to sign / a relayer to
-//!   carry, and returns the message id.
-//! * [`pulse_verify_warp_message`] — a contract verifies a fully-signed inbound
-//!   message. Verification is *stateless* (aggregate BLS + weighted quorum
-//!   against the source subnet's validator set); on success the authenticated
-//!   `(id, source_chain_id, source_address, payload)` is returned for the
-//!   contract to act on and to dedup against replays.
+//! * [`pulse_send_warp_message`] — a contract emits a cross-chain message. The VM builds an
+//!   `AddressedCall` from the *calling contract account* and the given payload, wraps it in an
+//!   `UnsignedMessage` stamped with this chain's Avalanche network and blockchain id, records it
+//!   for the node to sign / a relayer to carry, and returns the message id.
+//! * [`pulse_verify_warp_message`] — a contract verifies a fully-signed inbound message.
+//!   Verification is *stateless* (aggregate BLS + weighted quorum against the source subnet's
+//!   validator set); on success the authenticated `(id, source_chain_id, source_address, payload)`
+//!   is returned for the contract to act on and to dedup against replays.
 //!
 //! Both require the node to have been configured with its Avalanche network
 //! context (see `WasmRuntime::set_warp_manager`); without it they trap.
@@ -41,8 +39,7 @@ use crate::chain::{
 /// The payload length is whatever remains after the header — the contract learns
 /// the total length from the function's return value.
 fn encode_verified(v: &VerifiedMessage) -> Vec<u8> {
-    let mut out =
-        Vec::with_capacity(32 + 32 + 4 + v.source_address.len() + v.payload.len());
+    let mut out = Vec::with_capacity(32 + 32 + 4 + v.source_address.len() + v.payload.len());
     out.extend_from_slice(&v.id);
     out.extend_from_slice(&v.source_chain_id);
     out.extend_from_slice(&(v.source_address.len() as u32).to_le_bytes());
@@ -102,11 +99,11 @@ pub fn pulse_send_warp_message(
 /// `pulse_verify_warp_message(message, message_len, out, out_len) -> i32`.
 ///
 /// Verifies a signed inbound warp message. Returns:
-/// * `-1` if the message is malformed or fails verification (bad signature,
-///   insufficient validator weight, unknown source chain, wrong network);
-/// * otherwise the total length of the encoded [`encode_verified`] result. Up to
-///   `out_len` bytes are written to `out_ptr`; if the return value exceeds
-///   `out_len` the contract should retry with a larger buffer.
+/// * `-1` if the message is malformed or fails verification (bad signature, insufficient validator
+///   weight, unknown source chain, wrong network);
+/// * otherwise the total length of the encoded [`encode_verified`] result. Up to `out_len` bytes
+///   are written to `out_ptr`; if the return value exceeds `out_len` the contract should retry with
+///   a larger buffer.
 ///
 /// Verification holds no state — replay protection is the contract's job, keyed
 /// on the returned message id.

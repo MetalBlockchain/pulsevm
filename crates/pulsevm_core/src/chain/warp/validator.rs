@@ -181,7 +181,10 @@ mod tests {
         // Bit 8 set => integer value 256 => big-endian [0x01, 0x00].
         assert_eq!(SignerBitset::from_indices(&[8]).as_bytes(), &[0x01, 0x00]);
         // Bits 0 and 8 => 257 => [0x01, 0x01].
-        assert_eq!(SignerBitset::from_indices(&[0, 8]).as_bytes(), &[0x01, 0x01]);
+        assert_eq!(
+            SignerBitset::from_indices(&[0, 8]).as_bytes(),
+            &[0x01, 0x01]
+        );
     }
 
     #[test]
@@ -195,11 +198,24 @@ mod tests {
     #[test]
     fn canonical_order_sorts_by_pubkey() {
         let set = CanonicalValidatorSet::new(vec![
-            Validator { public_key: pk(3), weight: 10 },
-            Validator { public_key: pk(1), weight: 20 },
-            Validator { public_key: pk(2), weight: 30 },
+            Validator {
+                public_key: pk(3),
+                weight: 10,
+            },
+            Validator {
+                public_key: pk(1),
+                weight: 20,
+            },
+            Validator {
+                public_key: pk(2),
+                weight: 30,
+            },
         ]);
-        let keys: Vec<[u8; 48]> = set.validators().iter().map(|v| v.public_key.to_bytes()).collect();
+        let keys: Vec<[u8; 48]> = set
+            .validators()
+            .iter()
+            .map(|v| v.public_key.to_bytes())
+            .collect();
         let mut sorted = keys.clone();
         sorted.sort();
         assert_eq!(keys, sorted);
@@ -209,8 +225,14 @@ mod tests {
     #[test]
     fn duplicate_keys_merged() {
         let set = CanonicalValidatorSet::new(vec![
-            Validator { public_key: pk(5), weight: 10 },
-            Validator { public_key: pk(5), weight: 15 },
+            Validator {
+                public_key: pk(5),
+                weight: 10,
+            },
+            Validator {
+                public_key: pk(5),
+                weight: 15,
+            },
         ]);
         assert_eq!(set.len(), 1);
         assert_eq!(set.total_weight(), 25);
@@ -219,8 +241,14 @@ mod tests {
     #[test]
     fn select_rejects_out_of_range_bits() {
         let set = CanonicalValidatorSet::new(vec![
-            Validator { public_key: pk(1), weight: 10 },
-            Validator { public_key: pk(2), weight: 10 },
+            Validator {
+                public_key: pk(1),
+                weight: 10,
+            },
+            Validator {
+                public_key: pk(2),
+                weight: 10,
+            },
         ]);
         // Bit 5 set but only 2 validators exist.
         assert!(set.select(&SignerBitset::from_indices(&[5])).is_none());
@@ -229,9 +257,18 @@ mod tests {
     #[test]
     fn select_sums_weight() {
         let set = CanonicalValidatorSet::new(vec![
-            Validator { public_key: pk(1), weight: 10 },
-            Validator { public_key: pk(2), weight: 20 },
-            Validator { public_key: pk(3), weight: 40 },
+            Validator {
+                public_key: pk(1),
+                weight: 10,
+            },
+            Validator {
+                public_key: pk(2),
+                weight: 20,
+            },
+            Validator {
+                public_key: pk(3),
+                weight: 40,
+            },
         ]);
         // Select canonical indices 0 and 2 by iterating; weight depends on order.
         let (selected, weight) = set.select(&SignerBitset::from_indices(&[0, 2])).unwrap();

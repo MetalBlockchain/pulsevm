@@ -1,12 +1,12 @@
 //! ICM / warp message envelopes, matching AvalancheGo `warp`.
 //!
-//! * [`UnsignedMessage`] is what a source chain produces and validators sign. Its
-//!   id — a sha256 over the codec bytes — is what a relayer asks validators to
-//!   sign and what a destination chain checks for replay.
-//! * [`BitSetSignature`] is the aggregated BLS signature plus a bitset naming
-//!   which validators (by index into the canonical set) contributed.
-//! * [`Message`] pairs an unsigned message with its signature — the fully
-//!   relayed artifact a destination chain verifies.
+//! * [`UnsignedMessage`] is what a source chain produces and validators sign. Its id — a sha256
+//!   over the codec bytes — is what a relayer asks validators to sign and what a destination chain
+//!   checks for replay.
+//! * [`BitSetSignature`] is the aggregated BLS signature plus a bitset naming which validators (by
+//!   index into the canonical set) contributed.
+//! * [`Message`] pairs an unsigned message with its signature — the fully relayed artifact a
+//!   destination chain verifies.
 
 use pulsevm_crypto::bls::SIGNATURE_LEN;
 use sha2::{

@@ -4,15 +4,14 @@
 //! [`UnsignedMessage`] but the *signature* over it is produced by the validator's
 //! BLS key. Where that key lives depends on deployment:
 //!
-//! * **Local / dev / single-node** — the key is available to the process, so we
-//!   sign in-process with real `blst` ([`LocalBlsSigner`]). This is genuine
-//!   end-to-end BLS: the resulting signature verifies under [`super::verify`] and
-//!   under a real MetalGo validator.
-//! * **Production rpcchainvm** — the secret key stays inside MetalGo and never
-//!   reaches the VM (PulseVM only receives the *public* key at `Initialize`, see
-//!   `vm.proto` `public_key`). Signing then happens over gRPC against MetalGo's
-//!   warp signer service. That transport implements the same [`WarpSigner`] trait
-//!   so the rest of the VM is identical regardless of where the key lives.
+//! * **Local / dev / single-node** — the key is available to the process, so we sign in-process
+//!   with real `blst` ([`LocalBlsSigner`]). This is genuine end-to-end BLS: the resulting signature
+//!   verifies under [`super::verify`] and under a real MetalGo validator.
+//! * **Production rpcchainvm** — the secret key stays inside MetalGo and never reaches the VM
+//!   (PulseVM only receives the *public* key at `Initialize`, see `vm.proto` `public_key`). Signing
+//!   then happens over gRPC against MetalGo's warp signer service. That transport implements the
+//!   same [`WarpSigner`] trait so the rest of the VM is identical regardless of where the key
+//!   lives.
 //!
 //! Modeling this as a trait keeps the key-custody decision out of the messaging
 //! logic: [`crate::chain::warp`] only ever asks a `WarpSigner` to sign.
@@ -79,8 +78,7 @@ impl LocalBlsSigner {
     /// Derive a signer deterministically from input keying material. Convenient
     /// for tests and reproducible local clusters.
     pub fn from_ikm(ikm: &[u8]) -> Result<Self, WarpSignerError> {
-        let sk = SecretKey::from_ikm(ikm)
-            .map_err(|e| WarpSignerError::Transport(e.to_string()))?;
+        let sk = SecretKey::from_ikm(ikm).map_err(|e| WarpSignerError::Transport(e.to_string()))?;
         Ok(Self::new(sk))
     }
 }
