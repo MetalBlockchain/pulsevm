@@ -40,8 +40,12 @@ use super::{
 };
 use crate::{
     api::leap_error::{
+        EOSIO_ASSERT_MESSAGE,
         INVALID_REF_BLOCK,
+        MISSING_AUTH,
+        TX_CPU_USAGE_EXCEEDED,
         TX_EXP_TOO_FAR,
+        TX_NET_USAGE_EXCEEDED,
         UNSATISFIED_AUTHORIZATION,
     },
     chain::RpcService,
@@ -441,12 +445,16 @@ async fn pending_block(rpc: &RpcService) -> (u32, String) {
     }
 }
 
-/// Failures nodeos reports inside a trace when the caller asks for one: the
-/// ones raised while it executes the transaction. Expiry, a duplicate and an
-/// undecodable transaction are decided before execution and stay errors.
+/// Failures nodeos reports inside a trace: the ones raised while it executes
+/// the transaction. Expiry, a duplicate and an undecodable transaction are
+/// decided before execution and stay errors.
 fn raised_during_execution(error: &LeapError) -> bool {
     [
         &TRANSACTION_EXCEPTION,
+        &EOSIO_ASSERT_MESSAGE,
+        &MISSING_AUTH,
+        &TX_NET_USAGE_EXCEEDED,
+        &TX_CPU_USAGE_EXCEEDED,
         &TX_EXP_TOO_FAR,
         &INVALID_REF_BLOCK,
         &UNSATISFIED_AUTHORIZATION,
@@ -457,7 +465,11 @@ fn raised_during_execution(error: &LeapError) -> bool {
 
 #[derive(Deserialize)]
 struct SendTransaction2Request {
+    // Accepted and ignored: a rejected push always carries its failure trace,
+    // as nodeos does. The flag only governs a successful push's trace, which
+    // this node does not produce.
     #[serde(default, deserialize_with = "opt_bool_flex")]
+    #[allow(dead_code)]
     return_failure_trace: Option<bool>,
     // Accepted and ignored: PulseVM gossips an admitted transaction to every
     // producer and `get_transaction_status` reports its fate, so there is no
@@ -506,7 +518,12 @@ pub(super) async fn handle_send_transaction2(rpc: &RpcService, body: &str) -> (i
         }
         Err(e) => {
             let typed = LeapError::from_rpc(&e).unwrap_or(&TRANSACTION_EXCEPTION);
-            if req.return_failure_trace == Some(true) && raised_during_execution(typed) {
+            // nodeos answers 202 with the failure trace for a transaction it
+            // executed and rejected, whether or not the caller asked for one:
+            // `return_failure_trace` only controls whether the trace is
+            // included for a *successful* push. Answering 500 here made a
+            // contract assert look like a node fault (Paul, 2026-12-16).
+            if raised_during_execution(typed) {
                 let (block_num, block_time) = pending_block(rpc).await;
                 let except = except_value(typed, e.message());
                 return (

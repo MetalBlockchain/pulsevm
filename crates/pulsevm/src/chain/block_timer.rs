@@ -33,6 +33,11 @@ const SLOT: Duration = Duration::from_millis(500);
 /// unknown); the timer then skips the slot rather than wait for a lock.
 pub type HeadAgeProbe = Arc<dyn Fn() -> Option<Duration> + Send + Sync>;
 
+/// Height of the block the next build would produce. `None` means "can't tell
+/// right now"; the timer then treats every pooled transaction as retryable
+/// rather than risk never waking the builder.
+pub type NextBlockHeightProbe = Arc<dyn Fn() -> Option<u32> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct BlockTimer {
     pub production_enabled: bool,
@@ -48,6 +53,9 @@ pub struct BlockTimer {
     pub heartbeat_interval: Duration,
     /// Without one the timer never asks for an empty block.
     pub head_age: Option<HeadAgeProbe>,
+    /// The height the next build would produce, so the timer can skip waking
+    /// the builder for transactions still backing off after a failed attempt.
+    pub next_block_height: Option<NextBlockHeightProbe>,
 }
 
 impl BlockTimer {
@@ -61,6 +69,7 @@ impl BlockTimer {
             block_timer: Arc::new(RwLock::new(None)),
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
             head_age: None,
+            next_block_height: None,
         }
     }
 
@@ -126,9 +135,22 @@ impl BlockTimer {
             self.mempool.read().await.has_transactions()
         };
 
-        if has_transactions {
+        if has_transactions && self.has_retryable_transactions().await {
             self.request_transaction_build().await;
         }
+    }
+
+    /// Whether the pool holds a transaction the next build would actually run.
+    /// A transaction backing off after a failed attempt is still pooled, but
+    /// waking the builder for it only re-runs it against unchanged state: that
+    /// is what turned one failing transaction into a block every 500 ms for ten
+    /// minutes (Paul, 2026-12-16). Without a height probe every pooled
+    /// transaction counts, so the builder is never starved.
+    async fn has_retryable_transactions(&self) -> bool {
+        let Some(height) = self.next_block_height.as_ref().and_then(|probe| probe()) else {
+            return true;
+        };
+        self.mempool.read().await.has_retryable_transactions(height)
     }
 
     pub async fn wait_for_block_build(&self) {

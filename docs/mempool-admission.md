@@ -69,10 +69,13 @@ For a new packed transaction, `RpcService::admit_transaction` performs:
    pass, as at execution.
 4. Still on the blocking pool, take the controller write lock and execute the
    transaction speculatively against the node's current state, rolling back the
-   arena session on both success and failure. A failure is refused to the sender
-   with the nodeos transaction exception and never enters the mempool. A
-   transaction that is valid but does not fit the pending block is admitted: it
-   belongs in a later block.
+   arena session on both success and failure. The node's own pooled
+   transactions are replayed ahead of it inside that same rolled-back session,
+   so a transaction that depends on one already admitted is preflighted against
+   the state it will actually see — as nodeos does with its pending block. A
+   failure is refused to the sender with the nodeos exception type for that
+   failure and never enters the mempool. A transaction that is valid but does
+   not fit the pending block is admitted: it belongs in a later block.
 5. Take the mempool write lock, prune if necessary, and atomically perform the
    final ID/capacity check and insertion. A full pool is an **error** to the
    sender (`mempool refused transaction: …`), not a silent "accepted": `issueTx`
@@ -98,7 +101,11 @@ it never changes `status` and is not final. A transaction that does not fit the
 block being built, or that fails later against changed state, stays pooled until
 its expiry: the builder returns it for the next block instead of dropping it, so
 a burst larger than one block is included across consecutive blocks instead of
-losing its tail. This status is advisory and not part of a block. An accepted
+losing its tail. A transaction that failed against unchanged state is not
+retried on the very next block: it backs off for a few blocks (doubling per
+consecutive failure, capped) and the block timer does not wake the builder for
+it, so one failing transaction cannot turn the chain into a block every slot for
+its whole lifetime. This status is advisory and not part of a block. An accepted
 inclusion overrides it, so confirm payments from the block or history.
 
 `expired` is final: it is reported only once no block can include the

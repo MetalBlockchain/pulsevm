@@ -218,6 +218,16 @@ def judge_election(doc):
              "election evidence needs schedule_versions proving an election ran")
     _require(max(versions) > min(versions),
              f"no election occurred: schedule versions did not advance ({versions!r})")
+    # B03 tests #122: a schedule change that removes every validator must not
+    # halt the chain. Evidence that did not reach that condition proves nothing
+    # about it, so it is not a pass. The small-shape fixture cannot reach it
+    # (the contract refuses to propose a schedule with no validator), which is
+    # why this is recorded as a known-open bug rather than a green gate
+    # (Paul, 2026-12-16).
+    _require(doc.get("reproduces_122") is True,
+             "B03 did not reproduce #122: the fixture never proposed a schedule "
+             "that removes every validator, so continued production proves "
+             "nothing about the halt condition")
     # B03: >=10 blocks in the 2 min after the election boundary, or a WARN
     # refusing the promotion while the chain still produces.
     if blocks >= 10:
@@ -462,17 +472,20 @@ def self_test():
 
     check("election with 10 blocks after boundary passes",
           lambda: judge_election({"blocks_in_2min_after_boundary": 10,
-                                  "schedule_versions": [0, 1]}), True)
+                                  "schedule_versions": [0, 1],
+                                  "reproduces_122": True}), True)
     check("election halt (0 blocks, no WARN) fails",
           lambda: judge_election({"blocks_in_2min_after_boundary": 0,
                                    "schedule_versions": [0, 1],
                                    "warn_refused_promotion": False,
-                                   "still_producing": False}), False)
+                                   "still_producing": False,
+                                   "reproduces_122": True}), False)
     check("WARN refusing promotion while producing passes",
           lambda: judge_election({"blocks_in_2min_after_boundary": 4,
                                    "schedule_versions": [0, 1],
                                    "warn_refused_promotion": True,
-                                   "still_producing": True}), True)
+                                   "still_producing": True,
+                                   "reproduces_122": True}), True)
     check("evidence without an election fails",
           lambda: judge_election({"blocks_in_2min_after_boundary": 120,
                                   "schedule_versions": [0, 0]}), False)
@@ -480,6 +493,14 @@ def self_test():
           lambda: judge_election({"blocks_in_2min_after_boundary": 0,
                                    "warn_refused_promotion": True,
                                    "still_producing": False}), False)
+    # Paul, 2026-12-16: evidence that never reached the #122 condition (a
+    # schedule change that removes every validator) must not pass, however
+    # healthy the chain looks.
+    check("continued production without reproducing #122 fails",
+          lambda: judge_election({"blocks_in_2min_after_boundary": 120,
+                                  "schedule_versions": [0, 1],
+                                  "still_producing": True,
+                                  "reproduces_122": False}), False)
 
     check("msig points at Paul's totals pass",
           lambda: judge_msig_points({"propose_points": dict(MSIG_PROPOSE_POINTS)}), True)

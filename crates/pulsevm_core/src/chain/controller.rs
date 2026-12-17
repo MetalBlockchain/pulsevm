@@ -118,6 +118,11 @@ use pulsevm_constants::{
 /// Written into the database directory once a migration restore has passed
 /// every restore-only check; names the checkpoint hash it covers.
 const RESTORE_VERIFIED_MARKER: &str = "migration-restore-verified";
+/// How many of the most recently admitted pooled transactions push preflight
+/// replays ahead of a transaction that failed against committed state. Bounds
+/// the work one push can cause under the controller lock; a dependent pair is
+/// almost always adjacent in the queue.
+const MAX_PREFLIGHT_POOL_REPLAY: usize = 16;
 
 const DISABLE_DEFERRED_TRXS_STAGE_1_FEATURE_DIGEST: [u8; 32] = [
     0xfc, 0xe5, 0x7d, 0x23, 0x31, 0x66, 0x73, 0x53, 0xa0, 0xea, 0xc6, 0xb4, 0x20, 0x9b, 0x67, 0xb8,
@@ -1750,6 +1755,12 @@ impl Controller {
         Some(std::time::Duration::from_millis(u64::from(slots) * 500))
     }
 
+    /// Height of the block the next build would produce, for the block timer's
+    /// retry-backoff check.
+    pub fn next_block_height(&self) -> u32 {
+        BlockHeader::num_from_id(&self.preferred_id).saturating_add(1)
+    }
+
     pub fn block_production_enabled(&self) -> bool {
         self.node_config
             .as_ref()
@@ -3302,6 +3313,14 @@ impl Controller {
                 deferred.push(transaction);
                 continue;
             }
+            // A transaction that failed against unchanged state is not retried
+            // until the chain has advanced past its backoff. Re-running it on
+            // every block cost 250-305 attempts per transaction and a tenfold
+            // block rate for ten minutes (Paul, 2026-12-16).
+            if !mempool.is_retryable(transaction.id(), block_height) {
+                deferred.push(transaction);
+                continue;
+            }
 
             db.arena_start_undo_session(); // open the per-transaction session
             let transaction_result = self.execute_transaction_with_protocol(
@@ -3355,7 +3374,11 @@ impl Controller {
                     // A transaction that passed push preflight but fails later
                     // stays pooled until its expiry, so an order-dependent
                     // transaction can succeed once its predecessor lands and
-                    // the reported status remains admitted with a reason.
+                    // the reported status remains admitted with a reason. It is
+                    // not retried on the very next block: the state it failed
+                    // against has not changed yet, so the attempt would fail
+                    // again and only cost the producer work.
+                    mempool.defer_retry(transaction.id(), block_height);
                     deferred.push(transaction);
                 }
             }
@@ -5028,10 +5051,55 @@ impl Controller {
     /// the same error block production would produce; unlike `push_transaction`
     /// it does not retain a subjective bill, because a refused push was never
     /// admitted and must not charge the payer for an attempt.
+    ///
+    /// `pending` is the node's own pooled transactions, in execution order.
+    /// They are replayed ahead of `transaction` inside the same rolled-back
+    /// session, so a transaction that depends on one already admitted is
+    /// preflighted against the state it will actually see, as nodeos does with
+    /// its pending block. Without this, a client that sends two dependent
+    /// transactions back to back had the second refused at push (Paul,
+    /// 2026-12-16: 40 of 40 refused where nodeos accepted all 40).
     pub fn preflight_transaction_for_mempool(
         &mut self,
         transaction: &PackedTransaction,
         pending_block_timestamp: &BlockTimestamp,
+        pending: &[PackedTransaction],
+    ) -> Result<(), ChainError> {
+        // Try the transaction against committed state first: that is the common
+        // case and costs one execution. Only a transaction that fails there is
+        // retried on top of the pooled transactions, so a dependent pair is
+        // accepted without making every push pay for a pool replay.
+        let direct = self.preflight_against_state(transaction, pending_block_timestamp, &[]);
+        match direct {
+            Ok(()) => Ok(()),
+            Err(error) if pending.is_empty() || error.is_block_resource_exhausted() => Err(error),
+            Err(direct_error) => {
+                // Replay the most recently admitted transactions ahead of this
+                // one, bounded so a large pool cannot turn one push into a long
+                // replay under the controller lock. A dependent pair is almost
+                // always adjacent in the queue.
+                let start = pending.len().saturating_sub(MAX_PREFLIGHT_POOL_REPLAY);
+                match self.preflight_against_state(
+                    transaction,
+                    pending_block_timestamp,
+                    &pending[start..],
+                ) {
+                    Ok(()) => Ok(()),
+                    // Report the direct failure: it is the one the sender would
+                    // see without the pool, and the replay only adds state.
+                    Err(_) => Err(direct_error),
+                }
+            }
+        }
+    }
+
+    /// Execute `transaction` speculatively against the preferred state with
+    /// `pending` replayed ahead of it, then roll every effect back.
+    fn preflight_against_state(
+        &mut self,
+        transaction: &PackedTransaction,
+        pending_block_timestamp: &BlockTimestamp,
+        pending: &[PackedTransaction],
     ) -> Result<(), ChainError> {
         let parent_id = self.preferred_id;
         let mut replay_mempool = Mempool::new();
@@ -5046,6 +5114,29 @@ impl Controller {
         if let Err(error) = self.prepare_protocol_execution() {
             db.arena_undo();
             return Err(error);
+        }
+        // Replay the pooled transactions ahead of this one. Each runs in its
+        // own nested session so a pooled transaction that fails (it may be
+        // waiting on state that has not arrived) leaves no trace and does not
+        // stop the replay: only the new transaction's own failure is reported.
+        for pooled in pending {
+            if pooled.id() == transaction.id() {
+                continue;
+            }
+            db.arena_start_undo_session();
+            let replayed = self.execute_transaction_with_protocol(
+                pooled,
+                protocol_context,
+                pending_block_timestamp,
+                &BlockStatus::Building,
+                TransactionResourceMode::Preflight,
+                AuthorizationCheck::Required,
+                None,
+            );
+            match replayed {
+                Ok(_) => db.arena_squash(),
+                Err(_) => db.arena_undo(),
+            }
         }
         let result = self.execute_transaction_with_protocol(
             transaction,
@@ -19655,7 +19746,7 @@ mod tests {
         let pending_slot = timestamp.slot().saturating_add(1);
 
         let good = create_account(&private_key, Name::from_str("preflight")?, chain_id.clone())?;
-        controller.preflight_transaction_for_mempool(&good, &timestamp)?;
+        controller.preflight_transaction_for_mempool(&good, &timestamp, &[])?;
         assert!(
             !controller
                 .database()
@@ -19669,7 +19760,7 @@ mod tests {
 
         let failing = create_account(&private_key, Name::from_str("pulse")?, chain_id)?;
         let error = controller
-            .preflight_transaction_for_mempool(&failing, &timestamp)
+            .preflight_transaction_for_mempool(&failing, &timestamp, &[])
             .expect_err("creating the existing pulse account must fail execution");
         assert!(error.to_string().contains("already taken"), "{error}");
 
@@ -19689,6 +19780,64 @@ mod tests {
             SubjectiveBill::default(),
             "a refused push must not leave a node-local bill"
         );
+        Ok(())
+    }
+
+    // Paul, 2026-12-16: a client that sends two dependent transactions back to
+    // back works on Leap and lost the second one here, because the preflight
+    // ran against committed state and could not see the first. Replaying the
+    // pooled transactions ahead of the new one closes the same-node case.
+    #[tokio::test]
+    async fn preflight_sees_a_pooled_transaction_the_new_one_depends_on() -> Result<(), ChainError>
+    {
+        let (mut controller, private_key, chain_id, _temp) = init_test_controller()?;
+        let timestamp = controller.last_accepted_block().timestamp().clone();
+
+        // The first transaction creates `alice`; the second rotates alice's
+        // active permission, which cannot succeed until alice exists.
+        let create = create_account(&private_key, Name::from_str("alice")?, chain_id.clone())?;
+        let alice = Name::from_str("alice")?;
+        let rotated = Authority::new(
+            1,
+            vec![KeyWeight::new(private_key.get_public_key().into_k1(), 1)],
+            vec![],
+            vec![],
+        );
+        let rotate = Transaction::new(
+            TransactionHeader::new(TimePointSec::maximum(), 0, 0, 0u32.into(), 0, 0u32.into()),
+            vec![],
+            vec![Action::new(
+                PULSE_NAME,
+                UPDATEAUTH_NAME,
+                UpdateAuth {
+                    account: alice,
+                    permission: ACTIVE_NAME,
+                    parent: Name::from_str("owner")?,
+                    auth: rotated,
+                }
+                .pack()
+                .unwrap(),
+                vec![PermissionLevel::new(alice.as_u64(), ACTIVE_NAME.as_u64())],
+            )],
+        )
+        .sign(&private_key, &chain_id)?;
+        let rotate = PackedTransaction::from_signed_transaction(rotate)?;
+
+        // Against committed state alone the dependent transaction fails: alice
+        // does not exist yet.
+        let error = controller
+            .preflight_transaction_for_mempool(&rotate, &timestamp, &[])
+            .expect_err("the dependent transaction cannot succeed before its predecessor");
+        assert!(
+            error.to_string().contains("alice") || error.to_string().contains("does not exist"),
+            "unexpected error: {error}"
+        );
+
+        // With the predecessor pooled ahead of it, the same transaction passes.
+        controller.preflight_transaction_for_mempool(&rotate, &timestamp, &[create])?;
+
+        // And the replay left no trace: alice still does not exist.
+        assert!(!controller.database().arena_account_exists(alice.as_u64()));
         Ok(())
     }
 

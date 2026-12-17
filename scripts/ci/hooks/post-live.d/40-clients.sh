@@ -25,7 +25,7 @@ if [[ "${1:-}" == --self-test ]]; then
     node "$clients/required-keys.mjs" --self-test
     node "$clients/idle-expiry.mjs" --self-test
     tmp="$(mktemp -d)"
-    python3 -I -c 'import json,sys; msg="transaction error: apply error: eosio assert failed: overdrawn balance"; body={"code":500,"message":"Internal Service Error","error":{"code":3040000,"name":"transaction_exception","what":"Transaction exception","details":[{"message":msg}]}}; json.dump({"overdraft":{"nodes":{"node1":{"http_status":500,"body":body}}}}, open(sys.argv[1],"w"))' "$tmp/responses.json"
+    python3 -I -c 'import json,sys; msg="transaction error: apply error: eosio assert failed: overdrawn balance"; body={"code":500,"message":"Internal Service Error","error":{"code":3050003,"name":"eosio_assert_message_exception","what":"eosio_assert_message assertion failure","details":[{"message":msg}]}}; json.dump({"overdraft":{"nodes":{"node1":{"http_status":500,"body":body}}}}, open(sys.argv[1],"w"))' "$tmp/responses.json"
     node "$clients/client-matrix.mjs" --responses "$tmp/responses.json"
     rm -rf "$tmp"
     echo "post-live clients: self-test ok (judges go red on regressions; live legs need the network)"
@@ -201,7 +201,7 @@ def push_error_detail(body):
                 parts.append(item["message"])
     return " ".join(parts) or str(error.get("what") or "")
 
-def refuse_everywhere(params, label, required_error):
+def refuse_everywhere(params, label, required_error, expected_name="transaction_exception"):
     nodes = {}
     for root in status_roots:
         status, body = push_params_at(root, params)
@@ -209,8 +209,8 @@ def refuse_everywhere(params, label, required_error):
         if status == 200:
             fail(f"{label}: push was admitted at {root} instead of refused")
         error = body.get("error") if isinstance(body, dict) else None
-        if status != 500 or not isinstance(error, dict) or error.get("name") != "transaction_exception":
-            fail(f"{label}: push at {root} did not answer 500 transaction_exception: "
+        if status != 500 or not isinstance(error, dict) or error.get("name") != expected_name:
+            fail(f"{label}: push at {root} did not answer 500 {expected_name}: "
                  f"HTTP {status} {body}")
         detail = push_error_detail(body)
         if required_error not in detail:
@@ -292,7 +292,8 @@ if is_fixture:
 
     params, _txid = raw_params("eosio.token", "transfer", "eosio",
         transfer_data("eosio", "vtra", balance_units + 1, symbol, b"overdraft"))
-    responses["overdraft"] = refuse_everywhere(params, "overdraft", "overdrawn balance")
+    responses["overdraft"] = refuse_everywhere(
+        params, "overdraft", "overdrawn balance", "eosio_assert_message_exception")
 
     params, _txid = raw_params("eosio", "linkauth", "eosio",
         struct.pack("<QQQQ", name("eosio"), name("eosio.token"),
