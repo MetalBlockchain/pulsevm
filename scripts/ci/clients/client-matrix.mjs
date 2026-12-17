@@ -31,7 +31,7 @@ function pushErrorText(entry) {
     : '';
   return `${error.name || ''} ${error.message || ''} ${details}`;
 }
-function refusedWithExactMessage(response, marker) {
+function refusedWithExactMessage(response, marker, expectedName = 'transaction_exception') {
   const entries = Object.entries((response && response.nodes) || {});
   if (!entries.length) throw new Error('no push refusal responses captured');
   for (const [root, entry] of entries) {
@@ -40,11 +40,11 @@ function refusedWithExactMessage(response, marker) {
     }
     if (entry.http_status === 200) throw new Error(`push was admitted at ${root}`);
     if (entry.http_status !== 500) {
-      throw new Error(`push at ${root} answered HTTP ${entry.http_status}, expected 500 transaction_exception`);
+      throw new Error(`push at ${root} answered HTTP ${entry.http_status}, expected 500 ${expectedName}`);
     }
     const error = entry.body && entry.body.error;
-    if (!error || error.name !== 'transaction_exception') {
-      throw new Error(`push at ${root} did not answer transaction_exception: ${text(entry.body)}`);
+    if (!error || error.name !== expectedName) {
+      throw new Error(`push at ${root} did not answer ${expectedName}: ${text(entry.body)}`);
     }
     if (!pushErrorText(entry).includes(marker)) {
       throw new Error(`push at ${root} lacks the exact message ${JSON.stringify(marker)}: ${pushErrorText(entry)}`);
@@ -53,7 +53,8 @@ function refusedWithExactMessage(response, marker) {
 }
 export const CHECKS = {
   overdraft(response) {
-    refusedWithExactMessage(response, 'overdrawn balance');
+    // A contract assert is nodeos's eosio_assert_message_exception (3050003).
+    refusedWithExactMessage(response, 'overdrawn balance', 'eosio_assert_message_exception');
   },
   linkauth_missing_permission(response) {
     refusedWithExactMessage(response, 'failed to retrieve permission: nosuchperm');
@@ -104,14 +105,16 @@ export function judgeResponses(responses, buildId = '') {
   return Object.keys(responses);
 }
 
-const refusal = (detail) => ({
+const refusal = (detail, code = 3040000, name = 'transaction_exception', what = 'Transaction exception') => ({
   nodes: {
-    node1: { http_status: 500, body: { code: 500, message: 'Internal Service Error', error: { code: 3040000, name: 'transaction_exception', what: 'Transaction exception', details: [{ message: detail }] } } },
-    node2: { http_status: 500, body: { code: 500, message: 'Internal Service Error', error: { code: 3040000, name: 'transaction_exception', what: 'Transaction exception', details: [{ message: detail }] } } },
+    node1: { http_status: 500, body: { code: 500, message: 'Internal Service Error', error: { code, name, what, details: [{ message: detail }] } } },
+    node2: { http_status: 500, body: { code: 500, message: 'Internal Service Error', error: { code, name, what, details: [{ message: detail }] } } },
   },
 });
 const GOOD = {
-  overdraft: refusal('transaction error: apply error: eosio assert failed: overdrawn balance'),
+  // A contract's own assert is nodeos's eosio_assert_message_exception
+  // (3050003), not a blanket transaction_exception (Paul, 2026-12-16).
+  overdraft: refusal('transaction error: apply error: eosio assert failed: overdrawn balance', 3050003, 'eosio_assert_message_exception', 'eosio_assert_message assertion failure'),
   linkauth_missing_permission: refusal('transaction error: failed to retrieve permission: nosuchperm'),
   linkauth_missing_code: refusal('transaction error: failed to retrieve code for account: nosuchcode'),
   deleteauth_linked: refusal("action validation error: cannot delete a linked authority; unlink it first. 'eosio@spending' is linked to eosio.token::transfer"),

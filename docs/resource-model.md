@@ -285,6 +285,17 @@ billable_size(row) = struct_overhead
 - **Verification is at commit.** RAM sufficiency is checked once at the end of the transaction against the accumulated pending delta, not incrementally per object. A transaction may transiently exceed its quota provided the net position at commit is within limits.
 - **Rollback releases nothing.** On transaction failure the entire state change is reverted, including RAM deltas. RAM is never "consumed" by a failed transaction — but CPU and NET are, which is what prevents free spam.
 
+That last point is only true for a transaction that reaches execution. A push
+refused by the speculative preflight is rolled back before it is billed, so it
+costs its sender nothing on chain: in the rehearsal, 15,116 overdraft pushes and
+29,765 pushes from an account with almost no CPU were all refused and billed 0
+(Paul, 2026-12-16). What bounds that traffic is the node's own work, not the
+payer's balance: the preflight runs under the controller's exclusive lock, so a
+flood of refused pushes delays block build, verify and accept on that node. The
+chain itself is unaffected — blocks held their rate and every normal transaction
+was included on time — but a node under such a flood answers `get_info` and
+normal pushes more slowly. There is no per-sender rate limit; see §5.3.
+
 CPU and NET from a failed input transaction are retained in a node-local
 subjective-billing ledger keyed by the transaction's first authorizer. The
 ledger uses the configured account CPU/NET windows and the same decay as

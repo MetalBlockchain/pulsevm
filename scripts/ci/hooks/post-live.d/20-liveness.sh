@@ -817,6 +817,12 @@ if case_name == "election-halt":
         # propose a smaller schedule, so the active schedule remains and the
         # chain must keep producing instead of halting. Both evidence facts
         # (a real election and continued production) are required.
+        #
+        # This does NOT reproduce #122: the halt needs a schedule change that
+        # removes every validator, and the contract will not propose one. A
+        # green result here would only show that the chain keeps producing
+        # while the schedule is unchanged, which is not the condition under
+        # test (Paul, 2026-12-16). Report it as blocked rather than passing.
         members = small_committee()
         keys = producer_keys()
         staker_key = keys.get("bpb")
@@ -862,14 +868,18 @@ if case_name == "election-halt":
                     "still_producing": blocks > 0,
                     "schedule_transition_observed": elected_version != initial_version,
                     "committee_removed": len(members),
-                    "wait_timeout_seconds": timeout_secs}
+                    "wait_timeout_seconds": timeout_secs,
+                    "reproduces_122": False}
         write_evidence("election.json", election)
         if blocks < max(1, observe_secs // 10):
             fail(f"B03: the chain halted after every committee member was "
                  f"unregistered: {blocks} blocks in {observe_secs}s")
-        print(f"post-cut liveness: B03 committee removed, chain produced "
-              f"{blocks} blocks in {observe_secs}s (B03: no halt)")
-        raise SystemExit(0)
+        print("post-cut liveness: B03 BLOCKED: the contract refuses to propose a "
+              "schedule with no validator, so the #122 halt condition (a schedule "
+              "change that removes every validator) was not reproduced; the chain "
+              f"kept producing ({blocks} blocks in {observe_secs}s) with the "
+              "schedule unchanged", file=sys.stderr)
+        raise SystemExit(43)
     status, _b, unreg_txid, _e = push("eosio", "unregprod", "eosio",
                               struct.pack("<Q", name("eosio")), eosio_key)
     if status != 200:

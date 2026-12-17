@@ -1093,6 +1093,10 @@ impl Vm for VirtualMachine {
         block_timer.head_age = Some(Arc::new(move || {
             probed.try_read().ok()?.preferred_head_age()
         }));
+        let height_probe = self.controller.clone();
+        block_timer.next_block_height = Some(Arc::new(move || {
+            height_probe.try_read().ok().map(|c| c.next_block_height())
+        }));
         block_timer.start(server_addr.clone()).await;
 
         let last_accepted_block_id = controller.last_accepted_block().id().map_err(|e| {

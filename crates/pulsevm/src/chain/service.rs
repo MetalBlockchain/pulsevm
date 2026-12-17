@@ -72,11 +72,15 @@ use crate::{
             ACCOUNT_QUERY,
             BLOCK_ID_TYPE,
             CONTRACT_TABLE_QUERY,
+            EOSIO_ASSERT_MESSAGE,
             EXPIRED_TX,
+            MISSING_AUTH,
             PACKED_TRANSACTION_TYPE,
             TRANSACTION_EXCEPTION,
+            TX_CPU_USAGE_EXCEEDED,
             TX_DUPLICATE,
             TX_EXP_TOO_FAR,
+            TX_NET_USAGE_EXCEEDED,
             UNKNOWN_BLOCK,
             UNSATISFIED_AUTHORIZATION,
         },
@@ -222,6 +226,7 @@ pub struct RpcService {
 pub(crate) fn admission_error(error: ChainError) -> ErrorObjectOwned {
     let typed = match &error {
         ChainError::AuthorizationError(_) => Some(&UNSATISFIED_AUTHORIZATION),
+        ChainError::MissingAuthError(_) => Some(&MISSING_AUTH),
         ChainError::SerializationError(_) => Some(&PACKED_TRANSACTION_TYPE),
         ChainError::TransactionError(message) if message.starts_with("transaction expired") => {
             Some(&EXPIRED_TX)
@@ -231,8 +236,34 @@ pub(crate) fn admission_error(error: ChainError) -> ErrorObjectOwned {
         {
             Some(&TX_EXP_TOO_FAR)
         }
+        // A contract's own assertion is its own nodeos type: clients branch on
+        // 3050003 to tell "the contract refused" from "the node refused", and a
+        // blanket transaction_exception is not interchangeable (Paul,
+        // 2026-12-16).
+        ChainError::ApplyError(message) | ChainError::WasmRuntimeError(message)
+            if message.contains("eosio assert failed") =>
+        {
+            Some(&EOSIO_ASSERT_MESSAGE)
+        }
+        // The block's remaining budget, not the transaction's own limit: nodeos
+        // reports these as the resource-specific types.
+        ChainError::BlockResourceExhausted(message)
+            if message.contains("NET") || message.contains("space left in block") =>
+        {
+            Some(&TX_NET_USAGE_EXCEEDED)
+        }
+        ChainError::BlockResourceExhausted(message) if message.contains("CPU") => {
+            Some(&TX_CPU_USAGE_EXCEEDED)
+        }
+        ChainError::TransactionError(message) if message.contains("net usage is too high") => {
+            Some(&TX_NET_USAGE_EXCEEDED)
+        }
+        ChainError::TransactionError(message) if message.contains("CPU usage is too high") => {
+            Some(&TX_CPU_USAGE_EXCEEDED)
+        }
         ChainError::TransactionError(_)
         | ChainError::ApplyError(_)
+        | ChainError::WasmRuntimeError(_)
         | ChainError::ActionValidationError(_)
         | ChainError::DeadlineError(_)
         | ChainError::BlockResourceExhausted(_) => Some(&TRANSACTION_EXCEPTION),
@@ -726,6 +757,15 @@ impl RpcService {
             }
         }
 
+        // Snapshot the pooled transactions so the speculative preflight can
+        // replay them ahead of this one. A transaction that depends on one
+        // already admitted then sees the state it will actually execute
+        // against, as nodeos does with its pending block.
+        let pending_pool: Vec<PackedTransaction> = {
+            let mempool = self.mempool.read().await;
+            mempool.transactions().cloned().collect()
+        };
+
         // Preflight is synchronous, performs database reads and signature
         // recovery, and has no await points. Run it on the blocking pool rather
         // than holding an async read lock on a runtime worker. It does not
@@ -773,9 +813,11 @@ impl RpcService {
             // A transaction that is valid but does not fit the pending block is
             // admitted: it belongs in a later block.
             let mut controller = controller.blocking_write();
-            match controller
-                .preflight_transaction_for_mempool(&trx_for_exec, &pending_block_timestamp)
-            {
+            match controller.preflight_transaction_for_mempool(
+                &trx_for_exec,
+                &pending_block_timestamp,
+                &pending_pool,
+            ) {
                 Ok(()) => Ok(()),
                 Err(error) if error.is_block_resource_exhausted() => Ok(()),
                 Err(error) => Err(error),
@@ -821,10 +863,13 @@ impl RpcService {
     /// exclusive, but the live pool is available again before that execution
     /// starts.
     pub async fn build_block(&self) -> Result<SignedBlock, ChainError> {
-        let mut batch = {
+        let batch = {
             let mut mempool = self.mempool.write().await;
             mempool.take_all()
         };
+        // The guard restores the batch on every exit path, including a future
+        // cancelled while the controller lock is awaited.
+        let mut guard = BatchGuard::new(self.mempool.clone(), batch);
         // The pool is detached first, as ever, so ingress stays live whatever the
         // controller is busy with. The slot is then waited for with the batch in
         // hand and the controller write lock not yet taken: the wait is up to six
@@ -836,11 +881,11 @@ impl RpcService {
             // Empty unless built with the test-only `ci-fault-hooks` feature (fleet-faults D25).
             super::fault_hooks::build_delay();
             controller
-                .build_block_with_outcomes(batch.transactions_mut())
+                .build_block_with_outcomes(guard.batch_mut())
                 .await
         }
         .await;
-        self.mempool.write().await.finish_batch(batch);
+        self.restore_batch(guard.take()).await;
         match result {
             Ok(outcome) => {
                 // Failures are advisory detail on the still-admitted
@@ -890,18 +935,79 @@ impl RpcService {
     /// Transactions that arrived while verification ran remain in the live pool;
     /// deferred older entries are restored when the batch finishes.
     pub async fn verify_block(&self, block: &SignedBlock) -> Result<(), ChainError> {
-        let mut batch = {
+        let batch = {
             let mut mempool = self.mempool.write().await;
             mempool.take_all()
         };
+        let mut guard = BatchGuard::new(self.mempool.clone(), batch);
         let result = {
             let mut controller = self.controller.write().await;
-            controller
-                .verify_block(block, batch.transactions_mut())
-                .await
+            controller.verify_block(block, guard.batch_mut()).await
         };
-        self.mempool.write().await.finish_batch(batch);
+        self.restore_batch(guard.take()).await;
         result
+    }
+
+    /// Put a detached batch back into the live pool.
+    async fn restore_batch(&self, batch: pulsevm_core::mempool::MempoolBatch) {
+        self.mempool.write().await.finish_batch(batch);
+    }
+}
+
+/// Restores a detached mempool batch when dropped.
+///
+/// A build or verify future can be cancelled at any await point. The batch owns
+/// the transactions and the live pool holds their reservations, so dropping it
+/// instead of finishing it leaks those reservations and leaves the transactions
+/// outside the pool: `has_transactions()` then reads false, the block timer
+/// stops waking the builder, and the pool never drains again. That is what
+/// happened after a sustained overload (Paul, 2026-12-16: 4,478 admitted
+/// transactions sat until expiry while the chain made only empty heartbeat
+/// blocks). The guard makes every exit path — including cancellation — restore
+/// the batch exactly once.
+struct BatchGuard {
+    mempool: Arc<RwLock<Mempool>>,
+    batch: Option<pulsevm_core::mempool::MempoolBatch>,
+}
+
+impl BatchGuard {
+    fn new(mempool: Arc<RwLock<Mempool>>, batch: pulsevm_core::mempool::MempoolBatch) -> Self {
+        Self {
+            mempool,
+            batch: Some(batch),
+        }
+    }
+
+    /// Take the batch back for the normal, non-cancelled path.
+    fn take(&mut self) -> pulsevm_core::mempool::MempoolBatch {
+        self.batch
+            .take()
+            .expect("a batch guard is finished exactly once")
+    }
+
+    /// The detached transactions, for the controller to execute.
+    fn batch_mut(&mut self) -> &mut Mempool {
+        self.batch
+            .as_mut()
+            .expect("a batch guard holds its batch until it is taken")
+            .transactions_mut()
+    }
+}
+
+impl Drop for BatchGuard {
+    fn drop(&mut self) {
+        let Some(batch) = self.batch.take() else {
+            return;
+        };
+        let mempool = self.mempool.clone();
+        // Cancelled mid-build: put the transactions back so the pool keeps
+        // draining. Outside a runtime there is nothing to schedule the restore
+        // on, and the batch is dropped with the guard.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                mempool.write().await.finish_batch(batch);
+            });
+        }
     }
 }
 
@@ -1285,8 +1391,28 @@ impl RpcService {
             .await
             .map_err(admission_error)?;
         if newly_added {
-            let gossipable_msg = Gossipable::new(GossipType::Transaction, packed_trx.clone())?;
-            NetworkManager::gossip(&self.network_manager, gossipable_msg).await?;
+            // The transaction is in this node's pool, so the push has succeeded
+            // whatever happens to the relay. Answering 500 here told the sender
+            // their transaction had failed when it was admitted and would be
+            // built (Paul, 2026-12-16). A failed relay only costs propagation:
+            // the sender can re-push, and gossip from any other node still
+            // reaches the producers.
+            match Gossipable::new(GossipType::Transaction, packed_trx.clone()) {
+                Ok(gossipable_msg) => {
+                    if let Err(error) =
+                        NetworkManager::gossip(&self.network_manager, gossipable_msg).await
+                    {
+                        spdlog::warn!(
+                            "transaction {} was admitted but could not be relayed: {error}",
+                            packed_trx.id()
+                        );
+                    }
+                }
+                Err(error) => spdlog::warn!(
+                    "transaction {} was admitted but could not be encoded for relay: {error}",
+                    packed_trx.id()
+                ),
+            }
         }
 
         Ok(IssueTxResponse {
@@ -3818,11 +3944,15 @@ mod tests {
     #[test]
     fn admission_errors_classify_to_nodeos_exceptions() {
         use crate::api::leap_error::{
+            EOSIO_ASSERT_MESSAGE,
             EXPIRED_TX,
             LeapError,
+            MISSING_AUTH,
             TRANSACTION_EXCEPTION,
+            TX_CPU_USAGE_EXCEEDED,
             TX_DUPLICATE,
             TX_EXP_TOO_FAR,
+            TX_NET_USAGE_EXCEEDED,
             UNSATISFIED_AUTHORIZATION,
         };
         let classify = |error: ChainError| LeapError::from_rpc(&admission_error(error));
@@ -3845,12 +3975,38 @@ mod tests {
             Some(&UNSATISFIED_AUTHORIZATION)
         );
         assert_eq!(
+            classify(ChainError::MissingAuthError("missing authority".into())),
+            Some(&MISSING_AUTH)
+        );
+        assert_eq!(
             classify(ChainError::TransactionError("anything else".into())),
             Some(&TRANSACTION_EXCEPTION)
         );
+        // A contract's own assertion is its own nodeos type, not a blanket
+        // transaction_exception: clients branch on 3050003 (Paul, 2026-12-16).
         assert_eq!(
-            classify(ChainError::ApplyError("eosio assert failed".into())),
+            classify(ChainError::ApplyError(
+                "eosio assert failed: overdrawn balance".into()
+            )),
+            Some(&EOSIO_ASSERT_MESSAGE)
+        );
+        assert_eq!(
+            classify(ChainError::ApplyError("some other apply error".into())),
             Some(&TRANSACTION_EXCEPTION)
+        );
+        // The block's remaining budget is reported as the resource-specific
+        // type, not the generic transaction exception.
+        assert_eq!(
+            classify(ChainError::BlockResourceExhausted(
+                "not enough space left in block: 11768 > 9264".into()
+            )),
+            Some(&TX_NET_USAGE_EXCEEDED)
+        );
+        assert_eq!(
+            classify(ChainError::BlockResourceExhausted(
+                "not enough CPU left in block: 100 > 50".into()
+            )),
+            Some(&TX_CPU_USAGE_EXCEEDED)
         );
         // An internal fault is not dressed up as a client error.
         assert_eq!(classify(ChainError::InternalError("boom".into())), None);
@@ -4000,11 +4156,16 @@ mod tests {
             &chain_id,
         );
 
-        // Without the flag the failure is the usual typed error.
+        // nodeos answers 202 with the failure trace for a transaction it
+        // executed and rejected, whether or not the caller asked for one:
+        // `return_failure_trace` only governs a successful push's trace
+        // (Paul, 2026-12-16).
         let (code, body) = send(&missing, false).await;
-        assert_typed(code, &body, 500, 3_040_000, "transaction_exception");
+        assert_eq!(code, 202, "{body}");
+        assert_eq!(body["processed"]["except"]["name"], "transaction_exception");
+        assert_eq!(body["processed"]["except"]["code"], 3_040_000);
 
-        // With it nodeos answers 202 and puts the failure in `processed.except`.
+        // With the flag the answer is the same trace.
         let (code, body) = send(&missing, true).await;
         assert_eq!(code, 202, "{body}");
         assert_eq!(body["transaction_id"], missing.id().to_string());

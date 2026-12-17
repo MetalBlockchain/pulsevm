@@ -239,8 +239,10 @@ jobs:
       # after unregprod; the cadence can exceed three minutes at CI block
       # rates. A reproduced halt makes the hook exit 42 and the rehearsal fail;
       # the recorded evidence is re-judged through known-failing.txt
-      # (post-cut-liveness:election-halt, #122). Exit 43 (fixture still
-      # deploys the synthetic stand-in) is a hard failure with its marker.
+      # (post-cut-liveness:election-halt, #122). Exit 43 means the fixture could
+      # not reach the #122 condition at all (the contract refuses to propose a
+      # schedule with no validator), which is recorded as the known-open bug
+      # rather than a pass.
       - name: Election removing every validator
         if: ${{ matrix.case == 'election-halt' }}
         env:
