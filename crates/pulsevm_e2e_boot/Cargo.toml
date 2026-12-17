@@ -20,6 +20,10 @@ path = "src/admission_soak.rs"
 name = "pulsevm-e2e-warp"
 path = "src/warp.rs"
 
+[[bin]]
+name = "pulsevm-e2e-l1"
+path = "src/l1.rs"
+
 [dependencies]
 anyhow = "1.0.98"
 serde_json = "1.0"

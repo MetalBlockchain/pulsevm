@@ -12701,7 +12701,11 @@ mod tests {
         assert_eq!(&payload[38..42], &20u32.to_be_bytes(), "node id length");
         assert_eq!(&payload[42..62], &[0x33u8; 20], "node id");
         assert_eq!(&payload[62..110], &[0x44u8; 48], "bls public key");
-        assert_eq!(&payload[110..118], &1_700_000_000u64.to_be_bytes(), "expiry");
+        assert_eq!(
+            &payload[110..118],
+            &1_700_000_000u64.to_be_bytes(),
+            "expiry"
+        );
         assert_eq!(&payload[134..142], &100u64.to_be_bytes(), "weight");
 
         Ok(())
