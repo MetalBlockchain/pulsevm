@@ -117,6 +117,35 @@ async fn connect(server_addr: &str) -> Result<tonic::transport::Channel, ChainEr
         .map_err(|e| ChainError::WarpError(format!("failed to connect to MetalGo: {e}")))
 }
 
+/// A lazily-connected, reusable channel to the node's gRPC server.
+///
+/// Tonic channels are cheap to clone and multiplex concurrent requests over one
+/// HTTP/2 connection, so the clients keep one instead of dialing per call.
+#[derive(Clone)]
+struct SharedChannel {
+    server_addr: String,
+    channel: Arc<tokio::sync::Mutex<Option<tonic::transport::Channel>>>,
+}
+
+impl SharedChannel {
+    fn new(server_addr: String) -> Self {
+        SharedChannel {
+            server_addr,
+            channel: Arc::new(tokio::sync::Mutex::new(None)),
+        }
+    }
+
+    async fn get(&self) -> Result<tonic::transport::Channel, ChainError> {
+        let mut guard = self.channel.lock().await;
+        if let Some(channel) = guard.as_ref() {
+            return Ok(channel.clone());
+        }
+        let channel = connect(&self.server_addr).await?;
+        *guard = Some(channel.clone());
+        Ok(channel)
+    }
+}
+
 /// A [`WarpSigner`] backed by MetalGo's `warp.Signer` service.
 ///
 /// The secret key never leaves the node. The public key is the one MetalGo
@@ -124,7 +153,7 @@ async fn connect(server_addr: &str) -> Result<tonic::transport::Channel, ChainEr
 /// set without holding the key.
 pub struct GrpcWarpSigner {
     bridge: BlockingBridge,
-    server_addr: String,
+    channel: SharedChannel,
     public_key: PublicKey,
 }
 
@@ -132,7 +161,7 @@ impl GrpcWarpSigner {
     pub fn new(bridge: BlockingBridge, server_addr: String, public_key: PublicKey) -> Self {
         GrpcWarpSigner {
             bridge,
-            server_addr,
+            channel: SharedChannel::new(server_addr),
             public_key,
         }
     }
@@ -140,7 +169,7 @@ impl GrpcWarpSigner {
 
 impl WarpSigner for GrpcWarpSigner {
     fn sign(&self, message: &UnsignedMessage) -> Result<Signature, WarpSignerError> {
-        let server_addr = self.server_addr.clone();
+        let channel = self.channel.clone();
         let request = SignRequest {
             network_id: message.network_id,
             source_chain_id: message.source_chain_id.to_vec(),
@@ -150,7 +179,7 @@ impl WarpSigner for GrpcWarpSigner {
         let signature = self
             .bridge
             .block_on(async move {
-                let mut client = SignerClient::new(connect(&server_addr).await?);
+                let mut client = SignerClient::new(channel.get().await?);
                 let response = client
                     .sign(request)
                     .await
@@ -159,7 +188,15 @@ impl WarpSigner for GrpcWarpSigner {
             })
             .map_err(|e| WarpSignerError::Transport(e.to_string()))?;
 
-        Signature::from_bytes(&signature).map_err(|_| WarpSignerError::MalformedSignature)
+        let signature =
+            Signature::from_bytes(&signature).map_err(|_| WarpSignerError::MalformedSignature)?;
+
+        // A misbehaving remote signer must not put a bad signature in the
+        // outbox; verify it against the public key MetalGo supplied.
+        if !super::signer::verify_own_signature(&self.public_key, message, &signature) {
+            return Err(WarpSignerError::MalformedSignature);
+        }
+        Ok(signature)
     }
 
     fn public_key(&self) -> PublicKey {
@@ -174,20 +211,20 @@ impl WarpSigner for GrpcWarpSigner {
 /// weight update requires without speaking the peer-to-peer protocol.
 pub struct GrpcWarpAggregator {
     bridge: BlockingBridge,
-    server_addr: String,
+    channel: SharedChannel,
 }
 
 impl GrpcWarpAggregator {
     pub fn new(bridge: BlockingBridge, server_addr: String) -> Self {
         GrpcWarpAggregator {
             bridge,
-            server_addr,
+            channel: SharedChannel::new(server_addr),
         }
     }
+}
 
-    /// Request an aggregate signature over `message` from the validators of
-    /// `subnet_id`. Returns the signed message bytes.
-    pub fn aggregate_signatures(
+impl super::manager::WarpAggregator for GrpcWarpAggregator {
+    fn aggregate_signatures(
         &self,
         message: &UnsignedMessage,
         justification: Vec<u8>,
@@ -196,7 +233,7 @@ impl GrpcWarpAggregator {
         quorum_den: u64,
         p_chain_height: Option<u64>,
     ) -> Result<Vec<u8>, ChainError> {
-        let server_addr = self.server_addr.clone();
+        let channel = self.channel.clone();
         let request = AggregateSignaturesRequest {
             network_id: message.network_id,
             source_chain_id: message.source_chain_id.to_vec(),
@@ -209,7 +246,7 @@ impl GrpcWarpAggregator {
         };
 
         self.bridge.block_on(async move {
-            let mut client = AggregatorClient::new(connect(&server_addr).await?);
+            let mut client = AggregatorClient::new(channel.get().await?);
             let response = client
                 .aggregate_signatures(request)
                 .await
@@ -226,79 +263,69 @@ impl GrpcWarpAggregator {
 /// inbound message verification checks the aggregate signature against.
 pub struct GrpcValidatorSetSource {
     bridge: BlockingBridge,
-    server_addr: String,
+    channel: SharedChannel,
 }
 
 impl GrpcValidatorSetSource {
     pub fn new(bridge: BlockingBridge, server_addr: String) -> Self {
         GrpcValidatorSetSource {
             bridge,
-            server_addr,
+            channel: SharedChannel::new(server_addr),
         }
     }
 }
 
 impl ValidatorSetSource for GrpcValidatorSetSource {
-    fn validator_set(&self, source_chain_id: &[u8; 32]) -> Option<CanonicalValidatorSet> {
-        let server_addr = self.server_addr.clone();
+    fn validator_set(
+        &self,
+        source_chain_id: &[u8; 32],
+        p_chain_height: u64,
+    ) -> Result<Option<CanonicalValidatorSet>, ChainError> {
+        let channel = self.channel.clone();
         let chain_id = source_chain_id.to_vec();
 
-        self.bridge
-            .block_on(async move {
-                let mut client = ValidatorStateClient::new(connect(&server_addr).await?);
+        self.bridge.block_on(async move {
+            let mut client = ValidatorStateClient::new(channel.get().await?);
 
-                let subnet_id = client
-                    .get_subnet_id(GetSubnetIdRequest { chain_id })
-                    .await
-                    .map_err(|e| {
-                        ChainError::WarpError(format!("failed to resolve subnet id: {e}"))
-                    })?
-                    .into_inner()
-                    .subnet_id;
+            let subnet_id = client
+                .get_subnet_id(GetSubnetIdRequest { chain_id })
+                .await
+                .map_err(|e| ChainError::WarpError(format!("failed to resolve subnet id: {e}")))?
+                .into_inner()
+                .subnet_id;
 
-                let height = client
-                    .get_current_height(())
-                    .await
-                    .map_err(|e| {
-                        ChainError::WarpError(format!("failed to get P-chain height: {e}"))
-                    })?
-                    .into_inner()
-                    .height;
+            let sets = client
+                .get_warp_validator_sets(GetWarpValidatorSetsRequest {
+                    height: p_chain_height,
+                })
+                .await
+                .map_err(|e| ChainError::WarpError(format!("failed to get validator sets: {e}")))?
+                .into_inner()
+                .validator_sets;
 
-                let sets = client
-                    .get_warp_validator_sets(GetWarpValidatorSetsRequest { height })
-                    .await
-                    .map_err(|e| {
-                        ChainError::WarpError(format!("failed to get validator sets: {e}"))
-                    })?
-                    .into_inner()
-                    .validator_sets;
+            let Some(set) = sets.into_iter().find(|s| s.subnet_id == subnet_id) else {
+                // The subnet has no warp validator set: a permanent condition,
+                // not a transport failure.
+                return Ok(None);
+            };
 
-                let set = sets
-                    .into_iter()
-                    .find(|s| s.subnet_id == subnet_id)
-                    .ok_or_else(|| {
-                        ChainError::WarpError("source subnet has no warp validator set".into())
-                    })?;
+            let validators = set
+                .validators
+                .iter()
+                .map(|v| {
+                    PublicKey::from_uncompressed_bytes(&v.public_key)
+                        .map(|public_key| Validator {
+                            public_key,
+                            weight: v.weight,
+                        })
+                        .map_err(|e| {
+                            ChainError::WarpError(format!("invalid validator public key: {e}"))
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
 
-                let validators = set
-                    .validators
-                    .iter()
-                    .map(|v| {
-                        PublicKey::from_uncompressed_bytes(&v.public_key)
-                            .map(|public_key| Validator {
-                                public_key,
-                                weight: v.weight,
-                            })
-                            .map_err(|e| {
-                                ChainError::WarpError(format!("invalid validator public key: {e}"))
-                            })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-
-                Ok(CanonicalValidatorSet::new(validators))
-            })
-            .ok()
+            Ok(Some(CanonicalValidatorSet::new(validators)))
+        })
     }
 }
 
@@ -306,7 +333,7 @@ impl ValidatorSetSource for GrpcValidatorSetSource {
 /// supplied no public key), the aggregator, and the validator-set source.
 pub type MetalgoBoundaries = (
     Option<Arc<dyn WarpSigner>>,
-    Arc<GrpcWarpAggregator>,
+    Arc<dyn super::manager::WarpAggregator>,
     Arc<dyn ValidatorSetSource>,
 );
 
@@ -321,7 +348,8 @@ pub fn metalgo_boundaries(
         Arc::new(GrpcWarpSigner::new(bridge.clone(), server_addr.clone(), pk))
             as Arc<dyn WarpSigner>
     });
-    let aggregator = Arc::new(GrpcWarpAggregator::new(bridge.clone(), server_addr.clone()));
+    let aggregator = Arc::new(GrpcWarpAggregator::new(bridge.clone(), server_addr.clone()))
+        as Arc<dyn super::manager::WarpAggregator>;
     let validators =
         Arc::new(GrpcValidatorSetSource::new(bridge, server_addr)) as Arc<dyn ValidatorSetSource>;
     Ok((signer, aggregator, validators))
@@ -560,9 +588,16 @@ mod tests {
         let aggregator = GrpcWarpAggregator::new(bridge, node.addr.clone());
 
         let message = UnsignedMessage::new(NETWORK_ID, CHAIN_ID, b"payload".to_vec());
-        let signed_bytes = aggregator
-            .aggregate_signatures(&message, vec![], SUBNET_ID, 67, 100, None)
-            .unwrap();
+        let signed_bytes = crate::chain::warp::WarpAggregator::aggregate_signatures(
+            &aggregator,
+            &message,
+            vec![],
+            SUBNET_ID,
+            67,
+            100,
+            None,
+        )
+        .unwrap();
 
         let signed = Message::from_bytes(&signed_bytes).unwrap();
         assert_eq!(signed.unsigned, message);
@@ -582,7 +617,7 @@ mod tests {
         let bridge = BlockingBridge::new().unwrap();
         let source = GrpcValidatorSetSource::new(bridge, node.addr.clone());
 
-        let set = source.validator_set(&CHAIN_ID).unwrap();
+        let set = source.validator_set(&CHAIN_ID, 10).unwrap().unwrap();
         assert_eq!(set.len(), 1);
         assert_eq!(set.total_weight(), 10);
         assert_eq!(
@@ -592,12 +627,12 @@ mod tests {
     }
 
     #[test]
-    fn grpc_validator_source_returns_none_when_unreachable() {
+    fn grpc_validator_source_reports_transport_failure() {
         let bridge = BlockingBridge::new().unwrap();
-        // Nothing is listening on this address, so the lookup fails and the
-        // source reports the chain as unknown rather than panicking.
+        // Nothing is listening on this address, so the lookup fails. A transport
+        // failure must surface as an error, not as "unknown chain".
         let source = GrpcValidatorSetSource::new(bridge, "127.0.0.1:1".to_string());
-        assert!(source.validator_set(&CHAIN_ID).is_none());
+        assert!(source.validator_set(&CHAIN_ID, 10).is_err());
     }
 
     #[test]
@@ -609,6 +644,6 @@ mod tests {
             metalgo_boundaries(node.addr.clone(), Some(node.sk.public_key())).unwrap();
         assert!(signer.is_some());
         assert!(Arc::strong_count(&aggregator) >= 1);
-        assert!(validators.validator_set(&CHAIN_ID).is_some());
+        assert!(validators.validator_set(&CHAIN_ID, 10).unwrap().is_some());
     }
 }

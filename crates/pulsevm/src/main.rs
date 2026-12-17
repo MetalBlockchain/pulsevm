@@ -640,10 +640,11 @@ impl Vm for VirtualMachine {
 
     async fn build_block(
         &self,
-        _request: Request<vm::BuildBlockRequest>,
+        request: Request<vm::BuildBlockRequest>,
     ) -> Result<tonic::Response<vm::BuildBlockResponse>, Status> {
         debug!("build_block called, building block...");
-        let block = match self.rpc_service.build_block().await {
+        let p_chain_height = request.get_ref().p_chain_height.unwrap_or(0);
+        let block = match self.rpc_service.build_block(p_chain_height).await {
             Ok(block) => block,
             Err(error) if error.is_fatal_consistency() => {
                 abort_on_fatal_consistency("block building", &error)
@@ -756,7 +757,8 @@ impl Vm for VirtualMachine {
             }
         };
 
-        let verify_result = self.rpc_service.verify_block(&block).await;
+        let p_chain_height = request.get_ref().p_chain_height.unwrap_or(0);
+        let verify_result = self.rpc_service.verify_block(&block, p_chain_height).await;
 
         match verify_result {
             Ok(_) => {
@@ -887,14 +889,49 @@ impl Vm for VirtualMachine {
         &self,
         request: Request<vm::AppRequestMsg>,
     ) -> Result<tonic::Response<()>, Status> {
-        // A peer is syncing from us and asked for a snapshot chunk. Serve it from
-        // the cached snapshot, or return an AppError so the peer retries.
         let msg = request.get_ref();
         let node_id: NodeId = match msg.node_id.clone().try_into() {
             Ok(id) => id,
             Err(_) => return Ok(Response::new(())),
         };
         let request_id = msg.request_id;
+
+        // A peer is asking us to sign a warp message (ACP-118). Answer with our
+        // BLS signature so the requester can aggregate a quorum.
+        if let Some((handler_id, body)) = pulsevm_core::warp::parse_handler_id(&msg.request) {
+            if handler_id == pulsevm_core::warp::SIGNATURE_REQUEST_HANDLER_ID {
+                let response = {
+                    let controller = self.controller.read().await;
+                    controller.answer_signature_request(body)
+                };
+                let network = self.network_manager.clone();
+                match response {
+                    Ok(signature) => {
+                        if let Err(e) = chain::NetworkManager::send_app_response(
+                            &network, node_id, request_id, signature,
+                        )
+                        .await
+                        {
+                            warn!("failed to send signature response: {}", e);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = chain::NetworkManager::send_app_error(
+                            &network,
+                            node_id,
+                            request_id,
+                            1,
+                            e.to_string(),
+                        )
+                        .await;
+                    }
+                }
+                return Ok(Response::new(()));
+            }
+        }
+
+        // A peer is syncing from us and asked for a snapshot chunk. Serve it from
+        // the cached snapshot, or return an AppError so the peer retries.
         let req = match pulsevm_core::state_sync::ChunkRequest::decode(&msg.request) {
             Ok(req) => req,
             Err(e) => {

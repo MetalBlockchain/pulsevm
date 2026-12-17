@@ -144,35 +144,63 @@ where trust comes from:
 request) and blockchain id to a `WarpManager`, which the `WasmRuntime` carries
 into every `WasmContext`. It is called during VM `initialize`.
 
-## 7. Status and open work
+## 7. Determinism
+
+Block validity must be a function of the block's execution context alone. Two
+nodes verifying the same block must reach the same verdict regardless of how far
+their P-chain tips have advanced or whether a peer is reachable.
+
+Two rules follow, and both are enforced in code:
+
+1. **The validator set is fetched at the block's P-chain height.** MetalGo
+   supplies that height in `BuildBlockRequest` / `BlockVerifyRequest`;
+   `Controller::set_warp_p_chain_height` installs it on the `WarpManager` before
+   the block executes, and `ValidatorSetSource::validator_set` takes the height
+   as a parameter. A source that read the node's *current* height would give two
+   nodes different sets for the same block.
+2. **No network I/O during execution.** `pulse_verify_warp_message` reads the
+   validator set through the source, which is a lookup, not a round trip. The
+   aggregation path is deliberately *not* a host function: it is a peer-to-peer
+   round trip whose result depends on which validators respond, so it lives in
+   the relayer RPC (`pulsevm.aggregateWarpMessage`), never in block execution.
+
+A transport failure while resolving a validator set is an error, not "unknown
+chain": `ValidatorSetSource` returns `Result<Option<_>>` so the two are
+distinguishable.
+
+## 8. Status and open work
 
 Implemented and unit-tested on the VM side (BLS, codec, verification, host
 functions, controller wiring) and wired to MetalGo over gRPC:
 
 1. **MetalGo warp signer gRPC client** — `GrpcWarpSigner` implements
    `WarpSigner` against MetalGo's `warp.Signer` service, so a validator whose key
-   stays inside the node can have outbound messages signed.
+   stays inside the node can have outbound messages signed. The returned
+   signature is verified against the public key MetalGo supplied before it is
+   used.
 2. **MetalGo validator-state gRPC client** — `GrpcValidatorSetSource` implements
    `ValidatorSetSource` against `validatorstate.ValidatorState`: it resolves a
    chain to its subnet and fetches the canonical warp validator set at the
-   current P-chain height. Inbound verification now resolves real source-subnet
-   validator sets rather than a static map.
-3. **MetalGo warp aggregator gRPC client** — `GrpcWarpAggregator` implements the
-   `warp.Aggregator` service, letting a contract request a quorum-signed message
-   from its subnet's validators (`pulse_aggregate_warp_message`). This is the L1
-   path: validator registration and weight updates.
-4. **Accepted-block signing hook** — emitted messages are drained from the apply
+   block's P-chain height.
+3. **ACP-118 signature requests** — `answer_signature_request` answers a peer's
+   request to sign a warp message, so PulseVM validators can contribute to an
+   aggregate signature. Without it a subnet's quorum can never be reached.
+4. **MetalGo warp aggregator gRPC client** — `GrpcWarpAggregator` implements the
+   `warp.Aggregator` service. It is reachable only from the relayer RPC
+   (`pulsevm.aggregateWarpMessage`), not from contract execution.
+5. **Accepted-block signing hook** — emitted messages are drained from the apply
    context into the transaction result, carried on the pending block, and
    published to the controller's warp outbox only when the block is durably
-   accepted. A relayer fetches them by id via `pulsevm.getWarpMessage` /
+   accepted. The outbox is persisted beside the chain logs and reloaded on
+   restart. A relayer fetches messages by id via `pulsevm.getWarpMessage` /
    `pulsevm.getWarpMessages`.
-5. **Cost calibration** — `warp_send`, `warp_verify`, and `warp_aggregate` prices
-   are still provisional; replace them with measured values.
+6. **Cost calibration** — `warp_send` and `warp_verify` prices are still
+   provisional; replace them with measured values.
 
-The MetalGo protos (`warp/message.proto`, `validatorstate/validator_state.proto`)
-are vendored under `crates/pulsevm_grpc/proto/`.
+The MetalGo protos (`warp/message.proto`, `validatorstate/validator_state.proto`,
+`sdk/sdk.proto`) are vendored under `crates/pulsevm_grpc/proto/`.
 
-## 8. Open questions
+## 9. Open questions
 
 1. Should `source_address` be the raw 8-byte account name, or an ABI-stable
    address type shared with any future EVM-compatible sibling chains? The current

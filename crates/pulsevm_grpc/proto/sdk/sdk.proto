@@ -1,0 +1,21 @@
+syntax = "proto3";
+
+package sdk;
+
+option go_package = "github.com/MetalBlockchain/metalgo/proto/pb/sdk";
+
+// SignatureRequest is an AppRequest message type for requesting a BLS
+// signature over a Warp message, as defined in ACP-118.
+message SignatureRequest {
+  // Warp message to be signed.
+  bytes message = 1;
+  // Justification for the message.
+  bytes justification = 2;
+}
+
+// SignatureResponse is an AppResponse message type for providing a requested
+// BLS signature over a Warp message, as defined in ACP-118.
+message SignatureResponse {
+  // BLS signature over the Warp message.
+  bytes signature = 1;
+}

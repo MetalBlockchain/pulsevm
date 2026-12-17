@@ -31,3 +31,7 @@ pub mod warp {
 pub mod validatorstate {
     tonic::include_proto!("validatorstate");
 }
+
+pub mod sdk {
+    tonic::include_proto!("sdk");
+}

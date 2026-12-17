@@ -238,7 +238,6 @@ use crate::chain::{
         pulse_exit,
         pulse_send_warp_message,
         pulse_verify_warp_message,
-        pulse_aggregate_warp_message,
         read_action_data,
         read_transaction,
         recover_key,
@@ -1868,7 +1867,6 @@ impl WasmRuntime {
                 // Cross-chain messaging (Avalanche ICM / warp).
                 "pulse_send_warp_message" => Function::new_typed_with_env(&mut store, &env, pulse_send_warp_message),
                 "pulse_verify_warp_message" => Function::new_typed_with_env(&mut store, &env, pulse_verify_warp_message),
-                "pulse_aggregate_warp_message" => Function::new_typed_with_env(&mut store, &env, pulse_aggregate_warp_message),
                 "abort" => Function::new_typed_with_env(&mut store, &env, abort),
                 "current_time" => Function::new_typed_with_env(&mut store, &env, current_time),
                 "publication_time" => Function::new_typed_with_env(&mut store, &env, publication_time),

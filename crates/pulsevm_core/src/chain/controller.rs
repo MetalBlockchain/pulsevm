@@ -952,6 +952,8 @@ pub struct StateSummary {
 /// The producer schedule in force at a synced snapshot, persisted beside the
 /// logs so a restart-after-sync can recover it (see `apply_state_snapshot`).
 const SYNCED_SCHEDULE_FILE: &str = "synced_schedule.bin";
+const WARP_OUTBOX_FILE: &str = "warp_outbox.bin";
+const WARP_OUTBOX_MAGIC: &[u8; 8] = b"PVMWRP01";
 const SYNCED_SCHEDULE_MAGIC: &[u8; 8] = b"PVMSCH01";
 
 /// Authenticated header state at the durable Arena revision. Bulk migration
@@ -1845,6 +1847,9 @@ impl Controller {
         }
 
         self.validate_accepted_protocol_state()?;
+        self.warp_outbox = Self::load_warp_outbox(db_path)?;
+
+        self.validate_persisted_protocol_state(self.last_accepted_block.block_num(), false)?;
         self.ensure_protocol_version_supported(self.last_accepted_block.block_num())?;
         let ram_usage_monitor_max_series = self
             .node_config
@@ -2936,10 +2941,15 @@ impl Controller {
         // Publish the block's emitted warp messages to the outbox now that the
         // block is durably accepted. A relayer fetches them by id and asks the
         // subnet's validators to sign them.
+        let mut outbox_changed = false;
         for message_bytes in emitted_warp_messages {
             if let Ok(unsigned) = crate::chain::warp::UnsignedMessage::from_bytes(&message_bytes) {
                 self.warp_outbox.insert(unsigned.id(), message_bytes);
+                outbox_changed = true;
             }
+        }
+        if outbox_changed {
+            self.persist_warp_outbox()?;
         }
         for upgrade in self
             .protocol_upgrade_schedule
@@ -4872,6 +4882,37 @@ impl Controller {
         temp.persist(&target).map_err(|error| {
             ChainError::InternalError(format!(
                 "install migration header state at {}: {}",
+    /// Persist the warp outbox beside the chain logs so emitted messages survive
+    /// a restart. The file is rewritten atomically on each accept that emits a
+    /// message.
+    fn persist_warp_outbox(&self) -> Result<(), ChainError> {
+        let Some(db_path) = self.db_path.as_deref() else {
+            return Ok(());
+        };
+        let dir = Path::new(db_path);
+        let target = dir.join(WARP_OUTBOX_FILE);
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(WARP_OUTBOX_MAGIC);
+        bytes.extend_from_slice(&(self.warp_outbox.len() as u32).to_le_bytes());
+        for (id, message) in &self.warp_outbox {
+            bytes.extend_from_slice(id);
+            bytes.extend_from_slice(&(message.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(message);
+        }
+
+        let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|error| {
+            ChainError::InternalError(format!("warp outbox: create temp file: {error}"))
+        })?;
+        temp.write_all(&bytes).map_err(|error| {
+            ChainError::InternalError(format!("warp outbox: write temp file: {error}"))
+        })?;
+        temp.as_file().sync_all().map_err(|error| {
+            ChainError::InternalError(format!("warp outbox: sync temp file: {error}"))
+        })?;
+        temp.persist(&target).map_err(|error| {
+            ChainError::InternalError(format!(
+                "warp outbox: install at {}: {}",
                 target.display(),
                 error.error
             ))
@@ -4893,6 +4934,19 @@ impl Controller {
             Err(error) => {
                 return Err(ChainError::DatabaseError(format!(
                     "read migration header state {}: {error}",
+            ChainError::InternalError(format!("warp outbox: sync directory: {error}"))
+        })
+    }
+
+    /// Load the persisted warp outbox, if present.
+    fn load_warp_outbox(db_path: &str) -> Result<BTreeMap<[u8; 32], Vec<u8>>, ChainError> {
+        let path = Path::new(db_path).join(WARP_OUTBOX_FILE);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(error) => {
+                return Err(ChainError::DatabaseError(format!(
+                    "failed to read warp outbox {}: {error}",
                     path.display()
                 )));
             }
@@ -4906,6 +4960,37 @@ impl Controller {
             return Ok(None);
         }
         Ok(Some(state))
+        if bytes.len() < 12 || &bytes[..8] != WARP_OUTBOX_MAGIC {
+            return Err(ChainError::DatabaseError(format!(
+                "warp outbox {} has an invalid header",
+                path.display()
+            )));
+        }
+        let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let mut pos = 12;
+        let mut outbox = BTreeMap::new();
+        for _ in 0..count {
+            if pos + 32 + 4 > bytes.len() {
+                return Err(ChainError::DatabaseError(format!(
+                    "warp outbox {} is truncated",
+                    path.display()
+                )));
+            }
+            let mut id = [0u8; 32];
+            id.copy_from_slice(&bytes[pos..pos + 32]);
+            pos += 32;
+            let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if pos + len > bytes.len() {
+                return Err(ChainError::DatabaseError(format!(
+                    "warp outbox {} is truncated",
+                    path.display()
+                )));
+            }
+            outbox.insert(id, bytes[pos..pos + len].to_vec());
+            pos += len;
+        }
+        Ok(outbox)
     }
 
     fn load_synced_schedule(db_path: &str) -> Result<Option<ProducerSchedule>, ChainError> {
@@ -4978,6 +5063,51 @@ impl Controller {
             .iter()
             .map(|(id, bytes)| (*id, bytes.clone()))
             .collect()
+    }
+
+    /// Answer an ACP-118 signature request with this node's BLS signature over
+    /// the requested unsigned message.
+    pub fn answer_signature_request(&self, request_body: &[u8]) -> Result<Vec<u8>, ChainError> {
+        let manager = self
+            .wasm_runtime
+            .warp_manager()
+            .ok_or_else(|| ChainError::WarpError("cross-chain messaging is not configured".into()))?;
+        let signer = manager
+            .signer()
+            .ok_or_else(|| ChainError::WarpError("node has no warp signing key".into()))?;
+        crate::chain::warp::answer_signature_request(signer.as_ref(), request_body)
+            .map_err(|e| ChainError::WarpError(e.to_string()))
+    }
+
+    /// Request an aggregate signature over an emitted message from this chain's
+    /// subnet validators, returning the serialized signed message.
+    ///
+    /// This is a relayer operation, not a consensus one: it performs a
+    /// peer-to-peer round trip and its result depends on which validators
+    /// respond, so it must never run during block execution.
+    pub fn aggregate_warp_message(
+        &self,
+        message_id: &[u8; 32],
+        p_chain_height: Option<u64>,
+    ) -> Result<Vec<u8>, ChainError> {
+        let message_bytes = self.warp_outbox.get(message_id).ok_or_else(|| {
+            ChainError::WarpError(format!(
+                "warp message {} not found",
+                hex::encode(message_id)
+            ))
+        })?;
+        let unsigned = crate::chain::warp::UnsignedMessage::from_bytes(message_bytes)
+            .map_err(|e| ChainError::WarpError(format!("malformed warp message: {e}")))?;
+
+        let manager = self
+            .wasm_runtime
+            .warp_manager()
+            .ok_or_else(|| ChainError::WarpError("cross-chain messaging is not configured".into()))?;
+        let manager = match p_chain_height {
+            Some(height) => (**manager).clone().with_p_chain_height(height),
+            None => (**manager).clone(),
+        };
+        manager.aggregate(&unsigned, Vec::new(), manager.subnet_id())
     }
 
     pub fn get_block(&self, id: Id) -> Result<Option<SignedBlock>, ChainError> {
@@ -5053,12 +5183,32 @@ impl Controller {
     /// manager. Must be called after [`Controller::configure_warp`].
     pub fn configure_warp_aggregator(
         &mut self,
-        aggregator: Arc<crate::chain::warp::GrpcWarpAggregator>,
-    ) {
+        aggregator: Arc<dyn crate::chain::warp::WarpAggregator>,
+    ) -> Result<(), ChainError> {
+        let manager = self.wasm_runtime.warp_manager().cloned().ok_or_else(|| {
+            ChainError::WarpError(
+                "configure_warp must be called before configure_warp_aggregator".into(),
+            )
+        })?;
+        let updated = Arc::new((*manager).clone().with_aggregator(aggregator));
+        self.wasm_runtime.set_warp_manager(updated);
+        Ok(())
+    }
+
+    /// Set the P-chain height the next block executes against. Validator sets
+    /// are fetched at this height, so block validity is a function of the block
+    /// context alone rather than the node's current P-chain tip.
+    ///
+    /// Must be called before executing a block (build, verify, or accept) with
+    /// the height MetalGo supplied for that block.
+    pub fn set_warp_p_chain_height(&mut self, p_chain_height: u64) {
         let Some(manager) = self.wasm_runtime.warp_manager().cloned() else {
             return;
         };
-        let updated = Arc::new((*manager).clone().with_aggregator(aggregator));
+        if manager.p_chain_height() == p_chain_height {
+            return;
+        }
+        let updated = Arc::new((*manager).clone().with_p_chain_height(p_chain_height));
         self.wasm_runtime.set_warp_manager(updated);
     }
 
@@ -12382,6 +12532,125 @@ mod tests {
         assert_eq!(unsigned.source_chain_id, chain_id.0.0);
         assert_eq!(controller.get_warp_message(id), Some(bytes.clone()));
 
+        Ok(())
+    }
+
+    // The outbox must survive a restart: a relayer that fetched a message id
+    // before the node restarted must still be able to fetch the message after.
+    #[tokio::test]
+    async fn warp_outbox_survives_restart() -> Result<(), ChainError> {
+        let (mut controller, private_key, chain_id, temp) = init_test_controller()?;
+        controller.configure_warp(
+            1,
+            [0xAA; 32],
+            None,
+            Arc::new(crate::chain::warp::StaticValidatorSource::new()),
+        );
+        let account = Name::from_str("warpemit")?;
+        let mut mempool = Mempool::new();
+
+        mempool.add_transaction(create_account(&private_key, account, chain_id)?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        mempool.add_transaction(set_code(
+            &private_key,
+            account,
+            crate::wat2wasm(SEND_WARP_WAT).expect("valid WAT"),
+            chain_id,
+        )?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        mempool.add_transaction(call_contract(
+            &private_key,
+            account,
+            Name::from_str("emit")?,
+            &b"persisted".to_vec(),
+            chain_id,
+        )?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+
+        let before = controller.warp_messages();
+        assert_eq!(before.len(), 1, "accept must publish the emitted message");
+        let (id, bytes) = before[0].clone();
+        controller.shutdown()?;
+
+        // Reopen the same data directory: the outbox must be reloaded.
+        let mut reopened = Controller::new();
+        let config_bytes = json!({
+            "producer_name": "pulse",
+            "producer_key": private_key.to_string(),
+        })
+        .to_string()
+        .into_bytes();
+        reopened.initialize(
+            &chain_id,
+            &config_bytes,
+            &generate_genesis(&private_key).to_vec(),
+            temp.path().to_str().unwrap(),
+        )?;
+
+        assert_eq!(reopened.get_warp_message(&id), Some(bytes));
+        Ok(())
+    }
+
+    // A node configured with a signing key must answer ACP-118 signature
+    // requests with a signature that verifies under its public key. This is what
+    // lets a subnet's validators contribute to an aggregate signature.
+    #[test]
+    fn answers_acp118_signature_requests() -> Result<(), ChainError> {
+        let (mut controller, _private_key, chain_id, _temp) = init_test_controller()?;
+        let sk = pulsevm_crypto::bls::SecretKey::from_ikm(&[11u8; 32]).unwrap();
+        let pk = sk.public_key();
+        controller.configure_warp(
+            1,
+            [0xAA; 32],
+            Some(Arc::new(crate::chain::warp::LocalBlsSigner::new(sk))),
+            Arc::new(crate::chain::warp::StaticValidatorSource::new()),
+        );
+
+        let unsigned = crate::chain::warp::UnsignedMessage::new(1, chain_id.0.0, b"payload".to_vec());
+        let request = pulsevm_grpc::sdk::SignatureRequest {
+            message: unsigned.to_bytes(),
+            justification: Vec::new(),
+        };
+        let body = prost::Message::encode_to_vec(&request);
+
+        let response_bytes = controller.answer_signature_request(&body)?;
+        let response: pulsevm_grpc::sdk::SignatureResponse =
+            prost::Message::decode(response_bytes.as_slice()).unwrap();
+        let signature = pulsevm_crypto::bls::Signature::from_bytes(&response.signature).unwrap();
+        assert!(pulsevm_crypto::bls::verify(
+            &pk,
+            &signature,
+            &unsigned.to_bytes()
+        ));
+        Ok(())
+    }
+
+    // A node without a signing key must report that rather than returning an
+    // empty signature.
+    #[test]
+    fn acp118_requires_a_signing_key() -> Result<(), ChainError> {
+        let (mut controller, _private_key, chain_id, _temp) = init_test_controller()?;
+        controller.configure_warp(
+            1,
+            [0xAA; 32],
+            None,
+            Arc::new(crate::chain::warp::StaticValidatorSource::new()),
+        );
+
+        let unsigned = crate::chain::warp::UnsignedMessage::new(1, chain_id.0.0, b"payload".to_vec());
+        let request = pulsevm_grpc::sdk::SignatureRequest {
+            message: unsigned.to_bytes(),
+            justification: Vec::new(),
+        };
+        let body = prost::Message::encode_to_vec(&request);
+        assert!(controller.answer_signature_request(&body).is_err());
         Ok(())
     }
 

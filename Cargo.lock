@@ -3887,6 +3887,11 @@ dependencies = [
  "num-bigint",
  "p256",
  "proptest",
+<<<<<<< HEAD
+=======
+ "prost",
+ "prost-types",
+>>>>>>> 59ae4c34 (Fix ICM consensus safety and complete the ACP-118 path)
  "pulsevm_billable_size",
  "pulsevm_constants",
  "pulsevm_crypto",

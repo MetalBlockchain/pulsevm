@@ -22,7 +22,6 @@ use std::sync::Arc;
 use pulsevm_error::ChainError;
 
 use super::{
-    grpc::GrpcWarpAggregator,
     message::{
         Message,
         UnsignedMessage,
@@ -51,6 +50,26 @@ pub struct VerifiedMessage {
     pub id: [u8; 32],
 }
 
+/// Collects signatures from a subnet's validators into one aggregate message.
+///
+/// This is the boundary a relayer uses to obtain a quorum-signed message. It is
+/// deliberately not reachable from contract execution: aggregation is a
+/// peer-to-peer round trip whose result depends on which validators respond, so
+/// it cannot be part of consensus state.
+pub trait WarpAggregator: Send + Sync {
+    /// Request an aggregate signature over `message` from the validators of
+    /// `subnet_id`, returning the serialized signed message.
+    fn aggregate_signatures(
+        &self,
+        message: &UnsignedMessage,
+        justification: Vec<u8>,
+        subnet_id: [u8; 32],
+        quorum_num: u64,
+        quorum_den: u64,
+        p_chain_height: Option<u64>,
+    ) -> Result<Vec<u8>, ChainError>;
+}
+
 /// Binds a chain's identity to the signer and validator-lookup boundaries.
 #[derive(Clone)]
 pub struct WarpManager {
@@ -61,7 +80,12 @@ pub struct WarpManager {
     subnet_id: [u8; 32],
     signer: Option<Arc<dyn WarpSigner>>,
     validators: Arc<dyn ValidatorSetSource>,
-    aggregator: Option<Arc<GrpcWarpAggregator>>,
+    aggregator: Option<Arc<dyn WarpAggregator>>,
+    // The P-chain height this block executes against. Validator sets are fetched
+    // at this height, so two nodes verifying the same block resolve the same set
+    // regardless of how far their P-chain tips have advanced. Set per block by
+    // the controller from the block context MetalGo supplies.
+    p_chain_height: u64,
     quorum_num: u64,
     quorum_den: u64,
 }
@@ -83,9 +107,22 @@ impl WarpManager {
             signer,
             validators,
             aggregator: None,
+            p_chain_height: 0,
             quorum_num: DEFAULT_QUORUM_NUMERATOR,
             quorum_den: QUORUM_DENOMINATOR,
         }
+    }
+
+    /// Set the P-chain height this block executes against. Validator sets are
+    /// fetched at this height, so block validity is a function of the block
+    /// context alone.
+    pub fn with_p_chain_height(mut self, p_chain_height: u64) -> Self {
+        self.p_chain_height = p_chain_height;
+        self
+    }
+
+    pub fn p_chain_height(&self) -> u64 {
+        self.p_chain_height
     }
 
     /// Set the subnet this chain validates under. Messages emitted by this chain
@@ -99,10 +136,16 @@ impl WarpManager {
         self.subnet_id
     }
 
+    /// The signer this node uses to answer ACP-118 signature requests, if it
+    /// holds a signing key.
+    pub fn signer(&self) -> Option<&Arc<dyn WarpSigner>> {
+        self.signer.as_ref()
+    }
+
     /// Attach the MetalGo-backed signature aggregator. Without it, contracts can
     /// still emit and verify messages, but cannot request a quorum-signed
     /// message from the subnet's validators.
-    pub fn with_aggregator(mut self, aggregator: Arc<GrpcWarpAggregator>) -> Self {
+    pub fn with_aggregator(mut self, aggregator: Arc<dyn WarpAggregator>) -> Self {
         self.aggregator = Some(aggregator);
         self
     }
@@ -124,7 +167,6 @@ impl WarpManager {
         message: &UnsignedMessage,
         justification: Vec<u8>,
         subnet_id: [u8; 32],
-        p_chain_height: Option<u64>,
     ) -> Result<Vec<u8>, ChainError> {
         let aggregator = self
             .aggregator
@@ -136,7 +178,7 @@ impl WarpManager {
             subnet_id,
             self.quorum_num,
             self.quorum_den,
-            p_chain_height,
+            Some(self.p_chain_height),
         )
     }
 
@@ -202,7 +244,7 @@ impl WarpManager {
         let source_chain_id = message.unsigned.source_chain_id;
         let validators = self
             .validators
-            .validator_set(&source_chain_id)
+            .validator_set(&source_chain_id, self.p_chain_height)?
             .ok_or_else(|| {
                 ChainError::WarpError(format!(
                     "unknown source chain {}",
@@ -388,6 +430,51 @@ mod tests {
 
         let dest = dest_manager(set);
         assert!(dest.verify(&signed.to_bytes()).is_err());
+    }
+
+    /// A validator source that records the height it was asked for.
+    struct RecordingSource {
+        set: CanonicalValidatorSet,
+        seen: std::sync::Mutex<Vec<u64>>,
+    }
+
+    impl ValidatorSetSource for RecordingSource {
+        fn validator_set(
+            &self,
+            _source_chain_id: &[u8; 32],
+            p_chain_height: u64,
+        ) -> Result<Option<CanonicalValidatorSet>, ChainError> {
+            self.seen.lock().unwrap().push(p_chain_height);
+            Ok(Some(self.set.clone()))
+        }
+    }
+
+    /// Verification must resolve the validator set at the block's P-chain
+    /// height, not at whatever height the node happens to be at. Two nodes
+    /// verifying the same block therefore agree even if their P-chain tips
+    /// differ.
+    #[test]
+    fn verify_uses_the_configured_p_chain_height() {
+        let (sks, set) = chain_a_validators();
+        let source = Arc::new(RecordingSource {
+            set: set.clone(),
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+
+        let source_mgr = WarpManager::new(
+            NETWORK,
+            CHAIN_A,
+            None,
+            Arc::new(StaticValidatorSource::new()),
+        );
+        let unsigned = source_mgr.emit(b"a".to_vec(), b"b".to_vec());
+        let signed = relayer_sign(&unsigned, &sks, &set);
+
+        let dest =
+            WarpManager::new(NETWORK, [0xBB; 32], None, source.clone()).with_p_chain_height(42);
+        dest.verify(&signed.to_bytes()).unwrap();
+
+        assert_eq!(*source.seen.lock().unwrap(), vec![42]);
     }
 
     #[test]

@@ -17,6 +17,7 @@
 //! The cryptography lives in `pulsevm_crypto::bls`. The wire format mirrors
 //! AvalancheGo so PulseVM interoperates with MetalGo validators and ICM relayers.
 
+pub mod acp118;
 pub mod codec;
 pub mod grpc;
 pub mod manager;
@@ -27,6 +28,12 @@ pub mod validator;
 pub mod validator_source;
 pub mod verify;
 
+pub use acp118::{
+    Acp118Error,
+    SIGNATURE_REQUEST_HANDLER_ID,
+    answer_signature_request,
+    parse_handler_id,
+};
 pub use grpc::{
     BlockingBridge,
     GrpcValidatorSetSource,
@@ -36,6 +43,7 @@ pub use grpc::{
 };
 pub use manager::{
     VerifiedMessage,
+    WarpAggregator,
     WarpManager,
 };
 pub use message::{
