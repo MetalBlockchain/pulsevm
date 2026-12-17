@@ -6194,6 +6194,31 @@ mod tests {
         Ok(())
     }
 
+    /// Build a transaction whose action data is the raw bytes, with no
+    /// serialization length prefix. Used by contracts that parse their own
+    /// action data (the ACP-77 Validator Manager).
+    fn call_contract_raw(
+        private_key: &PrivateKey,
+        account: Name,
+        action: Name,
+        action_data: Vec<u8>,
+        chain_id: Id,
+    ) -> Result<PackedTransaction, ChainError> {
+        let trx = Transaction::new(
+            TransactionHeader::new(TimePointSec::maximum(), 0, 0, 0u32.into(), 0, 0u32.into()),
+            vec![],
+            vec![Action::new(
+                account,
+                action,
+                action_data,
+                vec![PermissionLevel::new(account.as_u64(), ACTIVE_NAME.as_u64())],
+            )],
+        )
+        .sign(&private_key, &chain_id)?;
+        let packed_trx = PackedTransaction::from_signed_transaction(trx)?;
+        Ok(packed_trx)
+    }
+
     fn call_contract<T: Write>(
         private_key: &PrivateKey,
         account: Name,
@@ -12593,6 +12618,91 @@ mod tests {
         assert_eq!(unsigned.network_id, 1);
         assert_eq!(unsigned.source_chain_id, chain_id.0.0);
         assert_eq!(controller.get_warp_message(id), Some(bytes.clone()));
+
+        Ok(())
+    }
+
+    // The ACP-77 Validator Manager contract: deploy it, initialize it with a
+    // conversion, register a validator, and check the emitted warp message is
+    // the exact RegisterL1Validator payload the P-Chain expects.
+    #[tokio::test]
+    async fn validator_manager_contract_emits_register_message() -> Result<(), ChainError> {
+        let (mut controller, private_key, chain_id, _temp) = init_test_controller()?;
+        controller.configure_warp(
+            1,
+            [0xAA; 32],
+            None,
+            Arc::new(crate::chain::warp::StaticValidatorSource::new()),
+        );
+        let account = Name::from_str("valmanager")?;
+        let mut mempool = Mempool::new();
+
+        mempool.add_transaction(create_account(&private_key, account, chain_id)?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let wasm = fs::read(root.join(
+            "contracts/validator_manager/target/wasm32-unknown-unknown/release/pulsevm_validator_manager.wasm",
+        ))
+        .expect("build the validator manager contract first");
+        mempool.add_transaction(set_code(&private_key, account, wasm, chain_id)?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        // init(conversion_id[32], subnet_id[32])
+        let mut init_data = vec![0x11u8; 32];
+        init_data.extend_from_slice(&[0x22u8; 32]);
+        mempool.add_transaction(call_contract_raw(
+            &private_key,
+            account,
+            Name::from_str("init")?,
+            init_data,
+            chain_id,
+        )?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        // register(node_id[20], bls_public_key[48], expiry u64, weight u64)
+        let mut register_data = vec![0x33u8; 20];
+        register_data.extend_from_slice(&[0x44u8; 48]);
+        register_data.extend_from_slice(&1_700_000_000u64.to_be_bytes());
+        register_data.extend_from_slice(&100u64.to_be_bytes());
+        mempool.add_transaction(call_contract_raw(
+            &private_key,
+            account,
+            Name::from_str("register")?,
+            register_data,
+            chain_id,
+        )?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+
+        let messages = controller.warp_messages(None, usize::MAX);
+        assert_eq!(messages.len(), 1, "register must emit one warp message");
+        let (_, bytes) = &messages[0];
+        let unsigned = crate::chain::warp::UnsignedMessage::from_bytes(bytes)
+            .map_err(|e| ChainError::WarpError(e.to_string()))?;
+        let call = crate::chain::warp::AddressedCall::from_bytes(&unsigned.payload)
+            .map_err(|e| ChainError::WarpError(e.to_string()))?;
+        // The payload is the RegisterL1Validator message: version(2) + type(4)
+        // + subnet(32) + nodeID(4+20) + blsPK(48) + expiry(8) + owners(16) + weight(8).
+        let payload = &call.payload;
+        assert_eq!(&payload[0..2], &[0, 0], "codec version");
+        assert_eq!(&payload[2..6], &[0, 0, 0, 1], "RegisterL1Validator type id");
+        assert_eq!(&payload[6..38], &[0x22u8; 32], "subnet id");
+        assert_eq!(&payload[38..42], &20u32.to_be_bytes(), "node id length");
+        assert_eq!(&payload[42..62], &[0x33u8; 20], "node id");
+        assert_eq!(&payload[62..110], &[0x44u8; 48], "bls public key");
+        assert_eq!(&payload[110..118], &1_700_000_000u64.to_be_bytes(), "expiry");
+        assert_eq!(&payload[134..142], &100u64.to_be_bytes(), "weight");
 
         Ok(())
     }

@@ -1,0 +1,17 @@
+[package]
+name = "pulsevm_validator_manager"
+version = "0.1.0"
+edition = "2021"
+
+# ACP-77 Validator Manager contract for PulseVM. Compiled to
+# wasm32-unknown-unknown; not part of the VM workspace.
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true
+
+[workspace]

@@ -1,0 +1,1 @@
+/Users/blas/projects/pulsevm-icm/contracts/validator_manager/target/wasm32-unknown-unknown/release/pulsevm_validator_manager.wasm: /Users/blas/projects/pulsevm-icm/contracts/validator_manager/src/lib.rs
