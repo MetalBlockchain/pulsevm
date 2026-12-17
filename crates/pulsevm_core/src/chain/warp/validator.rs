@@ -28,9 +28,18 @@ pub struct CanonicalValidatorSet {
 impl CanonicalValidatorSet {
     /// Build a canonical set from an unordered list of `(public_key, weight)`.
     /// Entries sharing a public key are merged (weights summed) and the result is
-    /// sorted ascending by compressed public-key bytes.
+    /// sorted ascending by uncompressed public-key bytes.
+    ///
+    /// The ordering must match AvalancheGo's `FlattenValidatorSet`, which sorts
+    /// by the uncompressed key. The signer bitset indexes into this ordering, so
+    /// sorting by the compressed form would attribute signatures to the wrong
+    /// validators.
     pub fn new(mut validators: Vec<Validator>) -> Self {
-        validators.sort_by(|a, b| a.public_key.to_bytes().cmp(&b.public_key.to_bytes()));
+        validators.sort_by(|a, b| {
+            a.public_key
+                .to_uncompressed_bytes()
+                .cmp(&b.public_key.to_uncompressed_bytes())
+        });
 
         // Merge adjacent duplicates by public key.
         let mut merged: Vec<Validator> = Vec::with_capacity(validators.len());
@@ -211,10 +220,12 @@ mod tests {
                 weight: 30,
             },
         ]);
-        let keys: Vec<[u8; 48]> = set
+        // The canonical order is by uncompressed key, matching AvalancheGo's
+        // FlattenValidatorSet. The signer bitset indexes into this order.
+        let keys: Vec<[u8; 96]> = set
             .validators()
             .iter()
-            .map(|v| v.public_key.to_bytes())
+            .map(|v| v.public_key.to_uncompressed_bytes())
             .collect();
         let mut sorted = keys.clone();
         sorted.sort();

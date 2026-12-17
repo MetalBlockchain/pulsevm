@@ -1,29 +1,286 @@
 package e2e
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"testing"
 	"time"
 
+	"net/netip"
+
 	"github.com/MetalBlockchain/metalgo/ids"
+	"github.com/MetalBlockchain/metalgo/network/peer"
+	"github.com/MetalBlockchain/metalgo/snow/networking/router"
 	"github.com/MetalBlockchain/metalgo/tests/fixture/tmpnet"
+	"github.com/MetalBlockchain/metalgo/utils/buffer"
+	"github.com/MetalBlockchain/metalgo/utils/constants"
+	"github.com/MetalBlockchain/metalgo/utils/set"
 	"github.com/MetalBlockchain/metalgo/utils/crypto/bls"
 	"github.com/MetalBlockchain/metalgo/utils/crypto/secp256k1"
 	"github.com/MetalBlockchain/metalgo/utils/units"
 	"github.com/MetalBlockchain/metalgo/vms/components/avax"
 	"github.com/MetalBlockchain/metalgo/vms/platformvm"
 	"github.com/MetalBlockchain/metalgo/vms/platformvm/txs"
+	"github.com/MetalBlockchain/metalgo/vms/platformvm/warp"
+	warpmessage "github.com/MetalBlockchain/metalgo/vms/platformvm/warp/message"
+	payload2 "github.com/MetalBlockchain/metalgo/vms/platformvm/warp/payload"
 	"github.com/MetalBlockchain/metalgo/vms/secp256k1fx"
 	"github.com/MetalBlockchain/metalgo/wallet/subnet/primary"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+
+	p2pmessage "github.com/MetalBlockchain/metalgo/message"
+	p2psdk "github.com/MetalBlockchain/metalgo/network/p2p"
+	p2ppb "github.com/MetalBlockchain/metalgo/proto/pb/p2p"
+	"github.com/MetalBlockchain/metalgo/proto/pb/sdk"
 )
 
 const l1Binary = "pulsevm-e2e-l1"
+
+// fetchConversionAttestation asks the P-Chain's validators to sign a
+// SubnetToL1Conversion message and returns the signed warp message.
+//
+// The contract verifies the message against the primary network's validator
+// set, so the signature must meet quorum (67% of stake). Each node signs
+// independently; the signatures are aggregated in the canonical order the warp
+// verifier expects (sorted by BLS public key).
+func fetchConversionAttestation(
+	t *testing.T,
+	network *tmpnet.Network,
+	networkID uint32,
+	subnetID ids.ID,
+	conversionID ids.ID,
+) ([]byte, error) {
+	t.Helper()
+
+	payload, err := warpmessage.NewSubnetToL1Conversion(conversionID)
+	if err != nil {
+		return nil, err
+	}
+	addressedCall, err := payload2.NewAddressedCall(nil, payload.Bytes())
+	if err != nil {
+		return nil, err
+	}
+	unsigned, err := warp.NewUnsignedMessage(
+		networkID,
+		constants.PlatformChainID,
+		addressedCall.Bytes(),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	// The warp verifier indexes signers by their position in the canonical
+	// validator set, which is every primary-network validator sorted by its
+	// uncompressed BLS public key. Build that ordering first so the bitset
+	// names the right validators.
+	type validator struct {
+		nodeID    ids.NodeID
+		publicKey []byte
+	}
+	canonical := make([]validator, 0, len(network.Nodes))
+	for _, node := range network.Nodes {
+		pop, err := node.GetProofOfPossession()
+		if err != nil {
+			return nil, err
+		}
+		pk, err := bls.PublicKeyFromCompressedBytes(pop.PublicKey[:])
+		if err != nil {
+			return nil, err
+		}
+		canonical = append(canonical, validator{
+			nodeID:    node.NodeID,
+			publicKey: bls.PublicKeyToUncompressedBytes(pk),
+		})
+	}
+	sort.Slice(canonical, func(i, j int) bool {
+		return bytes.Compare(canonical[i].publicKey, canonical[j].publicKey) < 0
+	})
+
+	// Each node signs a signature request with its own key only, so collect one
+	// signature per primary-network validator and aggregate them. The bootstrap
+	// node (Nodes[0]) is restarted while the subnet is created, so its staking
+	// port changes; skip it and use the remaining validators, which are enough
+	// for quorum.
+	request, err := wrapWarpSignatureRequest(unsigned, subnetID[:])
+	if err != nil {
+		return nil, err
+	}
+
+	bits := set.NewBits()
+	var aggregated []*bls.Signature
+	for _, node := range network.Nodes[1:] {
+		stakingAddress, cancel, err := node.GetAccessibleStakingAddress(context.Background())
+		if err != nil {
+			t.Logf("skipping node %s: %v", node.NodeID, err)
+			continue
+		}
+		signature, err := requestSignature(stakingAddress, networkID, request)
+		cancel()
+		if err != nil {
+			t.Logf("node %s did not sign: %v", node.NodeID, err)
+			continue
+		}
+		pop, err := node.GetProofOfPossession()
+		if err != nil {
+			return nil, err
+		}
+		pk, err := bls.PublicKeyFromCompressedBytes(pop.PublicKey[:])
+		if err != nil {
+			return nil, err
+		}
+		if !bls.Verify(pk, signature, unsigned.Bytes()) {
+			return nil, fmt.Errorf("node %s returned an invalid signature", node.NodeID)
+		}
+		index := -1
+		for i, v := range canonical {
+			if v.nodeID == node.NodeID {
+				index = i
+				break
+			}
+		}
+		if index < 0 {
+			return nil, fmt.Errorf("node %s is not in the canonical validator set", node.NodeID)
+		}
+		bits.Add(index)
+		aggregated = append(aggregated, signature)
+	}
+	t.Logf("collected %d signatures from %d nodes", len(aggregated), len(network.Nodes))
+	if len(aggregated) == 0 {
+		return nil, fmt.Errorf("no validator signed the conversion attestation")
+	}
+
+	aggregate, err := bls.AggregateSignatures(aggregated)
+	if err != nil {
+		return nil, err
+	}
+
+	signed, err := warp.NewMessage(
+		unsigned,
+		&warp.BitSetSignature{
+			Signers:   bits.Bytes(),
+			Signature: [bls.SignatureLen]byte(bls.SignatureToBytes(aggregate)),
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	return signed.Bytes(), nil
+}
+
+// requestSignature connects a test peer to [stakingAddress], sends [request],
+// and returns the BLS signature the node produced.
+func requestSignature(
+	stakingAddress netip.AddrPort,
+	networkID uint32,
+	request *p2pmessage.OutboundMessage,
+) (*bls.Signature, error) {
+	messages := buffer.NewUnboundedBlockingDeque[*p2pmessage.InboundMessage](1)
+	testPeer, err := peer.StartTestPeer(
+		context.Background(),
+		stakingAddress,
+		networkID,
+		router.InboundHandlerFunc(func(_ context.Context, m *p2pmessage.InboundMessage) {
+			messages.PushRight(m)
+		}),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer testPeer.StartClose()
+
+	if !testPeer.Send(context.Background(), request) {
+		return nil, fmt.Errorf("failed to send signature request")
+	}
+	signature, ok, err := findMessage(messages, unwrapWarpSignature)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("no signature response")
+	}
+	return signature, nil
+}
+
+// wrapWarpSignatureRequest builds an ACP-118 signature request for [msg].
+func wrapWarpSignatureRequest(
+	msg *warp.UnsignedMessage,
+	justification []byte,
+) (*p2pmessage.OutboundMessage, error) {
+	factory, err := p2pmessage.NewCreator(
+		prometheus.NewRegistry(),
+		constants.DefaultNetworkCompressionType,
+		time.Hour,
+	)
+	if err != nil {
+		return nil, err
+	}
+	request := sdk.SignatureRequest{
+		Message:       msg.Bytes(),
+		Justification: justification,
+	}
+	requestBytes, err := proto.Marshal(&request)
+	if err != nil {
+		return nil, err
+	}
+	return factory.AppRequest(
+		msg.SourceChainID,
+		0,
+		time.Hour,
+		p2psdk.PrefixMessage(
+			p2psdk.ProtocolPrefix(p2psdk.SignatureRequestHandlerID),
+			requestBytes,
+		),
+	)
+}
+
+// findMessage pops messages until [parser] accepts one.
+func findMessage[T any](
+	q buffer.BlockingDeque[*p2pmessage.InboundMessage],
+	parser func(*p2pmessage.InboundMessage) (T, bool, error),
+) (T, bool, error) {
+	for {
+		msg, ok := q.PopLeft()
+		if !ok {
+			var zero T
+			return zero, false, nil
+		}
+		parsed, ok, err := parser(msg)
+		if err != nil {
+			var zero T
+			return zero, false, err
+		}
+		if ok {
+			return parsed, true, nil
+		}
+	}
+}
+
+// unwrapWarpSignature extracts a BLS signature from an ACP-118 response.
+func unwrapWarpSignature(msg *p2pmessage.InboundMessage) (*bls.Signature, bool, error) {
+	var appResponse *p2ppb.AppResponse
+	switch m := msg.Message.(type) {
+	case *p2ppb.AppResponse:
+		appResponse = m
+	case *p2ppb.AppError:
+		return nil, false, fmt.Errorf("%s", m.ErrorMessage)
+	default:
+		return nil, false, nil
+	}
+	var response sdk.SignatureResponse
+	if err := proto.Unmarshal(appResponse.AppBytes, &response); err != nil {
+		return nil, false, err
+	}
+	signature, err := bls.SignatureFromBytes(response.Signature)
+	return signature, true, err
+}
 
 // valmanagerAddress returns the 8-byte little-endian EOSIO name of the
 // Validator Manager contract account ("valmanager").
@@ -166,6 +423,18 @@ func TestL1ValidatorLifecycle(t *testing.T) {
 	require.NoError(err)
 	t.Logf("conversion ID: %s", conversion.ConversionID)
 
+	// Fetch the P-Chain's SubnetToL1Conversion attestation. The contract
+	// verifies it in `init`, so it must be a real signed warp message from the
+	// P-Chain's validators.
+	attestation, err := fetchConversionAttestation(
+		t,
+		network,
+		network.GetNetworkID(),
+		l1SubnetID,
+		conversion.ConversionID,
+	)
+	require.NoError(err)
+
 	// Drive the PulseVM side: deploy the contract, init, register.
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
@@ -180,6 +449,7 @@ func TestL1ValidatorLifecycle(t *testing.T) {
 		"--expiry", fmt.Sprintf("%d", time.Now().Add(5*time.Minute).Unix()),
 		"--weight", "100",
 		"--wasm", validatorManagerWasmPath(t),
+		"--attestation", hex.EncodeToString(attestation),
 	)
 	var stderr []byte
 	stdout, err := cmd.Output()

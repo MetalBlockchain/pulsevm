@@ -75,6 +75,7 @@ struct Args {
     expiry: u64,
     weight: u64,
     wasm: String,
+    attestation: String,
 }
 
 fn parse_args() -> Result<Args> {
@@ -87,6 +88,7 @@ fn parse_args() -> Result<Args> {
     let mut expiry = None;
     let mut weight = None;
     let mut wasm = None;
+    let mut attestation = None;
     let mut argv = std::env::args().skip(1);
     while let Some(flag) = argv.next() {
         let mut take = || argv.next().context(format!("{flag} requires a value"));
@@ -100,6 +102,7 @@ fn parse_args() -> Result<Args> {
             "--expiry" => expiry = Some(take()?.parse::<u64>()?),
             "--weight" => weight = Some(take()?.parse::<u64>()?),
             "--wasm" => wasm = Some(take()?),
+            "--attestation" => attestation = Some(take()?),
             other => bail!("unknown argument: {other}"),
         }
     }
@@ -113,6 +116,7 @@ fn parse_args() -> Result<Args> {
         expiry: expiry.context("--expiry is required")?,
         weight: weight.context("--weight is required")?,
         wasm: wasm.context("--wasm is required")?,
+        attestation: attestation.context("--attestation is required")?,
     })
 }
 
@@ -268,9 +272,10 @@ async fn main() -> Result<()> {
     .context("deploying validator manager")?;
     steps.push(serde_json::json!({ "step": "setcode", "tx": tx }));
 
-    // init(conversion_id[32], subnet_id[32])
+    // init(conversion_id[32], subnet_id[32], attestation)
     let mut init_data = decode_hex(&args.conversion_id)?;
     init_data.extend_from_slice(&decode_hex(&args.subnet_id)?);
+    init_data.extend_from_slice(&decode_hex(&args.attestation)?);
     let tx = push(
         &client,
         &chain_id,
@@ -286,6 +291,11 @@ async fn main() -> Result<()> {
     register_data.extend_from_slice(&decode_hex(&args.bls_public_key)?);
     register_data.extend_from_slice(&args.expiry.to_be_bytes());
     register_data.extend_from_slice(&args.weight.to_be_bytes());
+    // remaining_balance_owner and disable_owner: threshold 0, no addresses.
+    register_data.extend_from_slice(&0u32.to_be_bytes());
+    register_data.extend_from_slice(&0u32.to_be_bytes());
+    register_data.extend_from_slice(&0u32.to_be_bytes());
+    register_data.extend_from_slice(&0u32.to_be_bytes());
     let tx = push(
         &client,
         &chain_id,

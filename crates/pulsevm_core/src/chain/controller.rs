@@ -12625,14 +12625,19 @@ mod tests {
     // The ACP-77 Validator Manager contract: deploy it, initialize it with a
     // conversion, register a validator, and check the emitted warp message is
     // the exact RegisterL1Validator payload the P-Chain expects.
+    //
+    // `init` verifies a P-Chain `SubnetToL1Conversion` attestation, so the test
+    // configures a static validator source and signs the attestation with a
+    // local key.
     #[tokio::test]
     async fn validator_manager_contract_emits_register_message() -> Result<(), ChainError> {
         let (mut controller, private_key, chain_id, _temp) = init_test_controller()?;
+        let (signer, validator_set) = test_warp_signer();
         controller.configure_warp(
             1,
             [0xAA; 32],
-            None,
-            Arc::new(crate::chain::warp::StaticValidatorSource::new()),
+            Some(signer.clone()),
+            Arc::new(test_validator_source(validator_set)),
         );
         let account = Name::from_str("valmanager")?;
         let mut mempool = Mempool::new();
@@ -12656,9 +12661,14 @@ mod tests {
         controller.accept_block(&block.id()?, &mut mempool)?;
         controller.set_preferred_id(block.id()?);
 
-        // init(conversion_id[32], subnet_id[32])
-        let mut init_data = vec![0x11u8; 32];
-        init_data.extend_from_slice(&[0x22u8; 32]);
+        // init(conversion_id[32], subnet_id[32], attestation)
+        let conversion_id = [0x11u8; 32];
+        let subnet_id = [0x22u8; 32];
+        let attestation =
+            signed_p_chain_message(&signer, &encode_subnet_to_l1_conversion(&conversion_id));
+        let mut init_data = conversion_id.to_vec();
+        init_data.extend_from_slice(&subnet_id);
+        init_data.extend_from_slice(&attestation);
         mempool.add_transaction(call_contract_raw(
             &private_key,
             account,
@@ -12670,11 +12680,16 @@ mod tests {
         controller.accept_block(&block.id()?, &mut mempool)?;
         controller.set_preferred_id(block.id()?);
 
-        // register(node_id[20], bls_public_key[48], expiry u64, weight u64)
+        // register(node_id[20], bls_public_key[48], expiry u64, weight u64,
+        //          remaining_balance_owner, disable_owner)
         let mut register_data = vec![0x33u8; 20];
         register_data.extend_from_slice(&[0x44u8; 48]);
         register_data.extend_from_slice(&1_700_000_000u64.to_be_bytes());
         register_data.extend_from_slice(&100u64.to_be_bytes());
+        register_data.extend_from_slice(&0u32.to_be_bytes()); // threshold
+        register_data.extend_from_slice(&0u32.to_be_bytes()); // address count
+        register_data.extend_from_slice(&0u32.to_be_bytes()); // threshold
+        register_data.extend_from_slice(&0u32.to_be_bytes()); // address count
         mempool.add_transaction(call_contract_raw(
             &private_key,
             account,
@@ -12692,12 +12707,10 @@ mod tests {
             .map_err(|e| ChainError::WarpError(e.to_string()))?;
         let call = crate::chain::warp::AddressedCall::from_bytes(&unsigned.payload)
             .map_err(|e| ChainError::WarpError(e.to_string()))?;
-        // The payload is the RegisterL1Validator message: version(2) + type(4)
-        // + subnet(32) + nodeID(4+20) + blsPK(48) + expiry(8) + owners(16) + weight(8).
         let payload = &call.payload;
         assert_eq!(&payload[0..2], &[0, 0], "codec version");
         assert_eq!(&payload[2..6], &[0, 0, 0, 1], "RegisterL1Validator type id");
-        assert_eq!(&payload[6..38], &[0x22u8; 32], "subnet id");
+        assert_eq!(&payload[6..38], &subnet_id, "subnet id");
         assert_eq!(&payload[38..42], &20u32.to_be_bytes(), "node id length");
         assert_eq!(&payload[42..62], &[0x33u8; 20], "node id");
         assert_eq!(&payload[62..110], &[0x44u8; 48], "bls public key");
@@ -12711,16 +12724,82 @@ mod tests {
         Ok(())
     }
 
-    /// Deploy the Validator Manager contract and initialize it. Returns the
-    /// controller, the signing key, the chain id, and the contract account.
+    /// The P-Chain's blockchain id, as the contract sees it. The P-Chain's id
+    /// is the empty id (all zeros).
+    const P_CHAIN_ID: [u8; 32] = [0u8; 32];
+
+    /// A local BLS signer and the canonical validator set it belongs to, for
+    /// tests that need to produce or verify warp messages.
+    fn test_warp_signer() -> (
+        Arc<crate::chain::warp::LocalBlsSigner>,
+        crate::chain::warp::CanonicalValidatorSet,
+    ) {
+        let signer = Arc::new(crate::chain::warp::LocalBlsSigner::from_ikm(&[7u8; 32]).unwrap());
+        let set =
+            crate::chain::warp::CanonicalValidatorSet::new(vec![crate::chain::warp::Validator {
+                public_key: signer.public_key(),
+                weight: 1,
+            }]);
+        (signer, set)
+    }
+
+    fn test_validator_source(
+        set: crate::chain::warp::CanonicalValidatorSet,
+    ) -> crate::chain::warp::StaticValidatorSource {
+        let mut source = crate::chain::warp::StaticValidatorSource::new();
+        source.insert(P_CHAIN_ID, set);
+        source
+    }
+
+    /// Encode a `SubnetToL1Conversion` payload.
+    fn encode_subnet_to_l1_conversion(conversion_id: &[u8; 32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(38);
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(conversion_id);
+        out
+    }
+
+    /// Sign a P-Chain payload into a serialized warp `Message`.
+    fn signed_p_chain_message(
+        signer: &crate::chain::warp::LocalBlsSigner,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        use crate::chain::warp::{
+            AddressedCall,
+            BitSetSignature,
+            Message,
+            SignerBitset,
+            UnsignedMessage,
+            WarpSigner,
+        };
+        // The P-Chain wraps its payloads in an AddressedCall with an empty
+        // source address; the VM unwraps it before handing the payload to the
+        // contract.
+        let addressed = AddressedCall::new(Vec::new(), payload.to_vec()).to_bytes();
+        let unsigned = UnsignedMessage::new(1, P_CHAIN_ID, addressed);
+        let signature = signer.sign(&unsigned).unwrap();
+        Message::new(
+            unsigned,
+            BitSetSignature {
+                signers: SignerBitset::from_indices(&[0]).as_bytes().to_vec(),
+                signature: signature.to_bytes(),
+            },
+        )
+        .to_bytes()
+    }
+
+    /// Deploy the Validator Manager contract and initialize it with a verified
+    /// conversion attestation.
     async fn deploy_validator_manager()
     -> Result<(Controller, PrivateKey, Id, Name, TempDir), ChainError> {
         let (mut controller, private_key, chain_id, temp) = init_test_controller()?;
+        let (signer, validator_set) = test_warp_signer();
         controller.configure_warp(
             1,
             [0xAA; 32],
-            None,
-            Arc::new(crate::chain::warp::StaticValidatorSource::new()),
+            Some(signer.clone()),
+            Arc::new(test_validator_source(validator_set)),
         );
         let account = Name::from_str("valmanager")?;
         let mut mempool = Mempool::new();
@@ -12744,8 +12823,12 @@ mod tests {
         controller.accept_block(&block.id()?, &mut mempool)?;
         controller.set_preferred_id(block.id()?);
 
-        let mut init_data = vec![0x11u8; 32];
+        let conversion_id = [0x11u8; 32];
+        let attestation =
+            signed_p_chain_message(&signer, &encode_subnet_to_l1_conversion(&conversion_id));
+        let mut init_data = conversion_id.to_vec();
         init_data.extend_from_slice(&[0x22u8; 32]);
+        init_data.extend_from_slice(&attestation);
         mempool.add_transaction(call_contract_raw(
             &private_key,
             account,
@@ -12774,6 +12857,10 @@ mod tests {
         data.extend_from_slice(&[0x44u8; 48]);
         data.extend_from_slice(&1_700_000_000u64.to_be_bytes());
         data.extend_from_slice(&weight.to_be_bytes());
+        data.extend_from_slice(&0u32.to_be_bytes());
+        data.extend_from_slice(&0u32.to_be_bytes());
+        data.extend_from_slice(&0u32.to_be_bytes());
+        data.extend_from_slice(&0u32.to_be_bytes());
         mempool.add_transaction(call_contract_raw(
             private_key,
             account,
@@ -12791,15 +12878,43 @@ mod tests {
             .map_err(|e| ChainError::WarpError(e.to_string()))?;
         let call = crate::chain::warp::AddressedCall::from_bytes(&unsigned.payload)
             .map_err(|e| ChainError::WarpError(e.to_string()))?;
-        let mut id = [0u8; 32];
-        id.copy_from_slice(&call.payload[6..38]);
-        // The validation ID is sha256(payload), not the subnet id; recompute it.
-        let mut hasher = sha2::Sha256::new();
         use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
         hasher.update(&call.payload);
         let digest = hasher.finalize();
+        let mut id = [0u8; 32];
         id.copy_from_slice(&digest);
         Ok(id)
+    }
+
+    /// Mark a validator active by delivering a signed P-Chain registration
+    /// attestation.
+    async fn confirm_validator(
+        controller: &mut Controller,
+        private_key: &PrivateKey,
+        chain_id: Id,
+        account: Name,
+        signer: &crate::chain::warp::LocalBlsSigner,
+        validation_id: [u8; 32],
+    ) -> Result<(), ChainError> {
+        let mut payload = Vec::with_capacity(39);
+        payload.extend_from_slice(&0u16.to_be_bytes());
+        payload.extend_from_slice(&2u32.to_be_bytes());
+        payload.extend_from_slice(&validation_id);
+        payload.push(1);
+        let attestation = signed_p_chain_message(signer, &payload);
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(call_contract_raw(
+            private_key,
+            account,
+            Name::from_str("confirm")?,
+            attestation,
+            chain_id,
+        )?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+        Ok(())
     }
 
     // A stale nonce must be rejected: the P-Chain requires nonce >= MinNonce.
@@ -12807,6 +12922,7 @@ mod tests {
     async fn validator_manager_rejects_stale_nonce() -> Result<(), ChainError> {
         let (mut controller, private_key, chain_id, account, _temp) =
             deploy_validator_manager().await?;
+        let (signer, _) = test_warp_signer();
         let validation_id = register_validator(
             &mut controller,
             &private_key,
@@ -12816,8 +12932,17 @@ mod tests {
             100,
         )
         .await?;
+        confirm_validator(
+            &mut controller,
+            &private_key,
+            chain_id,
+            account,
+            &signer,
+            validation_id,
+        )
+        .await?;
 
-        // Apply a weight update at nonce 5, which sets MinNonce to 6.
+        // Emit a weight update at nonce 5, which sets MinNonce to 6.
         let mut data = validation_id.to_vec();
         data.extend_from_slice(&5u64.to_be_bytes());
         data.extend_from_slice(&200u64.to_be_bytes());
@@ -12825,7 +12950,7 @@ mod tests {
         mempool.add_transaction(call_contract_raw(
             &private_key,
             account,
-            Name::from_str("applyweight")?,
+            Name::from_str("setweight")?,
             data,
             chain_id,
         )?);
@@ -12837,15 +12962,15 @@ mod tests {
         let mut stale = validation_id.to_vec();
         stale.extend_from_slice(&3u64.to_be_bytes());
         stale.extend_from_slice(&300u64.to_be_bytes());
+        let before = controller.warp_messages(None, usize::MAX).len();
         let mut mempool = Mempool::new();
         mempool.add_transaction(call_contract_raw(
             &private_key,
             account,
-            Name::from_str("applyweight")?,
+            Name::from_str("setweight")?,
             stale,
             chain_id,
         )?);
-        let before = controller.warp_messages(None, usize::MAX).len();
         let _ = controller.build_block(&mut mempool).await;
         assert_eq!(
             controller.warp_messages(None, usize::MAX).len(),
@@ -12860,6 +12985,7 @@ mod tests {
     async fn validator_manager_rejects_removing_last_validator() -> Result<(), ChainError> {
         let (mut controller, private_key, chain_id, account, _temp) =
             deploy_validator_manager().await?;
+        let (signer, _) = test_warp_signer();
         let validation_id = register_validator(
             &mut controller,
             &private_key,
@@ -12869,23 +12995,17 @@ mod tests {
             100,
         )
         .await?;
-
-        // Mark it active so removal is considered.
-        let mut confirm = validation_id.to_vec();
-        confirm.push(1);
-        let mut mempool = Mempool::new();
-        mempool.add_transaction(call_contract_raw(
+        confirm_validator(
+            &mut controller,
             &private_key,
-            account,
-            Name::from_str("confirm")?,
-            confirm,
             chain_id,
-        )?);
-        let block = controller.build_block(&mut mempool).await?;
-        controller.accept_block(&block.id()?, &mut mempool)?;
-        controller.set_preferred_id(block.id()?);
+            account,
+            &signer,
+            validation_id,
+        )
+        .await?;
 
-        // Removing the only validator must fail.
+        let before = controller.warp_messages(None, usize::MAX).len();
         let mut mempool = Mempool::new();
         mempool.add_transaction(call_contract_raw(
             &private_key,
@@ -12894,7 +13014,6 @@ mod tests {
             validation_id.to_vec(),
             chain_id,
         )?);
-        let before = controller.warp_messages(None, usize::MAX).len();
         let _ = controller.build_block(&mut mempool).await;
         assert_eq!(
             controller.warp_messages(None, usize::MAX).len(),
@@ -12913,6 +13032,7 @@ mod tests {
         let mut data = [0x99u8; 32].to_vec();
         data.extend_from_slice(&0u64.to_be_bytes());
         data.extend_from_slice(&100u64.to_be_bytes());
+        let before = controller.warp_messages(None, usize::MAX).len();
         let mut mempool = Mempool::new();
         mempool.add_transaction(call_contract_raw(
             &private_key,
@@ -12921,12 +13041,105 @@ mod tests {
             data,
             chain_id,
         )?);
-        let before = controller.warp_messages(None, usize::MAX).len();
         let _ = controller.build_block(&mut mempool).await;
         assert_eq!(
             controller.warp_messages(None, usize::MAX).len(),
             before,
             "an unknown validator must not emit a warp message"
+        );
+        Ok(())
+    }
+
+    // `init` must reject an attestation that is not from the P-Chain.
+    #[tokio::test]
+    async fn validator_manager_rejects_forged_conversion_attestation() -> Result<(), ChainError> {
+        let (mut controller, private_key, chain_id, _temp) = init_test_controller()?;
+        let (signer, validator_set) = test_warp_signer();
+        controller.configure_warp(
+            1,
+            [0xAA; 32],
+            Some(signer.clone()),
+            Arc::new(test_validator_source(validator_set)),
+        );
+        let account = Name::from_str("valmanager")?;
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(create_account(&private_key, account, chain_id)?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let wasm = fs::read(root.join(
+            "contracts/validator_manager/target/wasm32-unknown-unknown/release/pulsevm_validator_manager.wasm",
+        ))
+        .expect("build the validator manager contract first");
+        mempool.add_transaction(set_code(&private_key, account, wasm, chain_id)?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        // An attestation signed for a different source chain must be rejected.
+        use crate::chain::warp::{
+            BitSetSignature,
+            Message,
+            SignerBitset,
+            UnsignedMessage,
+            WarpSigner,
+        };
+        let conversion_id = [0x11u8; 32];
+        let unsigned = UnsignedMessage::new(
+            1,
+            [0xBBu8; 32], // not the P-Chain
+            encode_subnet_to_l1_conversion(&conversion_id),
+        );
+        let signature = signer.sign(&unsigned).unwrap();
+        let forged = Message::new(
+            unsigned,
+            BitSetSignature {
+                signers: SignerBitset::from_indices(&[0]).as_bytes().to_vec(),
+                signature: signature.to_bytes(),
+            },
+        )
+        .to_bytes();
+
+        let mut init_data = conversion_id.to_vec();
+        init_data.extend_from_slice(&[0x22u8; 32]);
+        init_data.extend_from_slice(&forged);
+        mempool.add_transaction(call_contract_raw(
+            &private_key,
+            account,
+            Name::from_str("init")?,
+            init_data,
+            chain_id,
+        )?);
+        let _ = controller.build_block(&mut mempool).await;
+        // The contract must not have stored the config: a later register fails.
+        let mut register_data = vec![0x33u8; 20];
+        register_data.extend_from_slice(&[0x44u8; 48]);
+        register_data.extend_from_slice(&1_700_000_000u64.to_be_bytes());
+        register_data.extend_from_slice(&100u64.to_be_bytes());
+        register_data.extend_from_slice(&0u32.to_be_bytes());
+        register_data.extend_from_slice(&0u32.to_be_bytes());
+        register_data.extend_from_slice(&0u32.to_be_bytes());
+        register_data.extend_from_slice(&0u32.to_be_bytes());
+        let before = controller.warp_messages(None, usize::MAX).len();
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(call_contract_raw(
+            &private_key,
+            account,
+            Name::from_str("register")?,
+            register_data,
+            chain_id,
+        )?);
+        let _ = controller.build_block(&mut mempool).await;
+        assert_eq!(
+            controller.warp_messages(None, usize::MAX).len(),
+            before,
+            "a forged attestation must not initialize the contract"
         );
         Ok(())
     }

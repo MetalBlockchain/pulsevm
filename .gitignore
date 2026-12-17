@@ -1,6 +1,11 @@
 build/
 tmpnet/
 
+# The e2e module replaces MetalGo's graft submodules with relative paths so it
+# builds against the same checkout the nodes run. CI checks MetalGo out here;
+# locally, symlink a MetalGo worktree to this path.
+/metalgo
+
 # Added by cargo
 
 /target

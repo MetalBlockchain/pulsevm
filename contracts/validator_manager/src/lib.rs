@@ -25,8 +25,6 @@
 
 #![allow(clippy::missing_safety_doc)]
 
-use core::ptr;
-
 // ---------------------------------------------------------------------------
 // Host functions (PulseVM `env` imports)
 // ---------------------------------------------------------------------------
@@ -37,8 +35,6 @@ extern "C" {
     fn read_action_data(ptr: *mut u8, len: u32) -> i32;
     fn current_receiver() -> u64;
     fn require_auth(account: u64);
-    fn has_auth(account: u64) -> i32;
-    fn current_time() -> u64;
     fn sha256(msg_ptr: *const u8, msg_size: u32, out_ptr: *mut u8);
     fn db_find_i64(code: u64, scope: u64, table: u64, id: u64) -> i32;
     fn db_store_i64(
@@ -51,10 +47,8 @@ extern "C" {
     ) -> i32;
     fn db_get_i64(itr: i32, buffer_ptr: *mut u8, buffer_len: u32) -> i32;
     fn db_update_i64(itr: i32, payer: u64, buffer_ptr: *const u8, buffer_len: u32);
-    fn db_remove_i64(itr: i32);
     fn db_next_i64(itr: i32, primary_ptr: *mut u64) -> i32;
     fn db_lowerbound_i64(code: u64, scope: u64, table: u64, primary: u64) -> i32;
-    fn db_end_i64(code: u64, scope: u64, table: u64) -> i32;
     fn pulse_send_warp_message(payload_ptr: *const u8, payload_len: u32, id_ptr: *mut u8);
     fn pulse_verify_warp_message(
         msg_ptr: *const u8,
@@ -100,6 +94,15 @@ const NODE_ID_LEN: usize = 20;
 /// Length of a compressed BLS public key.
 const BLS_PUBLIC_KEY_LEN: usize = 48;
 
+/// The P-Chain's blockchain id. Inbound L1 messages must come from it.
+///
+/// The P-Chain's id is the empty id (all zeros); its CB58 form is the
+/// `11111111111111111111111111111111LpoYY` string.
+const P_CHAIN_ID: [u8; 32] = [0u8; 32];
+
+/// Maximum size of a signed warp message the contract will verify.
+const MAX_WARP_MESSAGE_LEN: usize = 4096;
+
 // ---------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------
@@ -112,10 +115,6 @@ fn assert(condition: bool, message: &str) {
 
 fn receiver() -> u64 {
     unsafe { current_receiver() }
-}
-
-fn now() -> u64 {
-    unsafe { current_time() }
 }
 
 /// Read the action's data into a `Vec`.
@@ -242,30 +241,71 @@ fn encode_l1_validator_weight(validation_id: &[u8; 32], nonce: u64, weight: u64)
     out
 }
 
-/// Encode an `L1ValidatorRegistration` payload.
-fn encode_l1_validator_registration(validation_id: &[u8; 32], registered: bool) -> Vec<u8> {
-    let mut out = Vec::with_capacity(39);
-    write_u16(&mut out, CODEC_VERSION);
-    write_u32(&mut out, TYPE_L1_VALIDATOR_REGISTRATION);
-    out.extend_from_slice(validation_id);
-    out.push(registered as u8);
-    out
-}
-
-/// Encode a `SubnetToL1Conversion` payload.
-fn encode_subnet_to_l1_conversion(conversion_id: &[u8; 32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(38);
-    write_u16(&mut out, CODEC_VERSION);
-    write_u32(&mut out, TYPE_SUBNET_TO_L1_CONVERSION);
-    out.extend_from_slice(conversion_id);
-    out
-}
-
 /// The validation ID of a `RegisterL1Validator` payload: `sha256(payload)`.
 fn validation_id_of(register_payload: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     unsafe { sha256(register_payload.as_ptr(), register_payload.len() as u32, out.as_mut_ptr()) };
     out
+}
+
+/// A warp message that `pulse_verify_warp_message` authenticated.
+struct VerifiedWarp {
+    source_chain_id: [u8; 32],
+    /// The sending address on the source chain. Retained so a caller can check
+    /// it; the P-Chain messages this contract accepts are checked by chain id.
+    #[allow(dead_code)]
+    source_address: Vec<u8>,
+    payload: Vec<u8>,
+}
+
+/// Verify a signed warp message and return its authenticated contents.
+///
+/// Traps if the message is malformed, the signature does not meet the source
+/// subnet's quorum, or the message is for another network. The caller must
+/// still check the source chain and address.
+fn verify_warp(message: &[u8]) -> VerifiedWarp {
+    assert(
+        message.len() <= MAX_WARP_MESSAGE_LEN,
+        "warp message too large",
+    );
+    let mut out = vec![0u8; MAX_WARP_MESSAGE_LEN];
+    let len = unsafe {
+        pulse_verify_warp_message(
+            message.as_ptr(),
+            message.len() as u32,
+            out.as_mut_ptr(),
+            out.len() as u32,
+        )
+    };
+    assert(len > 0, "warp verification failed");
+    let len = len as usize;
+    assert(len >= 68, "verified warp message too short");
+
+    let mut source_chain_id = [0u8; 32];
+    source_chain_id.copy_from_slice(&out[32..64]);
+    let address_len = u32::from_le_bytes(out[64..68].try_into().unwrap()) as usize;
+    assert(68 + address_len <= len, "verified warp message truncated");
+    let source_address = out[68..68 + address_len].to_vec();
+    let payload = out[68 + address_len..len].to_vec();
+
+    VerifiedWarp {
+        source_chain_id,
+        source_address,
+        payload,
+    }
+}
+
+/// Verify an inbound message from the P-Chain and return its payload.
+///
+/// Traps unless the message was signed by the P-Chain's validators and came
+/// from the P-Chain itself.
+fn verify_p_chain_message(message: &[u8]) -> Vec<u8> {
+    let verified = verify_warp(message);
+    assert(
+        verified.source_chain_id == P_CHAIN_ID,
+        "warp message is not from the P-Chain",
+    );
+    verified.payload
 }
 
 // ---------------------------------------------------------------------------
@@ -417,27 +457,49 @@ fn validator_count() -> u32 {
 // Actions
 // ---------------------------------------------------------------------------
 
-/// `init(conversion_id[32], subnet_id[32])` — record the conversion.
+/// `init(conversion_id[32], subnet_id[32], attestation)` — record the
+/// conversion after verifying the P-Chain's `SubnetToL1Conversion` attestation.
 ///
-/// The conversion ID comes from the P-Chain's `SubnetToL1Conversion`
-/// attestation; the subnet ID is the L1's subnet. Only the contract's own
-/// authority may call this.
+/// The attestation is a signed warp message from the P-Chain whose payload is a
+/// `SubnetToL1Conversion`. Its `ID` must equal `conversion_id`, which binds the
+/// contract to the conversion the P-Chain actually performed.
 fn action_init(data: &[u8]) {
     unsafe { require_auth(receiver()) };
-    assert(data.len() == 64, "init expects 64 bytes");
+    assert(data.len() > 64, "init expects conversion id, subnet id, and attestation");
     let mut conversion_id = [0u8; 32];
     let mut subnet_id = [0u8; 32];
     conversion_id.copy_from_slice(&data[..32]);
-    subnet_id.copy_from_slice(&data[32..]);
+    subnet_id.copy_from_slice(&data[32..64]);
+    let attestation = &data[64..];
+
+    // The attestation must be a P-Chain `SubnetToL1Conversion` naming this
+    // conversion.
+    let payload = verify_p_chain_message(attestation);
+    assert(payload.len() == 38, "malformed conversion attestation");
+    assert(
+        u16::from_be_bytes(payload[0..2].try_into().unwrap()) == CODEC_VERSION,
+        "wrong attestation codec version",
+    );
+    assert(
+        u32::from_be_bytes(payload[2..6].try_into().unwrap()) == TYPE_SUBNET_TO_L1_CONVERSION,
+        "attestation is not a SubnetToL1Conversion",
+    );
+    assert(
+        payload[6..38] == conversion_id,
+        "attestation conversion id does not match",
+    );
+
     store_config(&Config {
         conversion_id,
         subnet_id,
     });
 }
 
-/// `register(node_id[20], bls_public_key[48], expiry u64, weight u64)` — emit a
+/// `register(node_id[20], bls_public_key[48], expiry u64, weight u64,
+///           remaining_balance_owner, disable_owner)` — emit a
 /// `RegisterL1Validator` warp message.
 ///
+/// The owners are encoded as `threshold u32 || count u32 || addresses[20]*`.
 /// The message is emitted with `pulse_send_warp_message`; the VM wraps it in an
 /// `AddressedCall` whose source address is this contract. A relayer aggregates
 /// a quorum signature and submits `RegisterL1ValidatorTx` on the P-Chain.
@@ -450,7 +512,10 @@ fn action_register(data: &[u8]) {
     let bls_bytes = read_bytes(data, &mut pos, BLS_PUBLIC_KEY_LEN);
     let expiry = read_u64(data, &mut pos);
     let weight = read_u64(data, &mut pos);
+    let remaining_balance_owner = PChainOwner::decode(data, &mut pos);
+    let disable_owner = PChainOwner::decode(data, &mut pos);
     assert(pos == data.len(), "trailing bytes in register");
+    assert(weight != 0, "weight must be non-zero");
 
     let mut node_id = [0u8; NODE_ID_LEN];
     node_id.copy_from_slice(&node_id_bytes);
@@ -462,11 +527,18 @@ fn action_register(data: &[u8]) {
         &node_id,
         &bls_public_key,
         expiry,
-        &PChainOwner::default(),
-        &PChainOwner::default(),
+        &remaining_balance_owner,
+        &disable_owner,
         weight,
     );
     let validation_id = validation_id_of(&payload);
+
+    // A validation ID identifies one validator; re-registering it would create
+    // a second record for the same validator.
+    assert(
+        load_validator(&validation_id).is_none(),
+        "validator already registered",
+    );
 
     // Record the validator as pending registration.
     store_validator(&Validator {
@@ -484,6 +556,9 @@ fn action_register(data: &[u8]) {
 
 /// `setweight(validation_id[32], nonce u64, weight u64)` — emit an
 /// `L1ValidatorWeight` warp message.
+///
+/// The nonce must be at least the validator's `min_nonce` and is recorded as
+/// emitted, so the same nonce cannot be used twice.
 fn action_setweight(data: &[u8]) {
     unsafe { require_auth(receiver()) };
     let mut pos = 0;
@@ -495,9 +570,14 @@ fn action_setweight(data: &[u8]) {
     let mut validation_id = [0u8; 32];
     validation_id.copy_from_slice(&id_bytes);
 
-    let validator = load_validator(&validation_id).expect("unknown validator");
+    let mut validator = load_validator(&validation_id).expect("unknown validator");
+    assert(validator.active, "validator is not active");
     assert(nonce >= validator.min_nonce, "stale nonce");
     assert(weight != 0, "use remove to set weight to zero");
+
+    // Record the emitted nonce so it cannot be reused.
+    validator.min_nonce = nonce.saturating_add(1);
+    store_validator(&validator);
 
     let payload = encode_l1_validator_weight(&validation_id, nonce, weight);
     let mut id = [0u8; 32];
@@ -521,35 +601,43 @@ fn action_remove(data: &[u8]) {
     unsafe { pulse_send_warp_message(payload.as_ptr(), payload.len() as u32, id.as_mut_ptr()) };
 }
 
-/// `confirm(validation_id[32], registered u8)` — verify an inbound
-/// `L1ValidatorRegistration` from the P-Chain and update the record.
+/// `confirm(attestation)` — verify a P-Chain `L1ValidatorRegistration` and
+/// update the validator's active flag.
+///
+/// The attestation is a signed warp message from the P-Chain whose payload is
+/// an `L1ValidatorRegistration`. The contract trusts only the P-Chain's
+/// signature, never the caller's claim.
 fn action_confirm(data: &[u8]) {
     unsafe { require_auth(receiver()) };
-    let mut pos = 0;
-    let id_bytes = read_bytes(data, &mut pos, VALIDATION_ID_LEN);
-    let registered = read_bytes(data, &mut pos, 1)[0] != 0;
-    assert(pos == data.len(), "trailing bytes in confirm");
-
+    let payload = verify_p_chain_message(data);
+    assert(payload.len() == 39, "malformed registration attestation");
+    assert(
+        u32::from_be_bytes(payload[2..6].try_into().unwrap()) == TYPE_L1_VALIDATOR_REGISTRATION,
+        "attestation is not an L1ValidatorRegistration",
+    );
     let mut validation_id = [0u8; 32];
-    validation_id.copy_from_slice(&id_bytes);
+    validation_id.copy_from_slice(&payload[6..38]);
+    let registered = payload[38] != 0;
 
     let mut validator = load_validator(&validation_id).expect("unknown validator");
     validator.active = registered;
     store_validator(&validator);
 }
 
-/// `applyweight(validation_id[32], nonce u64, weight u64)` — verify an inbound
-/// `L1ValidatorWeight` from the P-Chain and update the record.
+/// `applyweight(attestation)` — verify a P-Chain `L1ValidatorWeight` and update
+/// the validator's weight and nonce.
 fn action_applyweight(data: &[u8]) {
     unsafe { require_auth(receiver()) };
-    let mut pos = 0;
-    let id_bytes = read_bytes(data, &mut pos, VALIDATION_ID_LEN);
-    let nonce = read_u64(data, &mut pos);
-    let weight = read_u64(data, &mut pos);
-    assert(pos == data.len(), "trailing bytes in applyweight");
-
+    let payload = verify_p_chain_message(data);
+    assert(payload.len() == 54, "malformed weight attestation");
+    assert(
+        u32::from_be_bytes(payload[2..6].try_into().unwrap()) == TYPE_L1_VALIDATOR_WEIGHT,
+        "attestation is not an L1ValidatorWeight",
+    );
     let mut validation_id = [0u8; 32];
-    validation_id.copy_from_slice(&id_bytes);
+    validation_id.copy_from_slice(&payload[6..38]);
+    let nonce = u64::from_be_bytes(payload[38..46].try_into().unwrap());
+    let weight = u64::from_be_bytes(payload[46..54].try_into().unwrap());
 
     let mut validator = load_validator(&validation_id).expect("unknown validator");
     assert(nonce >= validator.min_nonce, "stale nonce");
@@ -561,33 +649,53 @@ fn action_applyweight(data: &[u8]) {
     store_validator(&validator);
 }
 
-/// `verify(validation_id[32], registered u8)` — verify an inbound
-/// `L1ValidatorRegistration` warp message and return its payload.
-///
-/// The message is passed as the action data after the 33-byte header; this
-/// action exists so a relayer can prove the P-Chain's confirmation to the
-/// contract.
+/// `verify(attestation)` — verify a P-Chain `L1ValidatorRegistration` and trap
+/// unless it is authentic. Exists so a relayer can prove the P-Chain's
+/// confirmation to the contract without changing state.
 fn action_verify(data: &[u8]) {
+    unsafe { require_auth(receiver()) };
+    let payload = verify_p_chain_message(data);
+    assert(payload.len() == 39, "malformed registration attestation");
+    assert(
+        u32::from_be_bytes(payload[2..6].try_into().unwrap()) == TYPE_L1_VALIDATOR_REGISTRATION,
+        "attestation is not an L1ValidatorRegistration",
+    );
+}
+
+/// `increasebalance(validation_id[32], balance u64)` — record an intent to add
+/// to a validator's continuous-fee balance.
+///
+/// The P-Chain's `IncreaseL1ValidatorBalanceTx` carries the balance directly,
+/// so the contract only needs to confirm the validator exists and is active.
+fn action_increasebalance(data: &[u8]) {
     unsafe { require_auth(receiver()) };
     let mut pos = 0;
     let id_bytes = read_bytes(data, &mut pos, VALIDATION_ID_LEN);
-    let registered = read_bytes(data, &mut pos, 1)[0] != 0;
-    assert(pos == data.len(), "trailing bytes in verify");
+    let balance = read_u64(data, &mut pos);
+    assert(pos == data.len(), "trailing bytes in increasebalance");
+    assert(balance != 0, "balance must be greater than zero");
 
     let mut validation_id = [0u8; 32];
     validation_id.copy_from_slice(&id_bytes);
+    let validator = load_validator(&validation_id).expect("unknown validator");
+    assert(validator.active, "validator is not active");
+}
 
-    let expected = encode_l1_validator_registration(&validation_id, registered);
-    let mut out = vec![0u8; 256];
-    let len = unsafe {
-        pulse_verify_warp_message(
-            expected.as_ptr(),
-            expected.len() as u32,
-            out.as_mut_ptr(),
-            out.len() as u32,
-        )
-    };
-    assert(len > 0, "warp verification failed");
+/// `disable(validation_id[32])` — mark a validator inactive.
+///
+/// The P-Chain's `DisableL1ValidatorTx` is authorized by the validator's
+/// `DeactivationOwner`, not by this contract, so the contract only records the
+/// resulting state.
+fn action_disable(data: &[u8]) {
+    unsafe { require_auth(receiver()) };
+    assert(data.len() == VALIDATION_ID_LEN, "disable expects 32 bytes");
+    let mut validation_id = [0u8; 32];
+    validation_id.copy_from_slice(data);
+
+    let mut validator = load_validator(&validation_id).expect("unknown validator");
+    assert(validator.active, "validator is not active");
+    validator.active = false;
+    store_validator(&validator);
 }
 
 // ---------------------------------------------------------------------------
@@ -615,6 +723,12 @@ fn name_applyweight() -> u64 {
 }
 fn name_verify() -> u64 {
     name("verify")
+}
+fn name_increasebalance() -> u64 {
+    name("increasebal")
+}
+fn name_disable() -> u64 {
+    name("disable")
 }
 
 /// Encode an EOSIO name (up to 12 chars from `a-z`, `1-5`) as a `u64`.
@@ -648,21 +762,11 @@ pub extern "C" fn apply(_receiver: u64, _code: u64, action: u64) {
         action_applyweight(&data);
     } else if action == name_verify() {
         action_verify(&data);
+    } else if action == name_increasebalance() {
+        action_increasebalance(&data);
+    } else if action == name_disable() {
+        action_disable(&data);
     } else {
         assert(false, "unknown action");
-    }
-}
-
-// Keep the unused helpers referenced so the compiler does not warn.
-#[allow(dead_code)]
-fn _unused() {
-    let _ = encode_subnet_to_l1_conversion(&[0u8; 32]);
-    let _ = PChainOwner::decode(&[], &mut 0);
-    unsafe {
-        let _ = has_auth(0);
-        let _ = now();
-        let _ = ptr::null::<u8>();
-        let _ = db_remove_i64(0);
-        let _ = db_end_i64(0, 0, 0);
     }
 }
