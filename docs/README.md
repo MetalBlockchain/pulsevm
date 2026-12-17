@@ -28,6 +28,7 @@ authoritative and the document is a bug.
 | [http-api-compatibility.md](./http-api-compatibility.md) | Antelope `/v1/chain/{method}` routes and browser CORS behavior | Current behavior |
 | [cross-chain-messaging.md](./cross-chain-messaging.md) | Avalanche Interchain Messaging (ICM / warp): BLS scheme, wire formats, host functions, verification, and the MetalGo signer/validator boundary | VM-side and MetalGo gRPC boundary implemented; cost calibration pending |
 | [icm-operator-guide.md](./icm-operator-guide.md) | Operating ICM on a local network or testnet: node requirements, relayer flow, verification, troubleshooting | Operator guide |
+| [acp77-l1-scope.md](./acp77-l1-scope.md) | What remains to run an ACP-77 L1 on PulseVM: the Validator Manager contract, registration flow, relayer, and e2e test | Scope |
 
 ---
 
