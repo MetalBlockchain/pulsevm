@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os/exec"
 	"path/filepath"
 	"testing"
@@ -13,6 +14,8 @@ import (
 	"github.com/MetalBlockchain/metalgo/tests/fixture/tmpnet"
 	"github.com/MetalBlockchain/metalgo/utils/crypto/bls"
 	"github.com/MetalBlockchain/metalgo/utils/crypto/secp256k1"
+	"github.com/MetalBlockchain/metalgo/utils/units"
+	"github.com/MetalBlockchain/metalgo/vms/components/avax"
 	"github.com/MetalBlockchain/metalgo/vms/platformvm"
 	"github.com/MetalBlockchain/metalgo/vms/platformvm/txs"
 	"github.com/MetalBlockchain/metalgo/vms/secp256k1fx"
@@ -21,6 +24,28 @@ import (
 )
 
 const l1Binary = "pulsevm-e2e-l1"
+
+// valmanagerAddress returns the 8-byte little-endian EOSIO name of the
+// Validator Manager contract account ("valmanager").
+func valmanagerAddress() []byte {
+	const name = "valmanager"
+	var value uint64
+	for i, c := range []byte(name) {
+		var v uint64
+		switch {
+		case c >= 'a' && c <= 'z':
+			v = uint64(c-'a') + 6
+		case c >= '1' && c <= '5':
+			v = uint64(c-'1') + 1
+		}
+		value |= v << (64 - 5*(i+1))
+	}
+	out := make([]byte, 8)
+	for i := 0; i < 8; i++ {
+		out[i] = byte(value >> (8 * i))
+	}
+	return out
+}
 
 // validatorManagerWasmPath returns the built Validator Manager contract.
 func validatorManagerWasmPath(t *testing.T) string {
@@ -98,14 +123,22 @@ func TestL1ValidatorLifecycle(t *testing.T) {
 	_ = validatorKey
 
 	// Convert the subnet to an L1. The manager chain is the PulseVM chain and
-	// the manager address is the Validator Manager contract account.
-	managerAddress := []byte{0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+	// the manager address is the Validator Manager contract account, encoded as
+	// its 8-byte little-endian EOSIO name ("valmanager"). The P-Chain checks
+	// that every L1 warp message's source address equals this.
+	managerAddress := valmanagerAddress()
 	managerChainIDBytes, err := ids.FromString(managerChainID)
 	require.NoError(err)
 
-	// The initial validator is the first network node.
+	// The conversion's genesis validator is the first network node.
 	genesisNode := network.Nodes[0]
 	genesisPoP, err := genesisNode.GetProofOfPossession()
+	require.NoError(err)
+
+	// The validator being registered is a different node, so the registration
+	// does not collide with the conversion's genesis validator.
+	registerNode := network.Nodes[1]
+	registerPoP, err := registerNode.GetProofOfPossession()
 	require.NoError(err)
 
 	convertTx, err := pWallet.IssueConvertSubnetToL1Tx(
@@ -142,9 +175,9 @@ func TestL1ValidatorLifecycle(t *testing.T) {
 		"--private-key", key,
 		"--conversion-id", hex.EncodeToString(conversion.ConversionID[:]),
 		"--subnet-id", hex.EncodeToString(l1SubnetID[:]),
-		"--node-id", hex.EncodeToString(genesisNode.NodeID.Bytes()),
-		"--bls-public-key", hex.EncodeToString(genesisPoP.PublicKey[:]),
-		"--expiry", "1900000000",
+		"--node-id", hex.EncodeToString(registerNode.NodeID.Bytes()),
+		"--bls-public-key", hex.EncodeToString(registerPoP.PublicKey[:]),
+		"--expiry", fmt.Sprintf("%d", time.Now().Add(5*time.Minute).Unix()),
 		"--weight", "100",
 		"--wasm", validatorManagerWasmPath(t),
 	)
@@ -179,18 +212,76 @@ func TestL1ValidatorLifecycle(t *testing.T) {
 	require.Equal([]byte{0, 0, 0, 1}, payload[2:6], "RegisterL1Validator type id")
 
 	// Aggregation either produced a signature or was skipped with a reason.
-	if agg, ok := byStep["aggregate"]; ok {
-		require.NotEmpty(agg.SignedMessage, "aggregate produced no signed message")
-		require.Positive(agg.Signers, "aggregate signature names no signers")
-	} else {
+	agg, aggregated := byStep["aggregate"]
+	if !aggregated {
 		skipped, ok := byStep["aggregate_skipped"]
 		require.True(ok, "L1 sequence reported neither aggregate nor aggregate_skipped")
 		require.NotEmpty(skipped.Reason, "aggregation was skipped without a reason")
-		t.Logf("aggregation skipped: %s", skipped.Reason)
+		t.Fatalf("aggregation skipped: %s", skipped.Reason)
+	}
+	require.NotEmpty(agg.SignedMessage, "aggregate produced no signed message")
+	require.Positive(agg.Signers, "aggregate signature names no signers")
+
+	// The P-Chain verifies warp messages against the validator set at its
+	// minimum height, which is the height just before the recently-accepted
+	// window. On a fresh network that is 0, before the PulseVM subnet's
+	// validators were added. Advance the window by issuing transactions and
+	// waiting out RecentlyAcceptedWindowTTL (30s), then confirm the minimum
+	// height has moved past the validators.
+	t.Logf("advancing the P-chain proposal window past the subnet validators")
+	for i := 0; i < 3; i++ {
+		_, err := pWallet.IssueBaseTx([]*avax.TransferableOutput{
+			{
+				Asset: avax.Asset{ID: pWallet.Builder().Context().AVAXAssetID},
+				Out: &secp256k1fx.TransferOutput{
+					Amt: 100 * units.MicroAvax,
+					OutputOwners: secp256k1fx.OutputOwners{
+						Threshold: 1,
+						Addrs:     []ids.ShortID{ids.GenerateTestShortID()},
+					},
+				},
+			},
+		})
+		require.NoError(err)
+		time.Sleep(15 * time.Second)
 	}
 
+	// Submit RegisterL1ValidatorTx on the P-Chain with the signed message and
+	// the validator's proof of possession.
+	signedMessage, err := hex.DecodeString(agg.SignedMessage)
+	require.NoError(err)
+	registerTx, err := pWallet.IssueRegisterL1ValidatorTx(
+		0, // balance: the validator is registered inactive
+		registerPoP.ProofOfPossession,
+		signedMessage,
+	)
+	require.NoError(err)
+	t.Logf("RegisterL1ValidatorTx: %s", registerTx.ID())
+
+	require.Eventually(func() bool {
+		_, err := pClient.GetTx(context.Background(), registerTx.ID())
+		return err == nil
+	}, 30*time.Second, 500*time.Millisecond, "registration tx not accepted")
+
+	// The validator is now registered on the P-Chain. Its validation ID is
+	// sha256(RegisterL1Validator payload), which the fixture reported as the
+	// message id's payload; look it up by scanning the subnet's validators.
+	validators, err := pClient.GetCurrentValidators(context.Background(), l1SubnetID, nil)
+	require.NoError(err)
+	var registered *platformvm.ClientPermissionlessValidator
+	for i := range validators {
+		if validators[i].NodeID == registerNode.NodeID {
+			registered = &validators[i]
+			break
+		}
+	}
+	require.NotNil(registered, "registered validator not found on the P-Chain")
+	require.NotNil(registered.ValidationID)
+	require.Equal(uint64(100), registered.Weight)
+	t.Logf("registered validator %s with weight %d", *registered.ValidationID, registered.Weight)
+
 	// The BLS public key must be a valid BLS key.
-	_, err = bls.PublicKeyFromCompressedBytes(genesisPoP.PublicKey[:])
+	_, err = bls.PublicKeyFromCompressedBytes(registerPoP.PublicKey[:])
 	require.NoError(err)
 	_ = tmpnet.NodeURI{}
 }
