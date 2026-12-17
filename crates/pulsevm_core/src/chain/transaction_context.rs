@@ -506,6 +506,8 @@ pub struct TransactionResult {
     /// Observation-only dependency report populated when parallel-wave
     /// telemetry is enabled. It never feeds transaction execution or hashing.
     pub dependencies: Option<TransactionDependencies>,
+    // Unsigned warp messages emitted by contracts during this transaction.
+    pub emitted_warp_messages: Vec<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -547,6 +549,10 @@ struct TransactionContextInner {
     active_producers: Vec<ProducerKey>,
     proposal_base_producers: Vec<ProducerKey>,
     proposal_base_schedule_version: u32,
+    // Unsigned warp messages emitted by contracts during this transaction. The
+    // controller drains these after execution so the node can sign them once the
+    // block is accepted.
+    emitted_warp_messages: Vec<Vec<u8>>,
 }
 
 #[derive(Clone)]
@@ -622,6 +628,7 @@ impl TransactionContext {
                 active_producers: Vec::new(),
                 proposal_base_producers: Vec::new(),
                 proposal_base_schedule_version: 0,
+                emitted_warp_messages: Vec::new(),
             })),
             packed_transaction,
         }
@@ -1245,6 +1252,20 @@ impl TransactionContext {
         // Initialize the apply context with the action trace.
         apply_context.exec(self)?;
 
+        // Drain any warp messages the action emitted so the controller can sign
+        // them once the block is accepted.
+        for message in apply_context.take_emitted_warp_messages()? {
+            self.record_emitted_warp_message(message)?;
+        }
+
+        Ok(())
+    }
+
+    /// Record an unsigned warp message emitted by a contract during this
+    /// transaction. The controller drains these after execution.
+    pub fn record_emitted_warp_message(&self, unsigned_bytes: Vec<u8>) -> Result<(), ChainError> {
+        let mut inner = self.inner.write()?;
+        inner.emitted_warp_messages.push(unsigned_bytes);
         Ok(())
     }
 
@@ -1455,6 +1476,7 @@ impl TransactionContext {
             action_receipt_digests: inner.executed_action_receipt_digests.clone(),
             proposed_schedule: inner.proposed_schedule.clone(),
             dependencies: None,
+            emitted_warp_messages: inner.emitted_warp_messages.clone(),
         })
     }
 

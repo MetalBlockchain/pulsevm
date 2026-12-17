@@ -147,22 +147,30 @@ into every `WasmContext`. It is called during VM `initialize`.
 ## 7. Status and open work
 
 Implemented and unit-tested on the VM side (BLS, codec, verification, host
-functions, controller wiring). What remains for a fully live production path:
+functions, controller wiring) and wired to MetalGo over gRPC:
 
-1. **MetalGo warp signer gRPC client** — so a validator that does not hold its key
-   in-process can have outbound messages signed. Requires MetalGo's signer proto.
-2. **MetalGo validator-state gRPC client** behind `ValidatorSetSource` — so
-   inbound verification resolves real source-subnet validator sets at a P-chain
-   height rather than a static map. Until wired, `verify` returns
-   *unknown source chain* for any real chain.
-3. **Accepted-block signing hook** — sign emitted messages once their block is
-   accepted (the AvalancheGo model) and expose them for a relayer to fetch by id.
-4. **Cost calibration** — replace the provisional `warp_send` / `warp_verify`
-   prices with measured values.
+1. **MetalGo warp signer gRPC client** — `GrpcWarpSigner` implements
+   `WarpSigner` against MetalGo's `warp.Signer` service, so a validator whose key
+   stays inside the node can have outbound messages signed.
+2. **MetalGo validator-state gRPC client** — `GrpcValidatorSetSource` implements
+   `ValidatorSetSource` against `validatorstate.ValidatorState`: it resolves a
+   chain to its subnet and fetches the canonical warp validator set at the
+   current P-chain height. Inbound verification now resolves real source-subnet
+   validator sets rather than a static map.
+3. **MetalGo warp aggregator gRPC client** — `GrpcWarpAggregator` implements the
+   `warp.Aggregator` service, letting a contract request a quorum-signed message
+   from its subnet's validators (`pulse_aggregate_warp_message`). This is the L1
+   path: validator registration and weight updates.
+4. **Accepted-block signing hook** — emitted messages are drained from the apply
+   context into the transaction result, carried on the pending block, and
+   published to the controller's warp outbox only when the block is durably
+   accepted. A relayer fetches them by id via `pulsevm.getWarpMessage` /
+   `pulsevm.getWarpMessages`.
+5. **Cost calibration** — `warp_send`, `warp_verify`, and `warp_aggregate` prices
+   are still provisional; replace them with measured values.
 
-Items 1–2 depend on proto definitions from MetalGo (`metalgo`) that are not
-vendored in this repository; they are the reason this feature is marked
-"MetalGo gRPC boundary pending" in the docs index.
+The MetalGo protos (`warp/message.proto`, `validatorstate/validator_state.proto`)
+are vendored under `crates/pulsevm_grpc/proto/`.
 
 ## 8. Open questions
 

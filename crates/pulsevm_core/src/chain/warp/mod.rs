@@ -18,6 +18,7 @@
 //! AvalancheGo so PulseVM interoperates with MetalGo validators and ICM relayers.
 
 pub mod codec;
+pub mod grpc;
 pub mod manager;
 pub mod message;
 pub mod payload;
@@ -26,6 +27,13 @@ pub mod validator;
 pub mod validator_source;
 pub mod verify;
 
+pub use grpc::{
+    BlockingBridge,
+    GrpcValidatorSetSource,
+    GrpcWarpAggregator,
+    GrpcWarpSigner,
+    metalgo_boundaries,
+};
 pub use manager::{
     VerifiedMessage,
     WarpManager,

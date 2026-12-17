@@ -2,6 +2,7 @@ use core::fmt;
 use std::{
     borrow::Cow,
     collections::{
+        BTreeMap,
         BTreeSet,
         HashMap,
         HashSet,
@@ -689,6 +690,12 @@ pub struct Controller {
     // and equality check on it when present.
     block_pending_schedule: Option<ProducerSchedule>,
 
+    // Unsigned warp messages emitted by contracts in accepted blocks, keyed by
+    // message id. A relayer fetches these by id and asks the subnet's validators
+    // to sign them. Populated at accept time so a rejected or forked block never
+    // contributes a message.
+    warp_outbox: BTreeMap<[u8; 32], Vec<u8>>,
+
     // The chain of blocks that have been executed (during build or verify) but
     // not yet accepted, ordered oldest first. Their state is materialized on the
     // live database as a stack of arena undo sessions on top of
@@ -902,6 +909,10 @@ struct PendingBlock {
     // Transaction traces produced during execution, needed by `store_traces` at
     // accept time. Retaining them avoids recomputing via a second execution.
     traces: Vec<TransactionTrace>,
+    // Unsigned warp messages emitted by contracts in this block. Published to the
+    // outbox when the block is accepted, so a rejected/forked block never
+    // contributes a message.
+    emitted_warp_messages: Vec<Vec<u8>>,
 }
 
 impl Drop for Controller {
@@ -1158,6 +1169,7 @@ impl Controller {
             node_config: None,
             protocol_upgrade_schedule: ProtocolUpgradeSchedule::default(),
             db_path: None,
+            warp_outbox: BTreeMap::new(),
             snapshot_cache: None,
             active_schedule: ProducerSchedule::default(),
             pending_schedule: None,
@@ -1926,6 +1938,7 @@ impl Controller {
         let mut transaction_traces: Vec<TransactionTrace> = Vec::new();
         let mut action_receipt_digests: VecDeque<Digest> = VecDeque::new();
         let mut failed_transactions = Vec::new();
+        let mut emitted_warp_messages: Vec<Vec<u8>> = Vec::new();
         let block_height = BlockHeader::num_from_id(&self.preferred_id) + 1;
         let protocol_context = self.ensure_protocol_version_supported(block_height)?;
         self.validate_accepted_protocol_state()?;
@@ -2255,6 +2268,7 @@ impl Controller {
                     let receipt = TransactionReceipt::new(result.trace.receipt, transaction);
                     transaction_receipts.push_back(receipt);
                     action_receipt_digests.extend(result.action_receipt_digests);
+                    emitted_warp_messages.extend(result.emitted_warp_messages);
                 }
                 Err(e) => {
                     rejected_input_transaction = true;
@@ -2344,6 +2358,7 @@ impl Controller {
             id: block_id,
             parent: self.preferred_id,
             traces: transaction_traces,
+            emitted_warp_messages,
         });
 
         Ok(BlockBuildOutcome {
@@ -2663,14 +2678,19 @@ impl Controller {
             resource_mode,
         );
         self.db.set_historical_replay_compatibility(false);
-        let (transaction_traces, transaction_mroot, action_mroot, _proposed_schedule) =
-            match execution {
-                Ok(v) => v,
-                Err(e) => {
-                    self.db.arena_undo();
-                    return Err(e);
-                }
-            };
+        let (
+            transaction_traces,
+            transaction_mroot,
+            action_mroot,
+            _proposed_schedule,
+            emitted_warp_messages,
+        ) = match execution {
+            Ok(v) => v,
+            Err(e) => {
+                self.db.arena_undo();
+                return Err(e);
+            }
+        };
 
         let semantic_validation = if validate_semantic_roots {
             block.validate_semantically(transaction_mroot, action_mroot)
@@ -2691,6 +2711,7 @@ impl Controller {
             id: block_id,
             parent: parent_block_id,
             traces: transaction_traces,
+            emitted_warp_messages,
         });
 
         Ok(())
@@ -2807,7 +2828,7 @@ impl Controller {
         if front_matches {
             self.unwind_pending_to(1)?;
         }
-        let transaction_traces = if front_matches {
+        let (transaction_traces, emitted_warp_messages) = if front_matches {
             let front = self.pending_chain.remove(0);
             // `execute_block` removes accepted transactions from the mempool as it
             // runs; the retained pass did not (build pops them while assembling,
@@ -2817,7 +2838,7 @@ impl Controller {
                     mempool.remove_transaction(transaction.id());
                 }
             }
-            front.traces
+            (front.traces, front.emitted_warp_messages)
         } else {
             // Fallback: the block is not the retained front (e.g. a fork sibling
             // won, or nothing is pending). Discard the pending chain and execute
@@ -2841,7 +2862,9 @@ impl Controller {
                 AuthorizationCheck::Required,
                 BlockResourceMode::ValidateReceipts,
             ) {
-                Ok((transaction_traces, _, _, _)) => transaction_traces,
+                Ok((transaction_traces, _, _, _, emitted_warp_messages)) => {
+                    (transaction_traces, emitted_warp_messages)
+                }
                 Err(e) => {
                     self.db.arena_undo();
                     return Err(ChainError::DatabaseError(format!(
@@ -2909,6 +2932,15 @@ impl Controller {
         self.last_accepted_block_id = accepted_block_id;
         self.header_signing_state = accepted_signing_state;
         self.db.commit(block.block_num() as i64)?;
+
+        // Publish the block's emitted warp messages to the outbox now that the
+        // block is durably accepted. A relayer fetches them by id and asks the
+        // subnet's validators to sign them.
+        for message_bytes in emitted_warp_messages {
+            if let Ok(unsigned) = crate::chain::warp::UnsignedMessage::from_bytes(&message_bytes) {
+                self.warp_outbox.insert(unsigned.id(), message_bytes);
+            }
+        }
         for upgrade in self
             .protocol_upgrade_schedule
             .activated_upgrades(block.block_num())
@@ -3258,6 +3290,7 @@ impl Controller {
             Digest,
             Digest,
             Option<Vec<ProducerKey>>,
+            Vec<Vec<u8>>,
         ),
         ChainError,
     > {
@@ -3277,6 +3310,7 @@ impl Controller {
         let mut xpr_bot_oracle_cache = super::xpr_native_replay::DirectBotOracleCache::default();
         let mut dependency_reports = Vec::<TransactionDependencies>::new();
         let mut untracked_transactions = 0usize;
+        let mut emitted_warp_messages: Vec<Vec<u8>> = Vec::new();
         self.validate_accepted_protocol_state()?;
         self.blocks_executed += 1;
 
@@ -3680,6 +3714,7 @@ impl Controller {
             }
             transaction_receipts.push_back(reproduced_receipt);
             action_receipt_digests.extend(result.action_receipt_digests);
+            emitted_warp_messages.extend(result.emitted_warp_messages);
             if result.proposed_schedule.is_some() {
                 proposed_schedule = result.proposed_schedule;
             }
@@ -3747,6 +3782,7 @@ impl Controller {
             transaction_mroot,
             action_mroot,
             proposed_schedule,
+            emitted_warp_messages,
         ))
     }
 
@@ -4929,6 +4965,21 @@ impl Controller {
         }
     }
 
+    /// Fetch an unsigned warp message emitted by an accepted block, by message
+    /// id. A relayer uses this to obtain the message it will ask the subnet's
+    /// validators to sign.
+    pub fn get_warp_message(&self, id: &[u8; 32]) -> Option<Vec<u8>> {
+        self.warp_outbox.get(id).cloned()
+    }
+
+    /// All unsigned warp messages emitted by accepted blocks, in id order.
+    pub fn warp_messages(&self) -> Vec<([u8; 32], Vec<u8>)> {
+        self.warp_outbox
+            .iter()
+            .map(|(id, bytes)| (*id, bytes.clone()))
+            .collect()
+    }
+
     pub fn get_block(&self, id: Id) -> Result<Option<SignedBlock>, ChainError> {
         if self.verified_blocks.contains_key(&id) {
             return Ok(self.verified_blocks.get(&id).cloned());
@@ -4986,17 +5037,29 @@ impl Controller {
     pub fn configure_warp(
         &mut self,
         network_id: u32,
+        subnet_id: [u8; 32],
         signer: Option<Arc<dyn WarpSigner>>,
         validator_source: Arc<dyn ValidatorSetSource>,
     ) {
         let source_chain_id = self.chain_id.0.0;
-        let manager = Arc::new(WarpManager::new(
-            network_id,
-            source_chain_id,
-            signer,
-            validator_source,
-        ));
+        let manager = Arc::new(
+            WarpManager::new(network_id, source_chain_id, signer, validator_source)
+                .with_subnet_id(subnet_id),
+        );
         self.wasm_runtime.set_warp_manager(manager);
+    }
+
+    /// Attach the MetalGo-backed signature aggregator to the configured warp
+    /// manager. Must be called after [`Controller::configure_warp`].
+    pub fn configure_warp_aggregator(
+        &mut self,
+        aggregator: Arc<crate::chain::warp::GrpcWarpAggregator>,
+    ) {
+        let Some(manager) = self.wasm_runtime.warp_manager().cloned() else {
+            return;
+        };
+        let updated = Arc::new((*manager).clone().with_aggregator(aggregator));
+        self.wasm_runtime.set_warp_manager(updated);
     }
 
     pub fn database(&self) -> Database {
@@ -5259,14 +5322,19 @@ impl Controller {
             // so it already passed `verify_block` — including its authority
             // check — on this node. This is the one genuine light-validation
             // case, and it is the hot path (replay runs on every verify).
-            let (traces, _transaction_mroot, _action_mroot, _proposed_schedule) = match self
-                .execute_block(
-                    block,
-                    block_status,
-                    mempool,
-                    AuthorizationCheck::AlreadyValidated,
-                    BlockResourceMode::ReplayValidatedReceipts,
-                ) {
+            let (
+                traces,
+                _transaction_mroot,
+                _action_mroot,
+                _proposed_schedule,
+                emitted_warp_messages,
+            ) = match self.execute_block(
+                block,
+                block_status,
+                mempool,
+                AuthorizationCheck::AlreadyValidated,
+                BlockResourceMode::ReplayValidatedReceipts,
+            ) {
                 Ok(v) => v,
                 Err(e) => {
                     self.db.arena_undo(); // undo the session on the error
@@ -5277,6 +5345,7 @@ impl Controller {
                 id: block.id()?,
                 parent: block.previous_id().clone(),
                 traces,
+                emitted_warp_messages,
             });
         }
 
@@ -12240,5 +12309,20 @@ mod tests {
             .validate_transaction_for_mempool(&trx, &ts)
             .expect("a funded payer is admitted");
         Ok(())
+
+    #[test]
+    fn warp_outbox_starts_empty_and_round_trips() {
+        let mut controller = Controller::new();
+        assert!(controller.warp_messages().is_empty());
+        assert!(controller.get_warp_message(&[0u8; 32]).is_none());
+
+        // Simulate an accepted block publishing a message.
+        let unsigned = crate::chain::warp::UnsignedMessage::new(1, [7u8; 32], b"payload".to_vec());
+        let id = unsigned.id();
+        let bytes = unsigned.to_bytes();
+        controller.warp_outbox.insert(id, bytes.clone());
+
+        assert_eq!(controller.get_warp_message(&id), Some(bytes));
+        assert_eq!(controller.warp_messages(), vec![(id, unsigned.to_bytes())]);
     }
 }

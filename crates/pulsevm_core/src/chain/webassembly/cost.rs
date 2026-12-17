@@ -126,6 +126,16 @@ pub fn warp_verify(len: u64) -> u64 {
     3_000_000 + 35 * len
 }
 
+/// Request an aggregate signature over an emitted message
+/// (`pulse_aggregate_warp_message`): the node performs a peer-to-peer round trip
+/// to the subnet's validators and aggregates their BLS signatures. Priced well
+/// above `warp_verify` because it is a network round trip, not local work.
+/// PROVISIONAL — not yet benchmarked.
+#[inline]
+pub fn warp_aggregate(len: u64) -> u64 {
+    10_000_000 + 35 * len
+}
+
 /// Crossing the host boundary plus the fixed bookkeeping every intrinsic does.
 /// A trivial getter (`action_data_size`, `current_receiver`, `current_time`, …)
 /// costs only this.

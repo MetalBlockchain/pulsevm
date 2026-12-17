@@ -22,6 +22,7 @@ use std::sync::Arc;
 use pulsevm_error::ChainError;
 
 use super::{
+    grpc::GrpcWarpAggregator,
     message::{
         Message,
         UnsignedMessage,
@@ -55,8 +56,12 @@ pub struct VerifiedMessage {
 pub struct WarpManager {
     network_id: u32,
     source_chain_id: [u8; 32],
+    // The subnet this chain validates under. Messages emitted by this chain are
+    // signed by this subnet's validators.
+    subnet_id: [u8; 32],
     signer: Option<Arc<dyn WarpSigner>>,
     validators: Arc<dyn ValidatorSetSource>,
+    aggregator: Option<Arc<GrpcWarpAggregator>>,
     quorum_num: u64,
     quorum_den: u64,
 }
@@ -74,11 +79,65 @@ impl WarpManager {
         WarpManager {
             network_id,
             source_chain_id,
+            subnet_id: [0u8; 32],
             signer,
             validators,
+            aggregator: None,
             quorum_num: DEFAULT_QUORUM_NUMERATOR,
             quorum_den: QUORUM_DENOMINATOR,
         }
+    }
+
+    /// Set the subnet this chain validates under. Messages emitted by this chain
+    /// are signed by this subnet's validators.
+    pub fn with_subnet_id(mut self, subnet_id: [u8; 32]) -> Self {
+        self.subnet_id = subnet_id;
+        self
+    }
+
+    pub fn subnet_id(&self) -> [u8; 32] {
+        self.subnet_id
+    }
+
+    /// Attach the MetalGo-backed signature aggregator. Without it, contracts can
+    /// still emit and verify messages, but cannot request a quorum-signed
+    /// message from the subnet's validators.
+    pub fn with_aggregator(mut self, aggregator: Arc<GrpcWarpAggregator>) -> Self {
+        self.aggregator = Some(aggregator);
+        self
+    }
+
+    /// Whether this node can request aggregate signatures from its subnet's
+    /// validators.
+    pub fn can_aggregate(&self) -> bool {
+        self.aggregator.is_some()
+    }
+
+    /// Request an aggregate signature over `message` from the validators of
+    /// `subnet_id`, returning the serialized signed message.
+    ///
+    /// This is the L1 path: a contract emits a message (for example a validator
+    /// registration or weight update), and the node collects the quorum of
+    /// signatures the P-Chain requires.
+    pub fn aggregate(
+        &self,
+        message: &UnsignedMessage,
+        justification: Vec<u8>,
+        subnet_id: [u8; 32],
+        p_chain_height: Option<u64>,
+    ) -> Result<Vec<u8>, ChainError> {
+        let aggregator = self
+            .aggregator
+            .as_ref()
+            .ok_or_else(|| ChainError::WarpError("node has no warp aggregator".into()))?;
+        aggregator.aggregate_signatures(
+            message,
+            justification,
+            subnet_id,
+            self.quorum_num,
+            self.quorum_den,
+            p_chain_height,
+        )
     }
 
     /// Override the quorum fraction (defaults to 67%).
@@ -151,13 +210,8 @@ impl WarpManager {
                 ))
             })?;
 
-        verify::verify_message_with_quorum(
-            &message,
-            &validators,
-            self.quorum_num,
-            self.quorum_den,
-        )
-        .map_err(|e| ChainError::WarpError(e.to_string()))?;
+        verify::verify_message_with_quorum(&message, &validators, self.quorum_num, self.quorum_den)
+            .map_err(|e| ChainError::WarpError(e.to_string()))?;
 
         let call = AddressedCall::from_bytes(&message.unsigned.payload)
             .map_err(|e| ChainError::WarpError(format!("malformed addressed call: {e}")))?;
@@ -292,8 +346,12 @@ mod tests {
     #[test]
     fn verify_rejects_unknown_source_chain() {
         let (sks, set) = chain_a_validators();
-        let source_mgr =
-            WarpManager::new(NETWORK, [0xCC; 32], None, Arc::new(StaticValidatorSource::new()));
+        let source_mgr = WarpManager::new(
+            NETWORK,
+            [0xCC; 32],
+            None,
+            Arc::new(StaticValidatorSource::new()),
+        );
         let unsigned = source_mgr.emit(b"a".to_vec(), b"b".to_vec());
         let signed = relayer_sign(&unsigned, &sks, &set);
 
@@ -305,8 +363,12 @@ mod tests {
     #[test]
     fn verify_rejects_insufficient_stake() {
         let (sks, set) = chain_a_validators();
-        let source_mgr =
-            WarpManager::new(NETWORK, CHAIN_A, None, Arc::new(StaticValidatorSource::new()));
+        let source_mgr = WarpManager::new(
+            NETWORK,
+            CHAIN_A,
+            None,
+            Arc::new(StaticValidatorSource::new()),
+        );
         let unsigned = source_mgr.emit(b"a".to_vec(), b"b".to_vec());
 
         // Only one of three validators signs -> 33% < 67%.
@@ -330,7 +392,12 @@ mod tests {
 
     #[test]
     fn sign_requires_key() {
-        let mgr = WarpManager::new(NETWORK, CHAIN_A, None, Arc::new(StaticValidatorSource::new()));
+        let mgr = WarpManager::new(
+            NETWORK,
+            CHAIN_A,
+            None,
+            Arc::new(StaticValidatorSource::new()),
+        );
         let unsigned = mgr.emit(b"a".to_vec(), b"b".to_vec());
         assert!(mgr.sign(&unsigned).is_err());
         assert!(!mgr.can_sign());

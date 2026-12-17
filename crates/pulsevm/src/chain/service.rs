@@ -76,6 +76,25 @@ use crate::{
     },
 };
 
+/// Parse a warp message id from a hex string (with or without a `0x` prefix).
+fn parse_warp_message_id(message_id: &str) -> Result<[u8; 32], ErrorObjectOwned> {
+    let hex_str = message_id.strip_prefix("0x").unwrap_or(message_id);
+    let bytes = hex::decode(hex_str).map_err(|_| {
+        ErrorObjectOwned::owned(
+            400,
+            "invalid_warp_message_id",
+            Some("warp message id must be 32 hex-encoded bytes".to_string()),
+        )
+    })?;
+    bytes.try_into().map_err(|_| {
+        ErrorObjectOwned::owned(
+            400,
+            "invalid_warp_message_id",
+            Some("warp message id must be 32 bytes".to_string()),
+        )
+    })
+}
+
 #[rpc(server)]
 pub trait Rpc {
     #[method(name = "pulsevm.getTransactionStatus")]
@@ -139,6 +158,12 @@ pub trait Rpc {
     #[method(name = "pulsevm.getRawBlock")]
     async fn get_raw_block(&self, block_num_or_id: String)
     -> Result<SignedBlock, ErrorObjectOwned>;
+
+    #[method(name = "pulsevm.getWarpMessage")]
+    async fn get_warp_message(&self, message_id: String) -> Result<Bytes, ErrorObjectOwned>;
+
+    #[method(name = "pulsevm.getWarpMessages")]
+    async fn get_warp_messages(&self) -> Result<Vec<Bytes>, ErrorObjectOwned>;
 
     #[method(name = "pulsevm.getRequiredKeys")]
     async fn get_required_keys(
@@ -831,6 +856,30 @@ impl RpcServer for RpcService {
             "invalid_block_identifier",
             Some("block number or ID is invalid".to_string()),
         ));
+    }
+
+    async fn get_warp_message(&self, message_id: String) -> Result<Bytes, ErrorObjectOwned> {
+        let id = parse_warp_message_id(&message_id)?;
+        let controller = self.controller.read().await;
+        controller
+            .get_warp_message(&id)
+            .map(Bytes::from)
+            .ok_or_else(|| {
+                ErrorObjectOwned::owned(
+                    404,
+                    "warp_message_not_found",
+                    Some(format!("warp message {} not found", message_id)),
+                )
+            })
+    }
+
+    async fn get_warp_messages(&self) -> Result<Vec<Bytes>, ErrorObjectOwned> {
+        let controller = self.controller.read().await;
+        Ok(controller
+            .warp_messages()
+            .into_iter()
+            .map(|(_, bytes)| Bytes::from(bytes))
+            .collect())
     }
 
     async fn issue_tx(

@@ -26,7 +26,7 @@ authoritative and the document is a bug.
 | [docker-localnet.md](./docker-localnet.md) | Docker Compose local MetalGo cluster, Hyperion indexing, and Bloks explorer | Local development deployment |
 | [e2e-local-test-guide.md](./e2e-local-test-guide.md) | Metal Dollar contracts, signed mint/redeem flow, and frontend against local PulseVM | Local integration workflow |
 | [http-api-compatibility.md](./http-api-compatibility.md) | Antelope `/v1/chain/{method}` routes and browser CORS behavior | Current behavior |
-| [cross-chain-messaging.md](./cross-chain-messaging.md) | Avalanche Interchain Messaging (ICM / warp): BLS scheme, wire formats, host functions, verification, and the MetalGo signer/validator boundary | VM-side implemented; MetalGo gRPC boundary pending |
+| [cross-chain-messaging.md](./cross-chain-messaging.md) | Avalanche Interchain Messaging (ICM / warp): BLS scheme, wire formats, host functions, verification, and the MetalGo signer/validator boundary | VM-side and MetalGo gRPC boundary implemented; cost calibration pending |
 
 ---
 

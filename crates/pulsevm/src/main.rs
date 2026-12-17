@@ -17,7 +17,7 @@ use pulsevm_core::{
     mempool::Mempool,
     state_history::StateHistoryServer,
     transaction::PackedTransaction,
-    warp::StaticValidatorSource,
+    warp::metalgo_boundaries,
 };
 use pulsevm_grpc::{
     http::{

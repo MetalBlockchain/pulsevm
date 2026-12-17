@@ -33,6 +33,8 @@ use blst::{
 
 /// Length of a compressed BLS public key (a G1 point).
 pub const PUBLIC_KEY_LEN: usize = 48;
+/// Length of an uncompressed BLS public key (a G1 point).
+pub const PUBLIC_KEY_UNCOMPRESSED_LEN: usize = 96;
 /// Length of a compressed BLS signature (a G2 point).
 pub const SIGNATURE_LEN: usize = 96;
 /// Length of a BLS secret key scalar.
@@ -137,9 +139,29 @@ impl PublicKey {
         Ok(PublicKey(pk))
     }
 
+    /// Parse a 96-byte uncompressed public key, validating group membership.
+    ///
+    /// MetalGo's validator-state service sends public keys in uncompressed form
+    /// as a performance optimization (it avoids decompression on the client).
+    pub fn from_uncompressed_bytes(bytes: &[u8]) -> Result<Self, BlsError> {
+        if bytes.len() != PUBLIC_KEY_UNCOMPRESSED_LEN {
+            return Err(BlsError::BadLength);
+        }
+        let pk = BlstPublicKey::from_bytes(bytes).map_err(|_| BlsError::Deserialization)?;
+        // Reject the identity and off-subgroup points, as AvalancheGo does.
+        pk.validate().map_err(|_| BlsError::Deserialization)?;
+        Ok(PublicKey(pk))
+    }
+
     /// Serialize to the 48-byte compressed encoding.
     pub fn to_bytes(&self) -> [u8; PUBLIC_KEY_LEN] {
         self.0.compress()
+    }
+
+    /// Serialize to the 96-byte uncompressed encoding, the form MetalGo's
+    /// validator-state service uses.
+    pub fn to_uncompressed_bytes(&self) -> [u8; PUBLIC_KEY_UNCOMPRESSED_LEN] {
+        self.0.serialize()
     }
 
     /// Verify a proof of possession for this public key.
@@ -318,7 +340,10 @@ mod tests {
     fn bad_lengths_rejected() {
         assert_eq!(PublicKey::from_bytes(&[0u8; 10]), Err(BlsError::BadLength));
         assert_eq!(Signature::from_bytes(&[0u8; 10]), Err(BlsError::BadLength));
-        assert_eq!(SecretKey::from_bytes(&[0u8; 10]).err(), Some(BlsError::BadLength));
+        assert_eq!(
+            SecretKey::from_bytes(&[0u8; 10]).err(),
+            Some(BlsError::BadLength)
+        );
         assert_eq!(aggregate_public_keys(&[]), Err(BlsError::NoElements));
     }
 }

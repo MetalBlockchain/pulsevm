@@ -1,0 +1,614 @@
+//! The gRPC boundary between PulseVM and MetalGo for cross-chain messaging.
+//!
+//! PulseVM never holds the validator's BLS secret key and never speaks the
+//! ACP-118 peer-to-peer protocol itself. Instead it uses three services that the
+//! node serves on the address given at `Initialize` (`server_addr`):
+//!
+//! * `warp.Signer` — sign an unsigned message with this node's BLS key;
+//! * `warp.Aggregator` — collect signatures from the subnet's validators until a quorum of stake
+//!   has signed, returning the aggregate message;
+//! * `validatorstate.ValidatorState` — resolve a chain to its subnet and fetch the canonical warp
+//!   validator set at a P-chain height.
+//!
+//! The first two implement the [`WarpSigner`] and [`WarpAggregator`] traits; the
+//! third implements [`ValidatorSetSource`]. Keeping them behind traits means the
+//! messaging logic is identical whether the key and validator data come from
+//! MetalGo or from a local test fixture.
+//!
+//! ## Blocking on async
+//!
+//! The host functions that call these services run inside synchronous WASM
+//! execution, which itself runs on a blocking thread of the node's async
+//! runtime. `Handle::block_on` panics when called from within a runtime, so the
+//! clients drive their requests on a dedicated runtime owned by the bridge and
+//! hand the result back over a channel. That works from both a blocking thread
+//! and a plain synchronous caller.
+
+use std::{
+    future::Future,
+    sync::Arc,
+    time::Duration,
+};
+
+use pulsevm_crypto::bls::{
+    PublicKey,
+    Signature,
+};
+use pulsevm_error::ChainError;
+use pulsevm_grpc::{
+    validatorstate::{
+        GetSubnetIdRequest,
+        GetWarpValidatorSetsRequest,
+        validator_state_client::ValidatorStateClient,
+    },
+    warp::{
+        AggregateSignaturesRequest,
+        SignRequest,
+        aggregator_client::AggregatorClient,
+        signer_client::SignerClient,
+    },
+};
+use tokio::runtime::Handle;
+
+use super::{
+    message::UnsignedMessage,
+    signer::{
+        WarpSigner,
+        WarpSignerError,
+    },
+    validator::{
+        CanonicalValidatorSet,
+        Validator,
+    },
+    validator_source::ValidatorSetSource,
+};
+
+/// How long a single MetalGo request may take before it is abandoned.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Drives futures on a dedicated runtime so synchronous callers can block on
+/// them without panicking inside the node's runtime.
+#[derive(Clone)]
+pub struct BlockingBridge {
+    handle: Handle,
+}
+
+impl BlockingBridge {
+    /// Start a dedicated runtime for the bridge. The runtime lives for the
+    /// process; the bridge only holds a handle to it.
+    pub fn new() -> Result<Self, ChainError> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("pulsevm-icm")
+            .build()
+            .map_err(|e| ChainError::WarpError(format!("failed to start ICM runtime: {e}")))?;
+        // The runtime must outlive every clone of the bridge. Leaking it is the
+        // simplest way to guarantee that; it is a single, process-lifetime
+        // allocation.
+        let handle = runtime.handle().clone();
+        std::mem::forget(runtime);
+        Ok(BlockingBridge { handle })
+    }
+
+    /// Run `future` to completion on the bridge runtime and return its output.
+    pub fn block_on<F, T>(&self, future: F) -> Result<T, ChainError>
+    where
+        F: Future<Output = Result<T, ChainError>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.handle.spawn(async move {
+            let _ = tx.send(future.await);
+        });
+        rx.recv()
+            .map_err(|_| ChainError::WarpError("ICM runtime stopped".into()))?
+    }
+}
+
+/// Connect a tonic channel to the node's gRPC server.
+async fn connect(server_addr: &str) -> Result<tonic::transport::Channel, ChainError> {
+    tonic::transport::Endpoint::from_shared(format!("http://{server_addr}"))
+        .map_err(|e| ChainError::WarpError(format!("bad MetalGo address: {e}")))?
+        .connect_timeout(REQUEST_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .connect()
+        .await
+        .map_err(|e| ChainError::WarpError(format!("failed to connect to MetalGo: {e}")))
+}
+
+/// A [`WarpSigner`] backed by MetalGo's `warp.Signer` service.
+///
+/// The secret key never leaves the node. The public key is the one MetalGo
+/// supplied at `Initialize`, so the VM can place this validator in the canonical
+/// set without holding the key.
+pub struct GrpcWarpSigner {
+    bridge: BlockingBridge,
+    server_addr: String,
+    public_key: PublicKey,
+}
+
+impl GrpcWarpSigner {
+    pub fn new(bridge: BlockingBridge, server_addr: String, public_key: PublicKey) -> Self {
+        GrpcWarpSigner {
+            bridge,
+            server_addr,
+            public_key,
+        }
+    }
+}
+
+impl WarpSigner for GrpcWarpSigner {
+    fn sign(&self, message: &UnsignedMessage) -> Result<Signature, WarpSignerError> {
+        let server_addr = self.server_addr.clone();
+        let request = SignRequest {
+            network_id: message.network_id,
+            source_chain_id: message.source_chain_id.to_vec(),
+            payload: message.payload.clone(),
+        };
+
+        let signature = self
+            .bridge
+            .block_on(async move {
+                let mut client = SignerClient::new(connect(&server_addr).await?);
+                let response = client
+                    .sign(request)
+                    .await
+                    .map_err(|e| ChainError::WarpError(format!("warp signer failed: {e}")))?;
+                Ok(response.into_inner().signature)
+            })
+            .map_err(|e| WarpSignerError::Transport(e.to_string()))?;
+
+        Signature::from_bytes(&signature).map_err(|_| WarpSignerError::MalformedSignature)
+    }
+
+    fn public_key(&self) -> PublicKey {
+        self.public_key.clone()
+    }
+}
+
+/// A [`WarpAggregator`] backed by MetalGo's `warp.Aggregator` service.
+///
+/// The node performs the ACP-118 signature requests on the VM's behalf, so the
+/// VM can obtain the quorum-signed message an L1 validator registration or
+/// weight update requires without speaking the peer-to-peer protocol.
+pub struct GrpcWarpAggregator {
+    bridge: BlockingBridge,
+    server_addr: String,
+}
+
+impl GrpcWarpAggregator {
+    pub fn new(bridge: BlockingBridge, server_addr: String) -> Self {
+        GrpcWarpAggregator {
+            bridge,
+            server_addr,
+        }
+    }
+
+    /// Request an aggregate signature over `message` from the validators of
+    /// `subnet_id`. Returns the signed message bytes.
+    pub fn aggregate_signatures(
+        &self,
+        message: &UnsignedMessage,
+        justification: Vec<u8>,
+        subnet_id: [u8; 32],
+        quorum_num: u64,
+        quorum_den: u64,
+        p_chain_height: Option<u64>,
+    ) -> Result<Vec<u8>, ChainError> {
+        let server_addr = self.server_addr.clone();
+        let request = AggregateSignaturesRequest {
+            network_id: message.network_id,
+            source_chain_id: message.source_chain_id.to_vec(),
+            payload: message.payload.clone(),
+            justification,
+            subnet_id: subnet_id.to_vec(),
+            quorum_num,
+            quorum_den,
+            p_chain_height,
+        };
+
+        self.bridge.block_on(async move {
+            let mut client = AggregatorClient::new(connect(&server_addr).await?);
+            let response = client
+                .aggregate_signatures(request)
+                .await
+                .map_err(|e| ChainError::WarpError(format!("warp aggregator failed: {e}")))?;
+            Ok(response.into_inner().signed_message)
+        })
+    }
+}
+
+/// A [`ValidatorSetSource`] backed by MetalGo's `validatorstate` service.
+///
+/// Resolves a source chain id to its subnet, then fetches that subnet's
+/// canonical warp validator set at the current P-chain height. The set is what
+/// inbound message verification checks the aggregate signature against.
+pub struct GrpcValidatorSetSource {
+    bridge: BlockingBridge,
+    server_addr: String,
+}
+
+impl GrpcValidatorSetSource {
+    pub fn new(bridge: BlockingBridge, server_addr: String) -> Self {
+        GrpcValidatorSetSource {
+            bridge,
+            server_addr,
+        }
+    }
+}
+
+impl ValidatorSetSource for GrpcValidatorSetSource {
+    fn validator_set(&self, source_chain_id: &[u8; 32]) -> Option<CanonicalValidatorSet> {
+        let server_addr = self.server_addr.clone();
+        let chain_id = source_chain_id.to_vec();
+
+        self.bridge
+            .block_on(async move {
+                let mut client = ValidatorStateClient::new(connect(&server_addr).await?);
+
+                let subnet_id = client
+                    .get_subnet_id(GetSubnetIdRequest { chain_id })
+                    .await
+                    .map_err(|e| {
+                        ChainError::WarpError(format!("failed to resolve subnet id: {e}"))
+                    })?
+                    .into_inner()
+                    .subnet_id;
+
+                let height = client
+                    .get_current_height(())
+                    .await
+                    .map_err(|e| {
+                        ChainError::WarpError(format!("failed to get P-chain height: {e}"))
+                    })?
+                    .into_inner()
+                    .height;
+
+                let sets = client
+                    .get_warp_validator_sets(GetWarpValidatorSetsRequest { height })
+                    .await
+                    .map_err(|e| {
+                        ChainError::WarpError(format!("failed to get validator sets: {e}"))
+                    })?
+                    .into_inner()
+                    .validator_sets;
+
+                let set = sets
+                    .into_iter()
+                    .find(|s| s.subnet_id == subnet_id)
+                    .ok_or_else(|| {
+                        ChainError::WarpError("source subnet has no warp validator set".into())
+                    })?;
+
+                let validators = set
+                    .validators
+                    .iter()
+                    .map(|v| {
+                        PublicKey::from_uncompressed_bytes(&v.public_key)
+                            .map(|public_key| Validator {
+                                public_key,
+                                weight: v.weight,
+                            })
+                            .map_err(|e| {
+                                ChainError::WarpError(format!("invalid validator public key: {e}"))
+                            })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+
+                Ok(CanonicalValidatorSet::new(validators))
+            })
+            .ok()
+    }
+}
+
+/// The three MetalGo-backed ICM boundaries: the signer (absent when the node
+/// supplied no public key), the aggregator, and the validator-set source.
+pub type MetalgoBoundaries = (
+    Option<Arc<dyn WarpSigner>>,
+    Arc<GrpcWarpAggregator>,
+    Arc<dyn ValidatorSetSource>,
+);
+
+/// Build the three MetalGo-backed ICM boundaries for a node. All three share one
+/// bridge runtime.
+pub fn metalgo_boundaries(
+    server_addr: String,
+    public_key: Option<PublicKey>,
+) -> Result<MetalgoBoundaries, ChainError> {
+    let bridge = BlockingBridge::new()?;
+    let signer = public_key.map(|pk| {
+        Arc::new(GrpcWarpSigner::new(bridge.clone(), server_addr.clone(), pk))
+            as Arc<dyn WarpSigner>
+    });
+    let aggregator = Arc::new(GrpcWarpAggregator::new(bridge.clone(), server_addr.clone()));
+    let validators =
+        Arc::new(GrpcValidatorSetSource::new(bridge, server_addr)) as Arc<dyn ValidatorSetSource>;
+    Ok((signer, aggregator, validators))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use pulsevm_crypto::bls::{
+        self,
+        SecretKey,
+    };
+    use pulsevm_grpc::{
+        validatorstate::{
+            GetCurrentHeightResponse,
+            GetSubnetIdResponse,
+            GetWarpValidatorSetsResponse,
+            WarpValidator,
+            WarpValidatorSet,
+            validator_state_server::{
+                ValidatorState,
+                ValidatorStateServer,
+            },
+        },
+        warp::{
+            AggregateSignaturesResponse,
+            SignResponse,
+            aggregator_server::{
+                Aggregator,
+                AggregatorServer,
+            },
+            signer_server::{
+                Signer,
+                SignerServer,
+            },
+        },
+    };
+    use tokio::net::TcpListener;
+    use tonic::{
+        Request,
+        Response,
+        Status,
+    };
+
+    use super::*;
+    use crate::chain::warp::{
+        message::{
+            BitSetSignature,
+            Message,
+        },
+        validator::SignerBitset,
+    };
+
+    const NETWORK_ID: u32 = 1000;
+    const CHAIN_ID: [u8; 32] = [0xAA; 32];
+    const SUBNET_ID: [u8; 32] = [0xBB; 32];
+
+    /// A test MetalGo node: signs with `sk`, aggregates by signing with `sk`, and
+    /// serves a single-validator warp set for `SUBNET_ID`.
+    struct TestNode {
+        sk: SecretKey,
+        addr: String,
+    }
+
+    impl TestNode {
+        async fn start() -> Self {
+            let sk = SecretKey::from_ikm(&[7u8; 32]).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+
+            let signer = TestSigner { sk: sk.clone() };
+            let aggregator = TestAggregator { sk: sk.clone() };
+            let validator_state = TestValidatorState { sk: sk.clone() };
+
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(SignerServer::new(signer))
+                    .add_service(AggregatorServer::new(aggregator))
+                    .add_service(ValidatorStateServer::new(validator_state))
+                    .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                    .await
+                    .unwrap();
+            });
+
+            TestNode { sk, addr }
+        }
+    }
+
+    struct TestSigner {
+        sk: SecretKey,
+    }
+
+    #[tonic::async_trait]
+    impl Signer for TestSigner {
+        async fn sign(
+            &self,
+            request: Request<SignRequest>,
+        ) -> Result<Response<SignResponse>, Status> {
+            let req = request.into_inner();
+            let message = UnsignedMessage::new(
+                req.network_id,
+                req.source_chain_id.try_into().unwrap(),
+                req.payload,
+            );
+            let signature = self.sk.sign(&message.to_bytes());
+            Ok(Response::new(SignResponse {
+                signature: signature.to_bytes().to_vec(),
+            }))
+        }
+    }
+
+    struct TestAggregator {
+        sk: SecretKey,
+    }
+
+    #[tonic::async_trait]
+    impl Aggregator for TestAggregator {
+        async fn aggregate_signatures(
+            &self,
+            request: Request<AggregateSignaturesRequest>,
+        ) -> Result<Response<AggregateSignaturesResponse>, Status> {
+            let req = request.into_inner();
+            let unsigned = UnsignedMessage::new(
+                req.network_id,
+                req.source_chain_id.try_into().unwrap(),
+                req.payload,
+            );
+            let signature = self.sk.sign(&unsigned.to_bytes());
+            let signed = Message::new(
+                unsigned,
+                BitSetSignature {
+                    signers: SignerBitset::from_indices(&[0]).as_bytes().to_vec(),
+                    signature: signature.to_bytes(),
+                },
+            );
+            Ok(Response::new(AggregateSignaturesResponse {
+                signed_message: signed.to_bytes(),
+                aggregated_stake: vec![1],
+                total_stake: vec![1],
+            }))
+        }
+    }
+
+    struct TestValidatorState {
+        sk: SecretKey,
+    }
+
+    #[tonic::async_trait]
+    impl ValidatorState for TestValidatorState {
+        async fn get_minimum_height(
+            &self,
+            _: Request<()>,
+        ) -> Result<Response<pulsevm_grpc::validatorstate::GetMinimumHeightResponse>, Status>
+        {
+            Ok(Response::new(
+                pulsevm_grpc::validatorstate::GetMinimumHeightResponse { height: 0 },
+            ))
+        }
+
+        async fn get_current_height(
+            &self,
+            _: Request<()>,
+        ) -> Result<Response<GetCurrentHeightResponse>, Status> {
+            Ok(Response::new(GetCurrentHeightResponse { height: 10 }))
+        }
+
+        async fn get_subnet_id(
+            &self,
+            _: Request<pulsevm_grpc::validatorstate::GetSubnetIdRequest>,
+        ) -> Result<Response<GetSubnetIdResponse>, Status> {
+            Ok(Response::new(GetSubnetIdResponse {
+                subnet_id: SUBNET_ID.to_vec(),
+            }))
+        }
+
+        async fn get_warp_validator_sets(
+            &self,
+            _: Request<pulsevm_grpc::validatorstate::GetWarpValidatorSetsRequest>,
+        ) -> Result<Response<GetWarpValidatorSetsResponse>, Status> {
+            // MetalGo sends uncompressed public keys.
+            let uncompressed = self.sk.public_key().to_uncompressed_bytes().to_vec();
+            Ok(Response::new(GetWarpValidatorSetsResponse {
+                validator_sets: vec![WarpValidatorSet {
+                    subnet_id: SUBNET_ID.to_vec(),
+                    total_weight: 10,
+                    validators: vec![WarpValidator {
+                        public_key: uncompressed,
+                        weight: 10,
+                        node_ids: vec![vec![1u8; 20]],
+                    }],
+                }],
+            }))
+        }
+
+        async fn get_validator_set(
+            &self,
+            _: Request<pulsevm_grpc::validatorstate::GetValidatorSetRequest>,
+        ) -> Result<Response<pulsevm_grpc::validatorstate::GetValidatorSetResponse>, Status>
+        {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn get_current_validator_set(
+            &self,
+            _: Request<pulsevm_grpc::validatorstate::GetCurrentValidatorSetRequest>,
+        ) -> Result<Response<pulsevm_grpc::validatorstate::GetCurrentValidatorSetResponse>, Status>
+        {
+            Err(Status::unimplemented("not used"))
+        }
+    }
+
+    #[test]
+    fn grpc_signer_produces_verifiable_signature() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let node = rt.block_on(TestNode::start());
+
+        let bridge = BlockingBridge::new().unwrap();
+        let signer = GrpcWarpSigner::new(bridge, node.addr.clone(), node.sk.public_key());
+
+        let message = UnsignedMessage::new(NETWORK_ID, CHAIN_ID, b"payload".to_vec());
+        let signature = signer.sign(&message).unwrap();
+        assert!(bls::verify(
+            &node.sk.public_key(),
+            &signature,
+            &message.to_bytes()
+        ));
+    }
+
+    #[test]
+    fn grpc_aggregator_returns_verifiable_message() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let node = rt.block_on(TestNode::start());
+
+        let bridge = BlockingBridge::new().unwrap();
+        let aggregator = GrpcWarpAggregator::new(bridge, node.addr.clone());
+
+        let message = UnsignedMessage::new(NETWORK_ID, CHAIN_ID, b"payload".to_vec());
+        let signed_bytes = aggregator
+            .aggregate_signatures(&message, vec![], SUBNET_ID, 67, 100, None)
+            .unwrap();
+
+        let signed = Message::from_bytes(&signed_bytes).unwrap();
+        assert_eq!(signed.unsigned, message);
+        let signature = bls::Signature::from_bytes(&signed.signature.signature).unwrap();
+        assert!(bls::verify(
+            &node.sk.public_key(),
+            &signature,
+            &message.to_bytes()
+        ));
+    }
+
+    #[test]
+    fn grpc_validator_source_resolves_canonical_set() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let node = rt.block_on(TestNode::start());
+
+        let bridge = BlockingBridge::new().unwrap();
+        let source = GrpcValidatorSetSource::new(bridge, node.addr.clone());
+
+        let set = source.validator_set(&CHAIN_ID).unwrap();
+        assert_eq!(set.len(), 1);
+        assert_eq!(set.total_weight(), 10);
+        assert_eq!(
+            set.validators()[0].public_key.to_bytes(),
+            node.sk.public_key().to_bytes()
+        );
+    }
+
+    #[test]
+    fn grpc_validator_source_returns_none_when_unreachable() {
+        let bridge = BlockingBridge::new().unwrap();
+        // Nothing is listening on this address, so the lookup fails and the
+        // source reports the chain as unknown rather than panicking.
+        let source = GrpcValidatorSetSource::new(bridge, "127.0.0.1:1".to_string());
+        assert!(source.validator_set(&CHAIN_ID).is_none());
+    }
+
+    #[test]
+    fn metalgo_boundaries_builds_all_three() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let node = rt.block_on(TestNode::start());
+
+        let (signer, aggregator, validators) =
+            metalgo_boundaries(node.addr.clone(), Some(node.sk.public_key())).unwrap();
+        assert!(signer.is_some());
+        assert!(Arc::strong_count(&aggregator) >= 1);
+        assert!(validators.validator_set(&CHAIN_ID).is_some());
+    }
+}

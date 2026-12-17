@@ -3912,9 +3912,14 @@ dependencies = [
  "thiserror 2.0.20",
  "time",
  "tokio",
+<<<<<<< HEAD
  "tokio-tungstenite",
  "tokio-util",
  "tungstenite",
+=======
+ "tokio-stream",
+ "tonic",
+>>>>>>> 179b4caf (Wire ICM to MetalGo over gRPC)
  "wasmer",
  "wasmer-compiler-llvm",
  "wasmer-middlewares",
