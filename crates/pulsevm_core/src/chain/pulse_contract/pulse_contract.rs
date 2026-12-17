@@ -64,6 +64,8 @@ pub fn newaccount(
         create.active.validate(),
         ChainError::TransactionError("invalid active authority".to_string()),
     )?;
+    validate_ml_dsa_authority(context, &create.owner)?;
+    validate_ml_dsa_authority(context, &create.active)?;
     let name_str = create.name.to_string();
     pulse_assert(
         !create.name.empty(),
@@ -354,6 +356,7 @@ pub fn updateauth(
     // must still be accepted by a node replaying it.
     let enforce_webauthn_feature =
         context.protocol_feature_enabled(ProtocolFeature::WebAuthnAuthorityKeys);
+    validate_ml_dsa_authority(context, &update.auth)?;
     validate_authority_precondition(db, &update.auth, enforce_webauthn_feature)?;
 
     let requested = PermissionLevel::new(update.account.as_u64(), update.permission.as_u64());
@@ -543,6 +546,20 @@ pub fn unlinkauth(
         context.add_ram_usage(&unlink.account, delta)?;
     }
 
+    Ok(())
+}
+
+fn validate_ml_dsa_authority(context: &ApplyContext, auth: &Authority) -> Result<(), ChainError> {
+    if !context.protocol_feature_enabled(ProtocolFeature::MlDsa)
+        && auth
+            .keys
+            .iter()
+            .any(|weight| matches!(weight.key, pulsevm_crypto::AuthorityPublicKey::MlDsa(_)))
+    {
+        return Err(ChainError::ActionValidationError(
+            "ML-DSA account keys require protocol version 5".into(),
+        ));
+    }
     Ok(())
 }
 
