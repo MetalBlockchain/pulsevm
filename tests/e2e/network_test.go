@@ -68,9 +68,17 @@ func StartNetwork(t *testing.T) *tmpnet.Network {
 	subnet, err := NewSubnet(nodes...)
 	require.NoError(err)
 
+	// The disk-space health check fails a node when available space drops below
+	// a percentage threshold (10% by default on MetalGo v1.14.2). CI runners and
+	// developer machines can legitimately be fuller than that, so relax it for
+	// the ephemeral test network.
+	flags := tmpnet.DefaultE2EFlags()
+	flags["system-tracker-disk-warning-available-space-percentage"] = "1"
+	flags["system-tracker-disk-required-available-space-percentage"] = "1"
+
 	network := &tmpnet.Network{
 		Owner:        "pulsevm-e2e",
-		DefaultFlags: tmpnet.DefaultE2EFlags(),
+		DefaultFlags: flags,
 		DefaultRuntimeConfig: tmpnet.NodeRuntimeConfig{
 			Process: &tmpnet.ProcessRuntimeConfig{
 				AvalancheGoPath: metalGoPath,

@@ -42,8 +42,12 @@ identical, not merely equivalent.
 Two domain separation tags are pinned, taken verbatim from AvalancheGo
 `utils/crypto/bls`:
 
-- message signing — `BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_NUL_`
+- message signing — `BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_`
 - proof of possession — `BLS_POP_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_`
+
+Note that AvalancheGo's signature DST ends in `_RO_POP_`, not the more
+conventional `_RO_NUL_`. A signature produced with the wrong tag verifies under
+neither implementation.
 
 > **Consensus-critical.** The DSTs, the 48/96/32-byte lengths, and the
 > compressed encodings must match MetalGo exactly. Changing any of them silently

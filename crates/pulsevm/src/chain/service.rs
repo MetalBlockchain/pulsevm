@@ -921,15 +921,13 @@ impl RpcServer for RpcService {
         // production and verification.
         let (manager, unsigned) = {
             let controller = self.controller.read().await;
-            controller
-                .warp_aggregation_context(&id, p_chain_height)
-                .map_err(|e| {
-                    ErrorObjectOwned::owned(500, "warp_aggregation_failed", Some(e.to_string()))
-                })?
+            controller.warp_aggregation_context(&id).map_err(|e| {
+                ErrorObjectOwned::owned(500, "warp_aggregation_failed", Some(e.to_string()))
+            })?
         };
 
         manager
-            .aggregate(&unsigned, Vec::new(), manager.subnet_id())
+            .aggregate(&unsigned, Vec::new(), manager.subnet_id(), p_chain_height)
             .map(Bytes::from)
             .map_err(|e| {
                 ErrorObjectOwned::owned(500, "warp_aggregation_failed", Some(e.to_string()))
@@ -1553,7 +1551,7 @@ mod tests {
         let executable = newaccount_tx(&genesis_key, &genesis_key, "alice", &chain_id);
         assert!(service.admit_transaction(executable.clone()).await.unwrap());
         let block = service
-            .build_block()
+            .build_block(0)
             .await
             .expect("a later executable transaction must build immediately");
         assert_eq!(block.block_num(), 2);
@@ -1604,7 +1602,7 @@ mod tests {
             }
 
             let block = service
-                .build_block()
+                .build_block(0)
                 .await
                 .expect("a valid batch must make progress past a rejected transaction");
             let included_this_block: BTreeSet<_> = block
@@ -1646,7 +1644,7 @@ mod tests {
         let creator = Name::from_str("test").unwrap();
         let bootstrap = newaccount_tx(&genesis_key, &genesis_key, "test", &chain_id);
         assert!(service.admit_transaction(bootstrap.clone()).await.unwrap());
-        let bootstrap_block = service.build_block().await.unwrap();
+        let bootstrap_block = service.build_block(0).await.unwrap();
         assert_eq!(bootstrap_block.transactions.len(), 1);
         let bootstrap_id = bootstrap_block.id().unwrap();
         {
@@ -1670,7 +1668,7 @@ mod tests {
                 .await
                 .unwrap()
         );
-        let block = service.build_block().await.unwrap();
+        let block = service.build_block(0).await.unwrap();
         assert_eq!(block.transactions.len(), 1);
         assert_eq!(
             block.transactions[0].transaction_id(),
@@ -2018,7 +2016,7 @@ mod tests {
         assert_eq!(code, 200);
         assert_eq!(duplicate["transaction_id"], pushed["transaction_id"]);
 
-        let block = service.build_block().await.unwrap();
+        let block = service.build_block(0).await.unwrap();
         service.note_accepted_block(&block);
         let (code, status) = nodeos_response(
             &service,

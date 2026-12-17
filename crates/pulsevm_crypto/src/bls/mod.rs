@@ -4,12 +4,12 @@
 //! cross-chain messages with the validator's BLS key. To interoperate with
 //! MetalGo validators and relayers, PulseVM must use the *exact* same scheme:
 //!
-//! * the `min-pk` variant of BLS12-381 — public keys live in G1 (48 bytes
-//!   compressed), signatures live in G2 (96 bytes compressed);
-//! * the hash-to-curve domain separation tags (DSTs) below, taken verbatim from
-//!   AvalancheGo's `utils/crypto/bls` package;
-//! * proof-of-possession over the compressed public key to guard against
-//!   rogue-key attacks when public keys are aggregated.
+//! * the `min-pk` variant of BLS12-381 — public keys live in G1 (48 bytes compressed), signatures
+//!   live in G2 (96 bytes compressed);
+//! * the hash-to-curve domain separation tags (DSTs) below, taken verbatim from AvalancheGo's
+//!   `utils/crypto/bls` package;
+//! * proof-of-possession over the compressed public key to guard against rogue-key attacks when
+//!   public keys are aggregated.
 //!
 //! This module wraps `blst` — the same library (supranational/blst) AvalancheGo
 //! uses — so the curve arithmetic is identical, not merely equivalent.
@@ -41,8 +41,10 @@ pub const SIGNATURE_LEN: usize = 96;
 pub const SECRET_KEY_LEN: usize = 32;
 
 /// Domain separation tag used when signing an arbitrary message. Matches
-/// AvalancheGo `bls.CiphersuiteSignature`.
-const CIPHERSUITE_SIGNATURE: &[u8] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_NUL_";
+/// AvalancheGo `bls.CiphersuiteSignature`, which is `..._RO_POP_` — the same tag
+/// as proof of possession. Using a different tag produces signatures that
+/// verify under neither implementation.
+const CIPHERSUITE_SIGNATURE: &[u8] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
 /// Domain separation tag used for proofs of possession. Matches AvalancheGo
 /// `bls.CiphersuiteProofOfPossession`.
 const CIPHERSUITE_PROOF_OF_POSSESSION: &[u8] = b"BLS_POP_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
@@ -253,6 +255,18 @@ mod tests {
 
     fn key(seed: u8) -> SecretKey {
         SecretKey::from_ikm(&[seed; 32]).unwrap()
+    }
+
+    /// The signature DST must be the one AvalancheGo uses, or a signature
+    /// produced here verifies under neither implementation. AvalancheGo's
+    /// `CiphersuiteSignature` is `..._RO_POP_`, not the more conventional
+    /// `..._RO_NUL_`.
+    #[test]
+    fn signature_dst_matches_avalanchego() {
+        assert_eq!(
+            CIPHERSUITE_SIGNATURE,
+            b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_"
+        );
     }
 
     #[test]

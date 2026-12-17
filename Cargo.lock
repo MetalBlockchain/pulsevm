@@ -3782,6 +3782,7 @@ version = "0.1.0"
 dependencies = [
  "pulsevm_api_types",
  "pulsevm_core",
+ "pulsevm_crypto",
  "reqwest",
  "serde",
  "serde_json",
@@ -3887,11 +3888,7 @@ dependencies = [
  "num-bigint",
  "p256",
  "proptest",
-<<<<<<< HEAD
-=======
- "prost",
- "prost-types",
->>>>>>> 59ae4c34 (Fix ICM consensus safety and complete the ACP-118 path)
+ "prost 0.14.4",
  "pulsevm_billable_size",
  "pulsevm_constants",
  "pulsevm_crypto",
@@ -3917,14 +3914,11 @@ dependencies = [
  "thiserror 2.0.20",
  "time",
  "tokio",
-<<<<<<< HEAD
+ "tokio-stream",
  "tokio-tungstenite",
  "tokio-util",
- "tungstenite",
-=======
- "tokio-stream",
  "tonic",
->>>>>>> 179b4caf (Wire ICM to MetalGo over gRPC)
+ "tungstenite",
  "wasmer",
  "wasmer-compiler-llvm",
  "wasmer-middlewares",
@@ -3935,15 +3929,13 @@ dependencies = [
 name = "pulsevm_crypto"
 version = "0.1.0"
 dependencies = [
-<<<<<<< HEAD
  "base64",
-=======
  "blst",
->>>>>>> 624d34d2 (initial warp messaging implementation)
  "bs58",
  "ecdsa",
  "hex",
  "p256",
+ "pulsevm_proc_macros",
  "pulsevm_serialization",
  "ripemd",
  "secp256k1",
@@ -3989,6 +3981,7 @@ name = "pulsevm_e2e_boot"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "hex",
  "pulsevm_api_client",
  "pulsevm_api_types",
  "pulsevm_core",
@@ -5441,7 +5434,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

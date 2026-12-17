@@ -155,11 +155,17 @@ impl WarpManager {
     /// This is the L1 path: a contract emits a message (for example a validator
     /// registration or weight update), and the node collects the quorum of
     /// signatures the P-Chain requires.
+    ///
+    /// `p_chain_height` pins the height the signing subnet's validator set is
+    /// read at. `None` lets the node use its current P-chain height, which is
+    /// what a relayer wants: the block's execution height is unrelated to the
+    /// current validator set.
     pub fn aggregate(
         &self,
         message: &UnsignedMessage,
         justification: Vec<u8>,
         subnet_id: [u8; 32],
+        p_chain_height: Option<u64>,
     ) -> Result<Vec<u8>, ChainError> {
         let aggregator = self
             .aggregator
@@ -171,7 +177,7 @@ impl WarpManager {
             subnet_id,
             self.quorum_num,
             self.quorum_den,
-            Some(self.p_chain_height),
+            p_chain_height,
         )
     }
 

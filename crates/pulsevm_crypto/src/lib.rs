@@ -22,7 +22,6 @@ pub use bls::{
     Signature as BlsSignature,
 };
 
->>>>>>> 624d34d2 (initial warp messaging implementation)
 pub mod k1;
 pub use authority_key::{
     AuthorityKeyError,

@@ -438,12 +438,18 @@ impl Vm for VirtualMachine {
                 )?,
             )
         };
-        let subnet_id: [u8; 32] = request
-            .get_ref()
-            .subnet_id
-            .clone()
-            .try_into()
-            .map_err(|_| Status::invalid_argument("invalid subnet id"))?;
+        // An empty subnet id means this node is not validating a subnet; the
+        // warp manager then has no subnet to aggregate for.
+        let subnet_id: [u8; 32] = if request.get_ref().subnet_id.is_empty() {
+            [0u8; 32]
+        } else {
+            request
+                .get_ref()
+                .subnet_id
+                .clone()
+                .try_into()
+                .map_err(|_| Status::invalid_argument("invalid subnet id"))?
+        };
         let warp_server_addr = server_addr.clone();
         // Restoring a full Arena checkpoint is CPU- and I/O-bound. Keep it off
         // the Tokio worker while MetalGo's RPC transport remains responsive.

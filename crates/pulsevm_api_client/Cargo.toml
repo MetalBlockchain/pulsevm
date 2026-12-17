@@ -11,3 +11,4 @@ thiserror = "2"
 
 pulsevm_api_types = { path = "../pulsevm_api_types" }
 pulsevm_core = { path = "../pulsevm_core" }
+pulsevm_crypto = { path = "../pulsevm_crypto" }

@@ -12,6 +12,7 @@ use pulsevm_core::{
         Transaction,
     },
 };
+use pulsevm_crypto::Bytes;
 use serde::{
     Deserialize,
     Serialize,
@@ -59,7 +60,10 @@ pub enum ClientError {
     Http(String),
 
     /// JSON-RPC error returned by the server.
-    #[error("RPC error {code}: {message}")]
+    #[error("RPC error {code}: {message}{}", match .data {
+        Some(data) => format!(" ({data})"),
+        None => String::new(),
+    })]
     Rpc {
         code: i64,
         message: String,
@@ -274,6 +278,42 @@ impl PulseVmClient {
     ) -> Result<GetTransactionStatusResponse, ClientError> {
         self.rpc_call("pulsevm.getTransactionStatus", Some(json!([tx_id])))
             .await
+    }
+
+    /// Fetch an unsigned warp message emitted by an accepted block, by id.
+    pub async fn get_warp_message(&self, message_id: &str) -> Result<Bytes, ClientError> {
+        let params = json!({ "message_id": message_id });
+        self.rpc_call("pulsevm.getWarpMessage", Some(params)).await
+    }
+
+    /// List unsigned warp messages emitted by accepted blocks, paginated.
+    pub async fn get_warp_messages(
+        &self,
+        after: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Vec<Bytes>, ClientError> {
+        let mut params = json!({});
+        if let Some(after) = after {
+            params["after"] = json!(after);
+        }
+        if let Some(limit) = limit {
+            params["limit"] = json!(limit);
+        }
+        self.rpc_call("pulsevm.getWarpMessages", Some(params)).await
+    }
+
+    /// Request an aggregate signature over an emitted message from the subnet's
+    /// validators, returning the serialized signed message.
+    pub async fn aggregate_warp_message(
+        &self,
+        message_id: &str,
+        p_chain_height: Option<u64>,
+    ) -> Result<Bytes, ClientError> {
+        let mut params = json!({ "message_id": message_id });
+        if let Some(height) = p_chain_height {
+            params["p_chain_height"] = json!(height);
+        }
+        self.rpc_call("pulsevm.aggregateWarpMessage", Some(params)).await
     }
 }
 

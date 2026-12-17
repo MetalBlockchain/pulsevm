@@ -5,6 +5,8 @@ use crate::name::Name;
 use pulsevm_constants::PERCENT_100;
 use pulsevm_name_macro::name;
 
+/// rpcchainvm plugin protocol version. Must match the MetalGo binary the plugin
+/// runs under; a mismatch fails the handshake. 45 pairs with MetalGo v1.14.2.
 pub const PLUGIN_VERSION: u32 = 45;
 pub const VERSION: &str = "v0.0.1";
 

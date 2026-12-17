@@ -1859,7 +1859,6 @@ impl Controller {
         self.validate_accepted_protocol_state()?;
         self.warp_outbox = Self::load_warp_outbox(db_path)?;
 
-        self.validate_persisted_protocol_state(self.last_accepted_block.block_num(), false)?;
         self.ensure_protocol_version_supported(self.last_accepted_block.block_num())?;
         let ram_usage_monitor_max_series = self
             .node_config
@@ -3588,6 +3587,7 @@ impl Controller {
                             action_receipt_digests: VecDeque::new(),
                             proposed_schedule: None,
                             dependencies: None,
+                            emitted_warp_messages: Vec::new(),
                         }
                     }
                     crate::chain::transaction::TransactionStatus::Executed => {
@@ -3671,6 +3671,7 @@ impl Controller {
                             action_receipt_digests: VecDeque::new(),
                             proposed_schedule: None,
                             dependencies: None,
+                            emitted_warp_messages: Vec::new(),
                         }
                     }
                     crate::chain::transaction::TransactionStatus::Delayed => {
@@ -4905,6 +4906,42 @@ impl Controller {
         temp.persist(&target).map_err(|error| {
             ChainError::InternalError(format!(
                 "install migration header state at {}: {}",
+                target.display(),
+                error.error
+            ))
+        })?;
+        sync_directory(dir).map_err(|error| {
+            ChainError::InternalError(format!("sync migration header state directory: {error}"))
+        })
+    }
+
+    fn load_migration_header_state(
+        db_path: &str,
+        revision: u32,
+        block_id: Id,
+    ) -> Result<Option<MigrationHeaderState>, ChainError> {
+        let path = Path::new(db_path).join(MIGRATION_HEADER_STATE_FILE);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(ChainError::DatabaseError(format!(
+                    "read migration header state {}: {error}",
+                    path.display()
+                )));
+            }
+        };
+        let state = decode_migration_header_state(&bytes)?;
+        if state.revision != revision || state.block_id != block_id {
+            warn!(
+                "ignoring stale migration header state at revision {} block {} (Arena revision {revision} block {block_id})",
+                state.revision, state.block_id
+            );
+            return Ok(None);
+        }
+        Ok(Some(state))
+    }
+
     /// Drop the oldest outbox entries once the map exceeds its capacity. The
     /// map is ordered by message id, not by emission order, so this evicts an
     /// arbitrary-but-deterministic subset; the outbox is a convenience cache,
@@ -4954,22 +4991,6 @@ impl Controller {
             ))
         })?;
         sync_directory(dir).map_err(|error| {
-            ChainError::InternalError(format!("sync migration header state directory: {error}"))
-        })
-    }
-
-    fn load_migration_header_state(
-        db_path: &str,
-        revision: u32,
-        block_id: Id,
-    ) -> Result<Option<MigrationHeaderState>, ChainError> {
-        let path = Path::new(db_path).join(MIGRATION_HEADER_STATE_FILE);
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(ChainError::DatabaseError(format!(
-                    "read migration header state {}: {error}",
             ChainError::InternalError(format!("warp outbox: sync directory: {error}"))
         })
     }
@@ -4987,15 +5008,6 @@ impl Controller {
                 )));
             }
         };
-        let state = decode_migration_header_state(&bytes)?;
-        if state.revision != revision || state.block_id != block_id {
-            warn!(
-                "ignoring stale migration header state at revision {} block {} (Arena revision {revision} block {block_id})",
-                state.revision, state.block_id
-            );
-            return Ok(None);
-        }
-        Ok(Some(state))
         if bytes.len() < 12 || &bytes[..8] != WARP_OUTBOX_MAGIC {
             return Err(ChainError::DatabaseError(format!(
                 "warp outbox {} has an invalid header",
@@ -5095,13 +5107,12 @@ impl Controller {
 
     /// Unsigned warp messages emitted by accepted blocks, in id order, starting
     /// after `after` (exclusive) and returning at most `limit`.
-    pub fn warp_messages(
-        &self,
-        after: Option<[u8; 32]>,
-        limit: usize,
-    ) -> Vec<([u8; 32], Vec<u8>)> {
+    pub fn warp_messages(&self, after: Option<[u8; 32]>, limit: usize) -> Vec<([u8; 32], Vec<u8>)> {
         let iter: Box<dyn Iterator<Item = (&[u8; 32], &Vec<u8>)>> = match after {
-            Some(after) => Box::new(self.warp_outbox.range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))),
+            Some(after) => Box::new(
+                self.warp_outbox
+                    .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded)),
+            ),
             None => Box::new(self.warp_outbox.iter()),
         };
         iter.take(limit)
@@ -5112,10 +5123,9 @@ impl Controller {
     /// Answer an ACP-118 signature request with this node's BLS signature over
     /// the requested unsigned message.
     pub fn answer_signature_request(&self, request_body: &[u8]) -> Result<Vec<u8>, ChainError> {
-        let manager = self
-            .wasm_runtime
-            .warp_manager()
-            .ok_or_else(|| ChainError::WarpError("cross-chain messaging is not configured".into()))?;
+        let manager = self.wasm_runtime.warp_manager().ok_or_else(|| {
+            ChainError::WarpError("cross-chain messaging is not configured".into())
+        })?;
         let signer = manager
             .signer()
             .ok_or_else(|| ChainError::WarpError("node has no warp signing key".into()))?;
@@ -5137,7 +5147,6 @@ impl Controller {
     pub fn warp_aggregation_context(
         &self,
         message_id: &[u8; 32],
-        p_chain_height: Option<u64>,
     ) -> Result<(Arc<WarpManager>, crate::chain::warp::UnsignedMessage), ChainError> {
         let message_bytes = self.warp_outbox.get(message_id).ok_or_else(|| {
             ChainError::WarpError(format!(
@@ -5148,15 +5157,10 @@ impl Controller {
         let unsigned = crate::chain::warp::UnsignedMessage::from_bytes(message_bytes)
             .map_err(|e| ChainError::WarpError(format!("malformed warp message: {e}")))?;
 
-        let manager = self
-            .wasm_runtime
-            .warp_manager()
-            .ok_or_else(|| ChainError::WarpError("cross-chain messaging is not configured".into()))?;
-        let manager = match p_chain_height {
-            Some(height) => Arc::new((**manager).clone().with_p_chain_height(height)),
-            None => manager.clone(),
-        };
-        Ok((manager, unsigned))
+        let manager = self.wasm_runtime.warp_manager().ok_or_else(|| {
+            ChainError::WarpError("cross-chain messaging is not configured".into())
+        })?;
+        Ok((manager.clone(), unsigned))
     }
 
     pub fn get_block(&self, id: Id) -> Result<Option<SignedBlock>, ChainError> {
@@ -5203,13 +5207,13 @@ impl Controller {
     /// chain's blockchain id (`chain_id`); `network_id` is the Avalanche network
     /// id delivered at VM initialization.
     ///
-    /// * `signer` — the validator's BLS key when it is available in-process
-    ///   (local/dev clusters). Pass `None` where MetalGo holds the key and signs
-    ///   remotely; outbound messages are still recorded for the node to sign.
-    /// * `validator_source` — supplies source subnets' validator sets for inbound
-    ///   verification. In production this is backed by MetalGo's validator-state
-    ///   service; a [`StaticValidatorSource`](crate::chain::warp::StaticValidatorSource)
-    ///   serves local clusters and tests.
+    /// * `signer` — the validator's BLS key when it is available in-process (local/dev clusters).
+    ///   Pass `None` where MetalGo holds the key and signs remotely; outbound messages are still
+    ///   recorded for the node to sign.
+    /// * `validator_source` — supplies source subnets' validator sets for inbound verification. In
+    ///   production this is backed by MetalGo's validator-state service; a
+    ///   [`StaticValidatorSource`](crate::chain::warp::StaticValidatorSource) serves local clusters
+    ///   and tests.
     ///
     /// Must be called during initialization, before any block executes, so every
     /// per-action `WasmRuntime` clone carries the manager.
@@ -12516,6 +12520,7 @@ mod tests {
             .validate_transaction_for_mempool(&trx, &ts)
             .expect("a funded payer is admitted");
         Ok(())
+    }
 
     // A contract that emits a warp message via `pulse_send_warp_message`. The
     // payload is the action data, so the test controls the message contents.
@@ -12670,7 +12675,8 @@ mod tests {
             Arc::new(crate::chain::warp::StaticValidatorSource::new()),
         );
 
-        let unsigned = crate::chain::warp::UnsignedMessage::new(1, chain_id.0.0, b"payload".to_vec());
+        let unsigned =
+            crate::chain::warp::UnsignedMessage::new(1, chain_id.0.0, b"payload".to_vec());
         let request = pulsevm_grpc::sdk::SignatureRequest {
             message: unsigned.to_bytes(),
             justification: Vec::new(),
@@ -12701,7 +12707,8 @@ mod tests {
             Arc::new(crate::chain::warp::StaticValidatorSource::new()),
         );
 
-        let unsigned = crate::chain::warp::UnsignedMessage::new(1, chain_id.0.0, b"payload".to_vec());
+        let unsigned =
+            crate::chain::warp::UnsignedMessage::new(1, chain_id.0.0, b"payload".to_vec());
         let request = pulsevm_grpc::sdk::SignatureRequest {
             message: unsigned.to_bytes(),
             justification: Vec::new(),
