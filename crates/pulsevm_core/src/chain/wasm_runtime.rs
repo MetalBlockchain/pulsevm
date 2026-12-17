@@ -2099,10 +2099,19 @@ impl WasmRuntime {
 
                 Ok(())
             }
-            MeteringPoints::Exhausted => Err(ChainError::ApplyError(format!(
-                "CPU limit of {} exhausted during apply",
-                cpu_limit
-            ))),
+            MeteringPoints::Exhausted => {
+                let message = format!("CPU limit of {} exhausted during apply", cpu_limit);
+                // A transaction clipped to the block's remaining CPU is valid
+                // for the next block, not a failed transaction (Paul,
+                // 2026-12-14). Keep the message byte-identical so clients and
+                // tests that match on it do not change; only the type tells
+                // the builder to keep it pooled.
+                if apply_context.cpu_limit_is_due_to_block()? {
+                    Err(ChainError::BlockResourceExhausted(message))
+                } else {
+                    Err(ChainError::ApplyError(message))
+                }
+            }
         }
     }
 }

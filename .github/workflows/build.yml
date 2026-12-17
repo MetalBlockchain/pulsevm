@@ -5,8 +5,16 @@ on:
     branches: [ main ]
     tags:
       - 'v*'
+    # Docs-only changes cannot change the binaries. GitHub does not evaluate
+    # path filters for tag pushes, so a release tag always builds.
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
   pull_request:
     branches: [ main ]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
 
 # The release job below declares its own, wider permissions.
 permissions:
@@ -20,6 +28,8 @@ jobs:
     # newer, but release binaries must remain loadable on Ubuntu 22.04
     # (glibc 2.35).
     container: ubuntu:22.04
+    env:
+      CARGO_INCREMENTAL: '0'
 
     strategy:
       fail-fast: false
@@ -75,14 +85,15 @@ jobs:
         with:
           version: '27.1'
 
-      - name: Cache cargo registry
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      # Registry and compiled dependencies only, never the workspace crates
+      # (see test.yml). Its own key: this release build runs in an Ubuntu 22.04
+      # container with gcc-12, so its C/C++ dependencies must not mix with the
+      # host-built release cache. rustc's host triple in the key keeps amd64
+      # and arm64 apart.
+      - name: Cache cargo registry and dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ matrix.arch }}-jammy-llvm22-cargo-${{ hashFiles('**/Cargo.lock') }}
+          shared-key: jammy-release
 
       - name: Build release artifact
         env:

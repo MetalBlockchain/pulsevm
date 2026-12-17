@@ -68,6 +68,22 @@ use crate::{
         GetTransactionStatusResponse,
         IssueTxResponse,
         TransactionStatus,
+        leap_error::{
+            ACCOUNT_QUERY,
+            BLOCK_ID_TYPE,
+            CONTRACT_TABLE_QUERY,
+            EOSIO_ASSERT_MESSAGE,
+            EXPIRED_TX,
+            MISSING_AUTH,
+            PACKED_TRANSACTION_TYPE,
+            TRANSACTION_EXCEPTION,
+            TX_CPU_USAGE_EXCEEDED,
+            TX_DUPLICATE,
+            TX_EXP_TOO_FAR,
+            TX_NET_USAGE_EXCEEDED,
+            UNKNOWN_BLOCK,
+            UNSATISFIED_AUTHORIZATION,
+        },
     },
     chain::{
         GossipType,
@@ -177,6 +193,21 @@ pub trait Rpc {
     ) -> Result<Value, ErrorObjectOwned>;
 }
 
+/// Show the node-local CPU bill in `getAccount`'s `subjective_cpu_bill_limit`.
+/// The database layer builds that field without the controller's ledger, so it
+/// is always zero there; without this overlay a payer refused for a bill it
+/// cannot see has no way to find out why.
+fn overlay_subjective_cpu_bill(account_info: &mut Value, bill: u64) {
+    let bill = i64::try_from(bill).unwrap_or(i64::MAX);
+    if let Some(limit) = account_info
+        .get_mut("subjective_cpu_bill_limit")
+        .and_then(Value::as_object_mut)
+    {
+        limit.insert("used".to_owned(), Value::from(bill));
+        limit.insert("current_used".to_owned(), Value::from(bill));
+    }
+}
+
 #[derive(Clone)]
 pub struct RpcService {
     mempool: Arc<RwLock<Mempool>>,
@@ -185,6 +216,106 @@ pub struct RpcService {
     admission_metrics: Arc<AdmissionMetrics>,
     network_manager: Arc<RwLock<NetworkManager>>,
     transaction_statuses: Arc<StdRwLock<TransactionStatusStore>>,
+}
+
+/// Give a transaction-path failure the nodeos exception type clients branch
+/// on. The classification keys on the variant and, for the few admission
+/// rules that share `TransactionError`, on the message the rule raises (the
+/// service tests drive each one through real admission). Anything unclassified
+/// stays an untyped error rather than being reported as the client's fault.
+pub(crate) fn admission_error(error: ChainError) -> ErrorObjectOwned {
+    let typed = match &error {
+        ChainError::AuthorizationError(_) => Some(&UNSATISFIED_AUTHORIZATION),
+        ChainError::MissingAuthError(_) => Some(&MISSING_AUTH),
+        ChainError::SerializationError(_) => Some(&PACKED_TRANSACTION_TYPE),
+        ChainError::TransactionError(message) if message.starts_with("transaction expired") => {
+            Some(&EXPIRED_TX)
+        }
+        ChainError::TransactionError(message)
+            if message.starts_with("transaction has too long lifetime") =>
+        {
+            Some(&TX_EXP_TOO_FAR)
+        }
+        // A contract's own assertion is its own nodeos type: clients branch on
+        // 3050003 to tell "the contract refused" from "the node refused", and a
+        // blanket transaction_exception is not interchangeable (Paul,
+        // 2026-12-16).
+        ChainError::ApplyError(message) | ChainError::WasmRuntimeError(message)
+            if message.contains("eosio assert failed") =>
+        {
+            Some(&EOSIO_ASSERT_MESSAGE)
+        }
+        // The block's remaining budget, not the transaction's own limit: nodeos
+        // reports these as the resource-specific types.
+        ChainError::BlockResourceExhausted(message)
+            if message.contains("NET") || message.contains("space left in block") =>
+        {
+            Some(&TX_NET_USAGE_EXCEEDED)
+        }
+        ChainError::BlockResourceExhausted(message) if message.contains("CPU") => {
+            Some(&TX_CPU_USAGE_EXCEEDED)
+        }
+        ChainError::TransactionError(message) if message.contains("net usage is too high") => {
+            Some(&TX_NET_USAGE_EXCEEDED)
+        }
+        ChainError::TransactionError(message) if message.contains("CPU usage is too high") => {
+            Some(&TX_CPU_USAGE_EXCEEDED)
+        }
+        ChainError::TransactionError(_)
+        | ChainError::ApplyError(_)
+        | ChainError::WasmRuntimeError(_)
+        | ChainError::ActionValidationError(_)
+        | ChainError::DeadlineError(_)
+        | ChainError::BlockResourceExhausted(_) => Some(&TRANSACTION_EXCEPTION),
+        ChainError::DatabaseError(message) if message == "duplicate tx" => Some(&TX_DUPLICATE),
+        _ => None,
+    };
+    match typed {
+        Some(typed) => typed.rpc_error(error.to_string()),
+        None => error.into(),
+    }
+}
+
+/// A `get_table_rows` failure as nodeos reports it: a request that names a
+/// table, index or key the chain cannot serve is a `contract_table_query_exception`,
+/// anything else keeps the generic fault shape.
+fn table_query_error(error: ChainError) -> ErrorObjectOwned {
+    match error {
+        ChainError::TableQuery(message) => CONTRACT_TABLE_QUERY.rpc_error(message),
+        other => other.into(),
+    }
+}
+
+/// A lookup against an account that does not exist. nodeos answers these with a
+/// 400 account_query_exception; an untyped error is a 500 that wallets and
+/// exchanges read as a node fault.
+fn require_account(db: &pulsevm_core::Database, account: Name) -> Result<(), ErrorObjectOwned> {
+    if db.is_account(account.as_u64())? {
+        Ok(())
+    } else {
+        Err(ACCOUNT_QUERY.rpc_error(format!("Fail to retrieve account for {account}")))
+    }
+}
+
+/// nodeos's token queries look the table up in the contract's ABI before
+/// reading it (`get_table_type` in chain_plugin.cpp), so a contract that does
+/// not declare `table` (or has no ABI) is a contract_table_query_exception, not
+/// an empty answer that reads like "no balance".
+fn require_abi_table(
+    db: &pulsevm_core::Database,
+    code: Name,
+    table: &str,
+) -> Result<(), ErrorObjectOwned> {
+    let declared = db
+        .arena_account_abi_bytes(code.as_u64())
+        .filter(|bytes| !bytes.is_empty())
+        .and_then(|bytes| AbiDefinition::read(bytes.as_slice(), &mut 0).ok())
+        .is_some_and(|abi| abi.tables.iter().any(|t| t.name.to_string() == table));
+    if declared {
+        Ok(())
+    } else {
+        Err(CONTRACT_TABLE_QUERY.rpc_error(format!("Table {table} is not specified in the ABI")))
+    }
 }
 
 const MAX_TRACKED_TRANSACTION_STATUSES: usize = 10_000;
@@ -221,24 +352,81 @@ mod transaction_status_store_tests {
 struct TransactionStatusStore {
     order: VecDeque<Id>,
     entries: HashMap<Id, GetTransactionStatusResponse>,
+    // Header expiration of each transaction still recorded as `Admitted`. The
+    // pool forgets a transaction it drops, so this is what lets a later lookup
+    // say "expired" rather than "never seen". It is the header's expiration and
+    // not the pool's shorter TTL, because block validation only checks the
+    // former: another producer may still include what this pool let go.
+    admitted_expiry: HashMap<Id, TimePoint>,
+    // Timestamp of the last block this node accepted. Updated under the same
+    // lock as that block's inclusions, so a lookup never sees the head move
+    // past an expiration without also seeing what the block included.
+    accepted_head_time: Option<TimePoint>,
 }
 
 impl TransactionStatusStore {
+    /// Whether `id` is already recorded as included in a block.
+    fn is_included(&self, id: &Id) -> bool {
+        self.entries
+            .get(id)
+            .is_some_and(|status| status.status == TransactionStatus::Included)
+    }
+
     fn insert(&mut self, status: GetTransactionStatusResponse) {
         let id = status.tx_id.clone();
+        // A transaction that made it into a block stays included. A second
+        // copy of it (a resubmission that was admitted before the first was
+        // accepted) fails later as a duplicate, and recording that failure
+        // told the sender their transaction had not executed when it had. A
+        // new inclusion still replaces an old one, as when a reorg moves it.
+        if status.status != TransactionStatus::Included && self.is_included(&id) {
+            return;
+        }
         if !self.entries.contains_key(&id) {
             self.order.push_back(id.clone());
         }
+        self.admitted_expiry.remove(&id);
         self.entries.insert(id, status);
         self.evict_oldest();
     }
 
-    fn admit(&mut self, tx_id: Id) {
-        let should_refresh = self
-            .entries
-            .get(&tx_id)
-            .is_none_or(|status| status.status != TransactionStatus::Admitted);
+    /// Record a local execution failure as advisory detail on an admitted
+    /// transaction. The reported status stays `admitted`: this node will keep
+    /// the transaction pooled until it is included or expires.
+    fn note_execution_failure(&mut self, id: &Id, error: String) {
+        if let Some(entry) = self.entries.get_mut(id) {
+            if entry.status == TransactionStatus::Admitted {
+                entry.last_error = Some(bounded_transaction_error(error));
+            }
+        }
+    }
+
+    /// Apply a peer's execution-failure hint only as advisory detail on
+    /// transactions this node already admitted. It never changes a status and
+    /// is never relayed: an unauthenticated peer must not be able to decide
+    /// what an exchange sees.
+    fn note_peer_execution_failures(&mut self, ids: impl Iterator<Item = Id>) {
+        for id in ids {
+            let Some(entry) = self.entries.get_mut(&id) else {
+                continue;
+            };
+            if entry.status == TransactionStatus::Admitted && entry.last_error.is_none() {
+                entry.last_error = Some("a peer reported that transaction execution failed".into());
+            }
+        }
+    }
+
+    fn admit(&mut self, tx_id: Id, expiration: TimePoint) {
+        // An included transaction stays included: a late duplicate must not
+        // rewrite history. Failed and expired ones may be resubmitted.
+        let should_refresh = self.entries.get(&tx_id).is_none_or(|status| {
+            !matches!(
+                status.status,
+                TransactionStatus::Admitted | TransactionStatus::Included
+            )
+        });
         if should_refresh {
+            self.admitted_expiry.insert(tx_id.clone(), expiration);
             self.order.retain(|id| id != &tx_id);
             self.order.push_back(tx_id.clone());
             self.entries.insert(
@@ -247,7 +435,7 @@ impl TransactionStatusStore {
                     tx_id,
                     status: TransactionStatus::Admitted,
                     block_num: None,
-                    error: None,
+                    last_error: None,
                 },
             );
         }
@@ -260,7 +448,85 @@ impl TransactionStatusStore {
                 break;
             };
             self.entries.remove(&oldest);
+            self.admitted_expiry.remove(&oldest);
         }
+    }
+
+    /// Record the inclusions of a block this node accepted, then move the
+    /// accepted head to its timestamp. Both happen under one lock.
+    fn note_accepted_block(
+        &mut self,
+        block_num: u32,
+        included: impl Iterator<Item = Id>,
+        timestamp: TimePoint,
+    ) {
+        for tx_id in included {
+            self.insert(GetTransactionStatusResponse {
+                tx_id,
+                status: TransactionStatus::Included,
+                block_num: Some(block_num),
+                last_error: None,
+            });
+        }
+        if self.accepted_head_time.is_none_or(|head| head < timestamp) {
+            self.accepted_head_time = Some(timestamp);
+        }
+    }
+
+    /// A state sync jumped the node to `block_num` without accepting the
+    /// blocks in between, so their inclusions were never recorded. An
+    /// `Admitted` entry may have been included in one of them; keeping it
+    /// would let the next accepted block past its expiration report `expired`
+    /// for a transaction that executed, and a client that re-signs on
+    /// `expired` pays twice. So those entries are forgotten and read `unknown`
+    /// (or `admitted` while still pooled), which claims nothing. Any advisory
+    /// `last_error` on an admitted entry goes with it because the state
+    /// against which it was observed did not survive the sync. `Included` and
+    /// `Expired` entries remain valid decisions from blocks this node accepted.
+    /// The synced block itself is recorded as accepted.
+    fn note_state_synced(
+        &mut self,
+        block_num: u32,
+        included: impl Iterator<Item = Id>,
+        timestamp: TimePoint,
+    ) {
+        let entries = &mut self.entries;
+        entries.retain(|_, status| status.status != TransactionStatus::Admitted);
+        self.order.retain(|id| entries.contains_key(id));
+        self.admitted_expiry.clear();
+        self.note_accepted_block(block_num, included, timestamp);
+    }
+
+    /// Record and return `Expired` once `tx_id`, still `Admitted`, can no
+    /// longer be included by any block. Validation accepts a transaction in a
+    /// block stamped T only while its expiration E >= T, and every block after
+    /// the accepted head is stamped later than the head. So once the accepted
+    /// head has reached E without including it, nothing ever can. Reporting
+    /// earlier, by wall clock, is what let a slow block stamped before E turn
+    /// an `expired` into `included`, and a client that re-signs on `expired`
+    /// pays twice. Only an `Admitted` entry is ever rewritten.
+    fn expire_if_window_closed(&mut self, tx_id: &Id) -> Option<GetTransactionStatusResponse> {
+        let head = self.accepted_head_time?;
+        let still_admitted = self
+            .entries
+            .get(tx_id)
+            .is_some_and(|status| status.status == TransactionStatus::Admitted);
+        let expiration = *self.admitted_expiry.get(tx_id)?;
+        if !still_admitted || head < expiration {
+            return None;
+        }
+        let last_error = self
+            .entries
+            .get(tx_id)
+            .and_then(|entry| entry.last_error.clone());
+        let expired = GetTransactionStatusResponse {
+            tx_id: tx_id.clone(),
+            status: TransactionStatus::Expired,
+            block_num: None,
+            last_error,
+        };
+        self.insert(expired.clone());
+        Some(expired)
     }
 }
 
@@ -339,31 +605,53 @@ impl RpcService {
         self.admission_metrics.snapshot()
     }
 
-    fn remember_transaction_status(&self, status: GetTransactionStatusResponse) {
+    fn remember_transaction_failure(&self, tx_id: Id, error: String) {
         self.transaction_statuses
             .write()
             .expect("transaction status lock poisoned")
-            .insert(status);
+            .note_execution_failure(&tx_id, error);
+    }
+
+    /// Apply peer-reported execution-failure hints as advisory detail only.
+    /// They never change a reported status and are not relayed.
+    pub fn note_peer_transaction_failures(&self, ids: &[Id]) {
+        self.transaction_statuses
+            .write()
+            .expect("transaction status lock poisoned")
+            .note_peer_execution_failures(ids.iter().cloned());
     }
 
     /// Record transactions from a block accepted by this node. Status is
     /// deliberately best-effort and local; the accepted block remains the
     /// authoritative source of inclusion.
     pub fn note_accepted_block(&self, block: &SignedBlock) {
-        let block_num = block.block_num();
-        let mut statuses = self
-            .transaction_statuses
+        self.transaction_statuses
             .write()
-            .expect("transaction status lock poisoned");
-        for receipt in &block.transactions {
-            let tx_id = receipt.transaction_id().clone();
-            statuses.insert(GetTransactionStatusResponse {
-                tx_id,
-                status: TransactionStatus::Included,
-                block_num: Some(block_num),
-                error: None,
-            });
-        }
+            .expect("transaction status lock poisoned")
+            .note_accepted_block(
+                block.block_num(),
+                block
+                    .transactions
+                    .iter()
+                    .map(|receipt| receipt.transaction_id().clone()),
+                block.timestamp().to_time_point(),
+            );
+    }
+
+    /// Call once a state sync has installed `block` as the new head. See
+    /// `TransactionStatusStore::note_state_synced`.
+    pub fn note_state_synced(&self, block: &SignedBlock) {
+        self.transaction_statuses
+            .write()
+            .expect("transaction status lock poisoned")
+            .note_state_synced(
+                block.block_num(),
+                block
+                    .transactions
+                    .iter()
+                    .map(|receipt| receipt.transaction_id().clone()),
+                block.timestamp().to_time_point(),
+            );
     }
 
     pub async fn handle_api_request(
@@ -379,6 +667,45 @@ impl RpcService {
         // serde_json::from_str::<Response<u64>>(&resp).unwrap().try_into().unwrap();
 
         Ok(resp.get().to_owned())
+    }
+
+    /// Status lookup. `expired` is decided by the accepted chain, never by
+    /// this node's clock (see `TransactionStatusStore::expire_if_window_closed`).
+    async fn transaction_status(
+        &self,
+        tx_id: Id,
+    ) -> Result<GetTransactionStatusResponse, ErrorObjectOwned> {
+        let admitted = GetTransactionStatusResponse {
+            tx_id: tx_id.clone(),
+            status: TransactionStatus::Admitted,
+            block_num: None,
+            last_error: None,
+        };
+        {
+            let mut statuses = self
+                .transaction_statuses
+                .write()
+                .expect("transaction status lock poisoned");
+            if let Some(expired) = statuses.expire_if_window_closed(&tx_id) {
+                return Ok(expired);
+            }
+            if let Some(status) = statuses.entries.get(&tx_id) {
+                // An admitted transaction this pool has already let go of is
+                // still undecided until the window closes: a block stamped
+                // before its expiration, from any producer, may yet carry it.
+                return Ok(status.clone());
+            }
+        }
+        // Not tracked (aged out of the bounded cache) but still pooled.
+        if self.mempool.read().await.contains(&tx_id) {
+            return Ok(admitted);
+        }
+        Ok(GetTransactionStatusResponse {
+            tx_id,
+            status: TransactionStatus::Unknown,
+            block_num: None,
+            last_error: None,
+        })
     }
 
     pub async fn get_transaction_status_compat(
@@ -430,6 +757,15 @@ impl RpcService {
             }
         }
 
+        // Snapshot the pooled transactions so the speculative preflight can
+        // replay them ahead of this one. A transaction that depends on one
+        // already admitted then sees the state it will actually execute
+        // against, as nodeos does with its pending block.
+        let pending_pool: Vec<PackedTransaction> = {
+            let mempool = self.mempool.read().await;
+            mempool.transactions().cloned().collect()
+        };
+
         // Preflight is synchronous, performs database reads and signature
         // recovery, and has no await points. Run it on the blocking pool rather
         // than holding an async read lock on a runtime worker. It does not
@@ -447,7 +783,7 @@ impl RpcService {
             match admission_state {
                 Some(state) => {
                     metrics.state_preflights.fetch_add(1, Ordering::Relaxed);
-                    state.validate_transaction(&trx_for_exec, &pending_block_timestamp)
+                    state.validate_transaction(&trx_for_exec, &pending_block_timestamp)?;
                 }
                 // Tests and callers that construct RpcService before controller
                 // initialization retain the safe, serialized fallback until the
@@ -457,7 +793,7 @@ impl RpcService {
                         .fallback_controller_preflights
                         .fetch_add(1, Ordering::Relaxed);
                     let lock_started = Instant::now();
-                    let controller = controller.blocking_read();
+                    let controller_guard = controller.blocking_read();
                     let waited = lock_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                     metrics
                         .controller_lock_wait_nanos
@@ -465,9 +801,26 @@ impl RpcService {
                     metrics
                         .max_controller_lock_wait_nanos
                         .fetch_max(waited, Ordering::Relaxed);
-                    controller
-                        .validate_transaction_for_mempool(&trx_for_exec, &pending_block_timestamp)
+                    controller_guard.validate_transaction_for_mempool(
+                        &trx_for_exec,
+                        &pending_block_timestamp,
+                    )?;
                 }
+            }
+            // Like nodeos, execute the transaction speculatively against this
+            // node's current state before admitting it. A failure is refused to
+            // the sender now rather than turning into a non-final status later.
+            // A transaction that is valid but does not fit the pending block is
+            // admitted: it belongs in a later block.
+            let mut controller = controller.blocking_write();
+            match controller.preflight_transaction_for_mempool(
+                &trx_for_exec,
+                &pending_block_timestamp,
+                &pending_pool,
+            ) {
+                Ok(()) => Ok(()),
+                Err(error) if error.is_block_resource_exhausted() => Ok(()),
+                Err(error) => Err(error),
             }
         })
         .await
@@ -492,6 +845,7 @@ impl RpcService {
         // A full pool is an error to the sender, not a silent "accepted":
         // `issueTx` used to answer it with a tx id it would never build.
         let tx_id = packed_trx.id().clone();
+        let expiration: TimePoint = packed_trx.get_transaction().header.expiration().into();
         let newly_added = mempool.try_add_transaction(packed_trx).map_err(|e| {
             ChainError::TransactionError(format!("mempool refused transaction: {e}"))
         })?;
@@ -499,7 +853,7 @@ impl RpcService {
             self.transaction_statuses
                 .write()
                 .expect("transaction status lock poisoned")
-                .admit(tx_id);
+                .admit(tx_id, expiration);
         }
         Ok(newly_added)
     }
@@ -509,26 +863,36 @@ impl RpcService {
     /// exclusive, but the live pool is available again before that execution
     /// starts.
     pub async fn build_block(&self) -> Result<SignedBlock, ChainError> {
-        let mut batch = {
+        let batch = {
             let mut mempool = self.mempool.write().await;
             mempool.take_all()
         };
-        let result = {
+        // The guard restores the batch on every exit path, including a future
+        // cancelled while the controller lock is awaited.
+        let mut guard = BatchGuard::new(self.mempool.clone(), batch);
+        // The pool is detached first, as ever, so ingress stays live whatever the
+        // controller is busy with. The slot is then waited for with the batch in
+        // hand and the controller write lock not yet taken: the wait is up to six
+        // slots (3 seconds), and the controller must not be held for it. The batch goes back
+        // on every path, including a build that is refused for being too early.
+        let result = async {
+            self.wait_for_block_slot().await?;
             let mut controller = self.controller.write().await;
+            // Empty unless built with the test-only `ci-fault-hooks` feature (fleet-faults D25).
+            super::fault_hooks::build_delay();
             controller
-                .build_block_with_outcomes(batch.transactions_mut())
+                .build_block_with_outcomes(guard.batch_mut())
                 .await
-        };
-        self.mempool.write().await.finish_batch(batch);
+        }
+        .await;
+        self.restore_batch(guard.take()).await;
         match result {
             Ok(outcome) => {
+                // Failures are advisory detail on the still-admitted
+                // transaction. The builder keeps the transaction pooled, so its
+                // status stays `admitted` until inclusion or expiry.
                 for failure in outcome.failed_transactions {
-                    self.remember_transaction_status(GetTransactionStatusResponse {
-                        tx_id: failure.id,
-                        status: TransactionStatus::ExecutionFailed,
-                        block_num: None,
-                        error: Some(bounded_transaction_error(failure.error)),
-                    });
+                    self.remember_transaction_failure(failure.id, failure.error);
                 }
                 Ok(outcome.block)
             }
@@ -536,22 +900,114 @@ impl RpcService {
         }
     }
 
+    /// Hold off building until the clock reaches the next block's slot.
+    ///
+    /// Blocks asked for faster than one per slot would each be stamped a slot
+    /// further ahead of the clock (a block takes the later of the clock and one
+    /// slot past its parent), and verifiers refuse blocks too far ahead of theirs,
+    /// which split a loaded network. A near slot is waited for, up to three seconds
+    /// (six slots): that also absorbs a clock that runs a second or two behind the
+    /// node that built the parent, well inside the twenty slots verifiers allow. A slot already
+    /// further ahead than that means the chain has drifted; it is answered with an
+    /// error rather than a long sleep, and the block timer asks again every
+    /// half second while there are transactions, so the clock catches up.
+    async fn wait_for_block_slot(&self) -> Result<(), ChainError> {
+        const MAX_WAIT_SLOTS: u32 = 6;
+        let next_slot = self.controller.read().await.next_block_slot()?;
+        let now = pulsevm_core::time::TimePoint::now()
+            .time_since_epoch()
+            .count();
+        match pulsevm_core::controller::pace_block_build(next_slot, now, MAX_WAIT_SLOTS) {
+            pulsevm_core::controller::SlotPacing::Ready => Ok(()),
+            pulsevm_core::controller::SlotPacing::Wait(wait) => {
+                tokio::time::sleep(wait).await;
+                Ok(())
+            }
+            pulsevm_core::controller::SlotPacing::TooFarAhead { slots_ahead } => {
+                Err(ChainError::BlockError(format!(
+                    "not building yet: the next block's slot is {slots_ahead} slots ahead of this node's clock; waiting for the clock instead of stamping blocks further into the future"
+                )))
+            }
+        }
+    }
+
     /// Verify a candidate using the same detached-batch policy as production.
     /// Transactions that arrived while verification ran remain in the live pool;
     /// deferred older entries are restored when the batch finishes.
     pub async fn verify_block(&self, block: &SignedBlock) -> Result<(), ChainError> {
-        let mut batch = {
+        let batch = {
             let mut mempool = self.mempool.write().await;
             mempool.take_all()
         };
+        let mut guard = BatchGuard::new(self.mempool.clone(), batch);
         let result = {
             let mut controller = self.controller.write().await;
-            controller
-                .verify_block(block, batch.transactions_mut())
-                .await
+            controller.verify_block(block, guard.batch_mut()).await
         };
-        self.mempool.write().await.finish_batch(batch);
+        self.restore_batch(guard.take()).await;
         result
+    }
+
+    /// Put a detached batch back into the live pool.
+    async fn restore_batch(&self, batch: pulsevm_core::mempool::MempoolBatch) {
+        self.mempool.write().await.finish_batch(batch);
+    }
+}
+
+/// Restores a detached mempool batch when dropped.
+///
+/// A build or verify future can be cancelled at any await point. The batch owns
+/// the transactions and the live pool holds their reservations, so dropping it
+/// instead of finishing it leaks those reservations and leaves the transactions
+/// outside the pool: `has_transactions()` then reads false, the block timer
+/// stops waking the builder, and the pool never drains again. That is what
+/// happened after a sustained overload (Paul, 2026-12-16: 4,478 admitted
+/// transactions sat until expiry while the chain made only empty heartbeat
+/// blocks). The guard makes every exit path — including cancellation — restore
+/// the batch exactly once.
+struct BatchGuard {
+    mempool: Arc<RwLock<Mempool>>,
+    batch: Option<pulsevm_core::mempool::MempoolBatch>,
+}
+
+impl BatchGuard {
+    fn new(mempool: Arc<RwLock<Mempool>>, batch: pulsevm_core::mempool::MempoolBatch) -> Self {
+        Self {
+            mempool,
+            batch: Some(batch),
+        }
+    }
+
+    /// Take the batch back for the normal, non-cancelled path.
+    fn take(&mut self) -> pulsevm_core::mempool::MempoolBatch {
+        self.batch
+            .take()
+            .expect("a batch guard is finished exactly once")
+    }
+
+    /// The detached transactions, for the controller to execute.
+    fn batch_mut(&mut self) -> &mut Mempool {
+        self.batch
+            .as_mut()
+            .expect("a batch guard holds its batch until it is taken")
+            .transactions_mut()
+    }
+}
+
+impl Drop for BatchGuard {
+    fn drop(&mut self) {
+        let Some(batch) = self.batch.take() else {
+            return;
+        };
+        let mempool = self.mempool.clone();
+        // Cancelled mid-build: put the transactions back so the pool keeps
+        // draining. Outside a runtime there is nothing to schedule the restore
+        // on, and the batch is dropped with the guard.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                mempool.write().await.finish_batch(batch);
+            });
+        }
     }
 }
 
@@ -561,50 +1017,17 @@ impl RpcServer for RpcService {
         &self,
         tx_id: Id,
     ) -> Result<GetTransactionStatusResponse, ErrorObjectOwned> {
-        let status = self
-            .transaction_statuses
-            .read()
-            .expect("transaction status lock poisoned")
-            .entries
-            .get(&tx_id)
-            .cloned();
-        if let Some(status) = status {
-            if status.status != TransactionStatus::Admitted {
-                return Ok(status);
-            }
-        }
-        if self.mempool.read().await.contains(&tx_id) {
-            return Ok(GetTransactionStatusResponse {
-                tx_id,
-                status: TransactionStatus::Admitted,
-                block_num: None,
-                error: None,
-            });
-        }
-        Ok(GetTransactionStatusResponse {
-            tx_id,
-            status: TransactionStatus::Unknown,
-            block_num: None,
-            error: None,
-        })
+        self.transaction_status(tx_id).await
     }
 
     async fn get_abi(&self, account_name: Name) -> Result<AbiDefinition, ErrorObjectOwned> {
-        let controller = self.controller.read().await;
-        let db = controller.database();
-        let abi_bytes = db
-            .arena_account_abi_bytes(account_name.as_u64())
-            .ok_or_else(|| {
-                ErrorObjectOwned::owned(
-                    404,
-                    "account_error",
-                    Some(format!("account {} not found", account_name)),
-                )
-            })?;
-        let abi = AbiDefinition::read(abi_bytes.as_slice(), &mut 0).map_err(|e| {
-            ErrorObjectOwned::owned(400, "abi_error", Some(format!("failed to read ABI: {}", e)))
-        })?;
-        Ok(abi)
+        self.get_abi_if_set(account_name).await?.ok_or_else(|| {
+            ErrorObjectOwned::owned(
+                400,
+                "abi_error",
+                Some(format!("account {account_name} has no ABI")),
+            )
+        })
     }
 
     async fn get_account(
@@ -614,8 +1037,14 @@ impl RpcServer for RpcService {
     ) -> Result<Value, ErrorObjectOwned> {
         let controller = self.controller.read().await;
         let db = controller.database();
+        if !db.is_account(name.as_u64())? {
+            return Err(ACCOUNT_QUERY.rpc_error(format!(
+                "unable to retrieve account info: account {name} does not exist"
+            )));
+        }
         let head_block_time = controller.last_accepted_block().timestamp().to_time_point();
         let head_block_num = controller.last_accepted_block().block_num();
+        let subjective_cpu_bill = controller.subjective_cpu_bill(&name)?;
 
         match expected_core_symbol {
             Some(symbol) => {
@@ -625,10 +1054,11 @@ impl RpcServer for RpcService {
                     head_block_num,
                     &head_block_time,
                 )?;
-                let account_info: Value =
+                let mut account_info: Value =
                     serde_json::from_str(&account_info_json).map_err(|e| {
                         ErrorObjectOwned::owned(500, "serialization_error", Some(format!("{}", e)))
                     })?;
+                overlay_subjective_cpu_bill(&mut account_info, subjective_cpu_bill);
                 Ok(account_info)
             }
             None => {
@@ -637,10 +1067,11 @@ impl RpcServer for RpcService {
                     head_block_num,
                     &head_block_time,
                 )?;
-                let account_info: Value =
+                let mut account_info: Value =
                     serde_json::from_str(&account_info_json).map_err(|e| {
                         ErrorObjectOwned::owned(500, "serialization_error", Some(format!("{}", e)))
                     })?;
+                overlay_subjective_cpu_bill(&mut account_info, subjective_cpu_bill);
                 Ok(account_info)
             }
         }
@@ -656,9 +1087,8 @@ impl RpcServer for RpcService {
     ) -> Result<GetCodeHashResponse, ErrorObjectOwned> {
         let controller = self.controller.read().await;
         let db = controller.database();
-        let (code_hash, _vm_type, _vm_version) = db
-            .account_code_hash_vm(account_name.as_u64())
-            .map_err(|e| ErrorObjectOwned::owned(404, "account_error", Some(format!("{}", e))))?;
+        require_account(&db, account_name)?;
+        let (code_hash, _vm_type, _vm_version) = db.account_code_hash_vm(account_name.as_u64())?;
         Ok(GetCodeHashResponse {
             account_name,
             code_hash: Id::new(code_hash),
@@ -673,6 +1103,8 @@ impl RpcServer for RpcService {
     ) -> Result<Value, ErrorObjectOwned> {
         let controller = self.controller.read().await;
         let db = controller.database();
+        require_account(&db, code)?;
+        require_abi_table(&db, code, "accounts")?;
         let response = match symbol {
             Some(s) => {
                 let balance_str = db
@@ -708,6 +1140,8 @@ impl RpcServer for RpcService {
     ) -> Result<Value, ErrorObjectOwned> {
         let controller = self.controller.read().await;
         let database = controller.database();
+        require_account(&database, code)?;
+        require_abi_table(&database, code, "stat")?;
         let response = database.get_currency_stats(code.as_u64(), symbol.as_str())?;
         let stats: Value = serde_json::from_str(&response).map_err(|e| {
             ErrorObjectOwned::owned(500, "serialization_error", Some(format!("{}", e)))
@@ -737,6 +1171,9 @@ impl RpcServer for RpcService {
             server_time: TimePoint::now().into(),
             chain_id: controller.chain_id().clone(),
             platform_chain_id: controller.platform_chain_id().clone(),
+            state_summary_interval: controller.state_summary_interval(),
+            state_sync_enabled: controller.state_sync_enabled(),
+            block_production_enabled: controller.block_production_enabled(),
             head_block_num: head_block.block_num(),
             last_irreversible_block_num: head_block.block_num(),
             last_irreversible_block_id: head_block_id,
@@ -747,15 +1184,16 @@ impl RpcServer for RpcService {
             virtual_block_net_limit: db.get_virtual_block_net_limit()?,
             block_cpu_limit: db.get_block_cpu_limit()?,
             block_net_limit: db.get_block_net_limit()?,
-            server_version_string: "v5.0.3".to_owned(),
+            server_version_string: format!("v5.0.3-{}", env!("PULSEVM_BUILD_ID")),
             fork_db_head_block_id: head_block_id,
             fork_db_head_block_num: head_block.block_num(),
             server_full_version_string: "v5.0.3-d133c6413ce8ce2e96096a0513ec25b4a8dbe837"
                 .to_owned(), // Mimic EOS here
             total_cpu_weight: db.get_total_cpu_weight()?,
             total_net_weight: db.get_total_net_weight()?,
-            earliest_available_block_num: 1,
+            earliest_available_block_num: controller.earliest_available_block_num(),
             last_irreversible_block_time: head_block.timestamp().clone(),
+            pulsevm_build: crate::api::BuildInfo::current(),
         })
     }
 
@@ -771,17 +1209,15 @@ impl RpcServer for RpcService {
     async fn get_raw_abi(&self, account_name: Name) -> Result<GetRawABIResponse, ErrorObjectOwned> {
         let controller = self.controller.read().await;
         let db = controller.database();
+        require_account(&db, account_name)?;
         let abi_bytes = db
             .arena_account_abi_bytes(account_name.as_u64())
             .unwrap_or_default();
-        let (code_hash, _vm_type, _vm_version) = db
-            .account_code_hash_vm(account_name.as_u64())
-            .map_err(|e| ErrorObjectOwned::owned(404, "account_error", Some(format!("{}", e))))?;
+        let (code_hash, _vm_type, _vm_version) = db.account_code_hash_vm(account_name.as_u64())?;
 
-        let mut abi_hash = Digest::default();
-        if !abi_bytes.is_empty() {
-            abi_hash = Digest::hash(abi_bytes.as_slice());
-        }
+        // An account with no ABI hashes the empty string, as nodeos reports it,
+        // so clients that cache ABIs by hash see one stable "no ABI" value.
+        let abi_hash = Digest::hash(abi_bytes.as_slice());
 
         Ok(GetRawABIResponse {
             account_name,
@@ -795,42 +1231,44 @@ impl RpcServer for RpcService {
         &self,
         block_num_or_id: String,
     ) -> Result<SignedBlock, ErrorObjectOwned> {
+        // The same three outcomes, in the same order, as nodeos's get_raw_block:
+        // a length outside 1..=64 or a non-hex string is block_id_type_exception;
+        // anything that parses but names no block here is unknown_block_exception.
+        if block_num_or_id.is_empty() || block_num_or_id.len() > 64 {
+            return Err(BLOCK_ID_TYPE.rpc_error(
+                "Invalid Block number or ID, must be greater than 0 and less than 65 characters",
+            ));
+        }
+        let not_found =
+            || UNKNOWN_BLOCK.rpc_error(format!("Could not find block: {block_num_or_id}"));
         let controller = self.controller.clone();
         let controller = controller.read().await;
 
-        if let Ok(n) = block_num_or_id.parse::<u32>() {
-            let block = controller.get_block_by_height(n)?;
-
-            match block {
-                Some(b) => return Ok(b),
-                None => {
-                    return Err(ErrorObjectOwned::owned(
-                        404,
-                        "block_not_found",
-                        Some(format!("block {} not found", n)),
-                    ));
-                }
-            }
-        } else if let Ok(id) = Id::from_str(block_num_or_id.as_str()) {
-            let block = controller.get_block(id)?;
-
-            match block {
-                Some(b) => return Ok(b),
-                None => {
-                    return Err(ErrorObjectOwned::owned(
-                        404,
-                        "block_not_found",
-                        Some(format!("block {} not found", id)),
-                    ));
-                }
-            }
+        if let Ok(n) = block_num_or_id.parse::<u64>() {
+            // nodeos narrows a number past u32 into a block number; no block of
+            // this chain has one, so it is simply not found.
+            let Ok(n) = u32::try_from(n) else {
+                return Err(not_found());
+            };
+            return controller.get_block_by_height(n)?.ok_or_else(not_found);
         }
-
-        return Err(ErrorObjectOwned::owned(
-            400,
-            "invalid_block_identifier",
-            Some("block number or ID is invalid".to_string()),
-        ));
+        // fc's to_uint64 wraps a negative number (eosjs can send -1) to a huge
+        // block number, so nodeos reports it not found rather than malformed.
+        if block_num_or_id
+            .strip_prefix('-')
+            .is_some_and(|n| n.parse::<u64>().is_ok())
+        {
+            return Err(not_found());
+        }
+        if !block_num_or_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(BLOCK_ID_TYPE.rpc_error(format!("Invalid block ID: {block_num_or_id}")));
+        }
+        // fc zero-pads hex shorter than an id and looks that up; a padded value
+        // is not the id of a real block, so a short one is not found.
+        match Id::from_str(block_num_or_id.as_str()) {
+            Ok(id) => controller.get_block(id)?.ok_or_else(not_found),
+            Err(_) => Err(not_found()),
+        }
     }
 
     async fn issue_tx(
@@ -845,21 +1283,9 @@ impl RpcServer for RpcService {
             compression,
             packed_context_free_data,
             packed_trx,
-        )?;
-
-        // Validate and admit; only gossip a transaction we hadn't already seen.
-        let newly_added = self.admit_transaction(packed_trx.clone()).await?;
-        if newly_added {
-            let nm = self.network_manager.read().await;
-            let gossipable_msg = Gossipable::new(GossipType::Transaction, packed_trx.clone())?;
-            nm.gossip(gossipable_msg).await?;
-        }
-
-        // Return a simple response
-        Ok(IssueTxResponse {
-            tx_id: packed_trx.id().clone(),
-            status: TransactionStatus::Admitted,
-        })
+        )
+        .map_err(admission_error)?;
+        self.issue_packed(packed_trx).await
     }
 
     async fn get_required_keys(
@@ -875,7 +1301,8 @@ impl RpcServer for RpcService {
             &trx,
             &candidate_keys,
             seconds(trx.header.delay_sec.into()),
-        )?;
+        )
+        .map_err(admission_error)?;
 
         Ok(required_keys)
     }
@@ -925,21 +1352,24 @@ impl RpcServer for RpcService {
     ) -> Result<Value, ErrorObjectOwned> {
         let controller = self.controller.read().await;
         let db = controller.database();
-        let response = db.get_table_rows(
-            json.unwrap_or(false),
-            code.as_u64(),
-            &scope,
-            table.as_u64(),
-            &table_key.unwrap_or_default(),
-            &lower_bound.unwrap_or_default().0,
-            &upper_bound.unwrap_or_default().0,
-            limit.unwrap_or(I32Flex(10)).0 as u32,
-            &key_type,
-            &index_position.map_or_else(|| "1".to_string(), |position| position.0),
-            &encode_type.unwrap_or_else(|| "dec".to_string()),
-            reverse.unwrap_or(false),
-            show_payer.unwrap_or(false),
-        )?;
+        require_account(&db, code)?;
+        let response = db
+            .get_table_rows(
+                json.unwrap_or(false),
+                code.as_u64(),
+                &scope,
+                table.as_u64(),
+                &table_key.unwrap_or_default(),
+                &lower_bound.unwrap_or_default().0,
+                &upper_bound.unwrap_or_default().0,
+                limit.unwrap_or(I32Flex(10)).0 as u32,
+                &key_type,
+                &index_position.map_or_else(|| "1".to_string(), |position| position.0),
+                &encode_type.unwrap_or_else(|| "dec".to_string()),
+                reverse.unwrap_or(false),
+                show_payer.unwrap_or(false),
+            )
+            .map_err(table_query_error)?;
 
         let rows: Value = serde_json::from_str(&response).map_err(|e| {
             ErrorObjectOwned::owned(500, "serialization_error", Some(format!("{}", e)))
@@ -949,8 +1379,210 @@ impl RpcServer for RpcService {
     }
 }
 
+impl RpcService {
+    /// Validate and admit an already-packed transaction; only gossip one we had
+    /// not seen before.
+    async fn issue_packed(
+        &self,
+        packed_trx: PackedTransaction,
+    ) -> Result<IssueTxResponse, ErrorObjectOwned> {
+        let newly_added = self
+            .admit_transaction(packed_trx.clone())
+            .await
+            .map_err(admission_error)?;
+        if !newly_added {
+            // The transaction is already in this node's pool (or in flight in a
+            // detached batch). nodeos answers a duplicate whose first copy is
+            // still pooled with 409 tx_duplicate, not 200 (Paul, 2026-12-16).
+            return Err(
+                TX_DUPLICATE.rpc_error(format!("duplicate transaction {}", packed_trx.id()))
+            );
+        }
+        // The transaction is in this node's pool, so the push has succeeded
+        // whatever happens to the relay. Answering 500 here told the sender
+        // their transaction had failed when it was admitted and would be
+        // built (Paul, 2026-12-16). A failed relay only costs propagation:
+        // the sender can re-push, and gossip from any other node still
+        // reaches the producers.
+        match Gossipable::new(GossipType::Transaction, packed_trx.clone()) {
+            Ok(gossipable_msg) => {
+                if let Err(error) =
+                    NetworkManager::gossip(&self.network_manager, gossipable_msg).await
+                {
+                    spdlog::warn!(
+                        "transaction {} was admitted but could not be relayed: {error}",
+                        packed_trx.id()
+                    );
+                }
+            }
+            Err(error) => spdlog::warn!(
+                "transaction {} was admitted but could not be encoded for relay: {error}",
+                packed_trx.id()
+            ),
+        }
+
+        Ok(IssueTxResponse {
+            tx_id: packed_trx.id().clone(),
+            status: TransactionStatus::Admitted,
+        })
+    }
+}
+
 // Public wrapper methods for nodeos compatibility layer
 impl RpcService {
+    /// Pack the pieces of a pushed transaction without admitting it. The
+    /// transaction routes that can answer with a failure trace need the id of a
+    /// transaction admission is about to reject.
+    pub fn pack_tx_compat(
+        signatures: Vec<Signature>,
+        compression: TransactionCompression,
+        packed_context_free_data: Bytes,
+        packed_trx: Bytes,
+    ) -> Result<PackedTransaction, ErrorObjectOwned> {
+        PackedTransaction::new(
+            signatures,
+            compression,
+            packed_context_free_data,
+            packed_trx,
+        )
+        .map_err(admission_error)
+    }
+
+    pub async fn issue_packed_tx_compat(
+        &self,
+        packed_trx: PackedTransaction,
+    ) -> Result<crate::api::IssueTxResponse, ErrorObjectOwned> {
+        self.issue_packed(packed_trx).await
+    }
+
+    /// The active schedule as `(version, [(producer, block signing key)])`.
+    pub async fn get_producer_schedule_compat(&self) -> (u32, Vec<(Name, String)>) {
+        let controller = self.controller.read().await;
+        let schedule = controller.active_producer_schedule();
+        (
+            schedule.version,
+            schedule
+                .producers
+                .iter()
+                .map(|p| (p.producer_name, p.block_signing_key.to_string()))
+                .collect(),
+        )
+    }
+
+    /// Protocol upgrades this chain has activated, oldest first, as
+    /// `(digest, activation block)`.
+    pub async fn get_activated_protocol_features_compat(
+        &self,
+    ) -> Result<Vec<([u8; 32], u32)>, ErrorObjectOwned> {
+        let controller = self.controller.read().await;
+        Ok(controller.database().activated_protocol_features()?)
+    }
+
+    /// The system contract's `producers` rows, ABI-decoded and ordered by the
+    /// votes index, which is what `get_producers` lists.
+    pub async fn get_producers_table_compat(&self) -> Result<Value, ErrorObjectOwned> {
+        let system = {
+            let controller = self.controller.read().await;
+            controller.database().system_accounts().system
+        };
+        self.get_table_rows_compat(
+            Some(true),
+            system,
+            system.to_string(),
+            Name::from_str("producers").expect("static name"),
+            None,
+            None,
+            None,
+            Some(I32Flex(1000)),
+            "float64".to_string(),
+            Some(StringFlex("2".to_string())),
+            None,
+            Some(false),
+            Some(false),
+        )
+        .await
+    }
+
+    /// `get_consensus_parameters`: the live `chain_config` plus the WASM limits,
+    /// which are a build constant rather than chain state.
+    pub async fn get_consensus_parameters_compat(&self) -> Result<Value, ErrorObjectOwned> {
+        let controller = self.controller.read().await;
+        let config = controller.database().chain_config()?;
+        let [
+            max_mutable_global_bytes,
+            max_table_elements,
+            max_section_elements,
+            max_linear_memory_init,
+            max_func_local_bytes,
+            max_nested_structures,
+            max_symbol_bytes,
+            max_module_bytes,
+            max_code_bytes,
+            max_pages,
+            max_call_depth,
+        ] = pulsevm_chaindb::WASM_CONFIG;
+        Ok(serde_json::json!({
+            "chain_config": {
+                "max_block_net_usage": config.max_block_net_usage,
+                "target_block_net_usage_pct": config.target_block_net_usage_pct,
+                "max_transaction_net_usage": config.max_transaction_net_usage,
+                "base_per_transaction_net_usage": config.base_per_transaction_net_usage,
+                "net_usage_leeway": config.net_usage_leeway,
+                "context_free_discount_net_usage_num": config.context_free_discount_net_usage_num,
+                "context_free_discount_net_usage_den": config.context_free_discount_net_usage_den,
+                "max_block_cpu_usage": config.max_block_cpu_usage,
+                "target_block_cpu_usage_pct": config.target_block_cpu_usage_pct,
+                "max_transaction_cpu_usage": config.max_transaction_cpu_usage,
+                "min_transaction_cpu_usage": config.min_transaction_cpu_usage,
+                "max_transaction_lifetime": config.max_transaction_lifetime,
+                "deferred_trx_expiration_window": config.deferred_trx_expiration_window,
+                "max_transaction_delay": config.max_transaction_delay,
+                "max_inline_action_size": config.max_inline_action_size,
+                "max_inline_action_depth": config.max_inline_action_depth,
+                "max_authority_depth": config.max_authority_depth,
+            },
+            "wasm_config": {
+                "max_mutable_global_bytes": max_mutable_global_bytes,
+                "max_table_elements": max_table_elements,
+                "max_section_elements": max_section_elements,
+                "max_linear_memory_init": max_linear_memory_init,
+                "max_func_local_bytes": max_func_local_bytes,
+                "max_nested_structures": max_nested_structures,
+                "max_symbol_bytes": max_symbol_bytes,
+                "max_module_bytes": max_module_bytes,
+                "max_code_bytes": max_code_bytes,
+                "max_pages": max_pages,
+                "max_call_depth": max_call_depth,
+            },
+        }))
+    }
+
+    /// An account's `(code_hash, wasm, abi)` bytes; empty wasm/abi for an
+    /// account that has no contract.
+    pub async fn get_code_and_abi_compat(
+        &self,
+        account: Name,
+        what: &str,
+    ) -> Result<(Id, Vec<u8>, Vec<u8>), ErrorObjectOwned> {
+        let controller = self.controller.read().await;
+        let db = controller.database();
+        if !db.is_account(account.as_u64())? {
+            return Err(ACCOUNT_QUERY.rpc_error(format!(
+                "unable to retrieve account {what} (unknown key (eosio::chain::name): {account})"
+            )));
+        }
+        let (code_hash, vm_type, vm_version) = db.account_code_hash_vm(account.as_u64())?;
+        let wasm = if code_hash == [0u8; 32] {
+            Vec::new()
+        } else {
+            db.get_code_bytes_by_hash(&code_hash, vm_type, vm_version)?
+        };
+        let abi = db
+            .arena_account_abi_bytes(account.as_u64())
+            .unwrap_or_default();
+        Ok((Id::new(code_hash), wasm, abi))
+    }
+
     pub async fn get_info_compat(&self) -> Result<crate::api::GetInfoResponse, ErrorObjectOwned> {
         <Self as RpcServer>::get_info(self).await
     }
@@ -970,11 +1602,37 @@ impl RpcService {
         <Self as RpcServer>::get_block(self, block_num_or_id).await
     }
 
+    /// `get_abi`: `None` for an account that exists but has no ABI, which
+    /// nodeos answers with a 200 that simply omits the `abi` field.
     pub async fn get_abi_compat(
         &self,
         account_name: Name,
-    ) -> Result<AbiDefinition, ErrorObjectOwned> {
-        <Self as RpcServer>::get_abi(self, account_name).await
+    ) -> Result<Option<AbiDefinition>, ErrorObjectOwned> {
+        self.get_abi_if_set(account_name).await
+    }
+
+    async fn get_abi_if_set(
+        &self,
+        account_name: Name,
+    ) -> Result<Option<AbiDefinition>, ErrorObjectOwned> {
+        let controller = self.controller.read().await;
+        let db = controller.database();
+        require_account(&db, account_name)?;
+        let abi_bytes = db
+            .arena_account_abi_bytes(account_name.as_u64())
+            .unwrap_or_default();
+        if abi_bytes.is_empty() {
+            return Ok(None);
+        }
+        AbiDefinition::read(abi_bytes.as_slice(), &mut 0)
+            .map(Some)
+            .map_err(|e| {
+                ErrorObjectOwned::owned(
+                    400,
+                    "abi_error",
+                    Some(format!("failed to read ABI: {}", e)),
+                )
+            })
     }
 
     pub async fn get_raw_abi_compat(
@@ -1101,7 +1759,10 @@ mod tests {
         },
         crypto::PrivateKey,
         pulse_contract::NewAccount,
-        time::TimePointSec,
+        time::{
+            TimePointSec,
+            milliseconds,
+        },
         transaction::{
             Action,
             TransactionHeader,
@@ -1110,12 +1771,9 @@ mod tests {
     use pulsevm_serialization::Write;
     use serde_json::json;
     use std::time::Duration;
-    use tokio::{
-        sync::oneshot,
-        time::{
-            sleep,
-            timeout,
-        },
+    use tokio::time::{
+        sleep,
+        timeout,
     };
 
     const GENESIS_KEY: &str = "PVT_K1_5G7JEG7CWZkGfnaQePCcJSNgocGFoeCxG1pU7r1B6rY2gueez";
@@ -1211,6 +1869,43 @@ mod tests {
         PackedTransaction::from_signed_transaction(trx).unwrap()
     }
 
+    // A signed transaction with one action on `contract`, authorized by
+    // pulse@active. The contract account need not exist: admission checks that.
+    fn action_tx(
+        contract: &str,
+        expiration: TimePointSec,
+        signer: &PrivateKey,
+        chain_id: &Id,
+    ) -> PackedTransaction {
+        let action = Action::new(
+            Name::from_str(contract).unwrap(),
+            Name::from_str("noop").unwrap(),
+            vec![],
+            vec![PermissionLevel::new(
+                Name::from_str("pulse").unwrap().as_u64(),
+                Name::from_str("active").unwrap().as_u64(),
+            )],
+        );
+        let trx = Transaction::new(
+            TransactionHeader::new(expiration, 0, 0, 0u32.into(), 0, 0u32.into()),
+            vec![],
+            vec![action],
+        )
+        .sign(signer, chain_id)
+        .unwrap();
+        PackedTransaction::from_signed_transaction(trx).unwrap()
+    }
+
+    fn push_body(packed: &PackedTransaction) -> String {
+        let json = serde_json::to_value(packed).unwrap();
+        serde_json::json!({
+            "signatures": json["signatures"],
+            "packed_context_free_data": json["packed_context_free_data"],
+            "packed_trx": json["packed_trx"]
+        })
+        .to_string()
+    }
+
     fn service_with_genesis() -> (
         RpcService,
         Arc<RwLock<Mempool>>,
@@ -1275,7 +1970,16 @@ mod tests {
         );
         assert!(response.next_protocol_upgrade.is_none());
         assert_eq!(response.head_block_num, 1);
-        assert_eq!(response.platform_chain_id, response.chain_id);
+        assert_eq!(response.chain_id, response.platform_chain_id);
+        assert_eq!(response.state_summary_interval, 4096);
+        assert!(response.state_sync_enabled);
+        assert!(response.block_production_enabled);
+        assert_ne!(response.server_version_string, "v5.0.3");
+        assert!(
+            response
+                .server_version_string
+                .contains(env!("PULSEVM_BUILD_ID"))
+        );
 
         let json = serde_json::to_value(&response).unwrap();
         assert_eq!(json["protocol_version"], json!(1));
@@ -1289,6 +1993,79 @@ mod tests {
             json!(EMPTY_PROTOCOL_SCHEDULE_HASH)
         );
         assert_eq!(json["next_protocol_upgrade"], serde_json::Value::Null);
+        assert_eq!(json["state_summary_interval"], json!(4096));
+        assert_eq!(json["state_sync_enabled"], json!(true));
+        assert_eq!(json["block_production_enabled"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn migration_chain_id_override_is_reported_for_signing_and_ship() {
+        let genesis_key = PrivateKey::from_str(GENESIS_KEY).unwrap();
+        let platform_chain_id =
+            Id::from_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .unwrap();
+        let mut genesis: serde_json::Value =
+            serde_json::from_slice(&genesis_bytes(&genesis_key)).unwrap();
+        genesis["chain_id"] =
+            serde_json::json!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        let genesis_bytes = serde_json::to_vec(&genesis).unwrap();
+        let signing_chain_id =
+            Id::from_str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+                .unwrap();
+        let config_bytes = json!({
+            "system_account": "pulse",
+            "native_system_contract": true,
+            "producer_name": "pulse",
+            "producer_key": genesis_key.to_string(),
+        })
+        .to_string()
+        .into_bytes();
+        let temp = tempfile::tempdir().unwrap();
+        let mut controller = Controller::new();
+        controller
+            .initialize(
+                &platform_chain_id,
+                &config_bytes,
+                &genesis_bytes,
+                temp.path().to_str().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(controller.chain_id(), &signing_chain_id);
+        assert_eq!(controller.platform_chain_id(), &platform_chain_id);
+
+        let service = RpcService::new(
+            Arc::new(RwLock::new(Mempool::new())),
+            Arc::new(RwLock::new(controller)),
+            Arc::new(RwLock::new(NetworkManager::new())),
+        );
+        let response = service.get_info().await.unwrap();
+        assert_eq!(response.chain_id, signing_chain_id);
+        assert_eq!(response.platform_chain_id, platform_chain_id);
+
+        // Admission must recover transaction signatures with the published
+        // Antelope signing id, not the distinct MetalGo subnet id.
+        assert!(
+            service
+                .admit_transaction(newaccount_tx(
+                    &genesis_key,
+                    &genesis_key,
+                    "alice",
+                    &signing_chain_id,
+                ))
+                .await
+                .unwrap()
+        );
+        assert!(
+            service
+                .admit_transaction(newaccount_tx(
+                    &genesis_key,
+                    &genesis_key,
+                    "bob",
+                    &platform_chain_id,
+                ))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1367,53 +2144,34 @@ mod tests {
         );
     }
 
-    // Admission intentionally does not execute actions. This transaction has a
-    // valid lifetime, account references, and signature, but attempts to create
-    // the already-existing `pulse` account and therefore fails only when the
-    // producer attempts to build a block. Keeping this distinction prevents
-    // every successfully produced transaction from paying for a speculative
-    // execute-and-revert first.
+    // Paul, 2026-12-14: execute the transaction speculatively at push, as
+    // nodeos does. A transaction that fails against current state is refused
+    // to the sender with the nodeos transaction exception and never admitted;
+    // there is no transaction id to poll as `execution_failed` later.
     #[tokio::test]
-    async fn admit_transaction_defers_action_execution_to_block_production() {
+    async fn admit_transaction_executes_speculatively_and_refuses_failures() {
         let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
         let invalid_at_execution = newaccount_tx(&genesis_key, &genesis_key, "pulse", &chain_id);
 
-        assert!(
-            service
-                .admit_transaction(invalid_at_execution.clone())
-                .await
-                .unwrap(),
-            "static preflight should admit a transaction without executing its action"
-        );
-        assert!(mempool.read().await.contains(invalid_at_execution.id()));
-        let admitted_status = service
-            .get_transaction_status_compat(invalid_at_execution.id().clone())
+        let error = service
+            .admit_transaction(invalid_at_execution.clone())
             .await
-            .unwrap();
-        assert_eq!(admitted_status.status, TransactionStatus::Admitted);
-
-        let rejected_batch_block = service
-            .build_block()
-            .await
-            .expect("a batch of rejected transactions should still complete block production");
-        assert_eq!(rejected_batch_block.block_num(), 2);
+            .expect_err("a transaction that fails execution must be refused at push");
         assert!(
-            rejected_batch_block.transactions.is_empty(),
-            "rejected transactions must not be included in the block"
+            error.to_string().contains("already taken"),
+            "the push refusal carries the execution assertion: {error}"
         );
         assert!(
             !mempool.read().await.contains(invalid_at_execution.id()),
-            "a transaction rejected during block production must not remain queued"
+            "a refused transaction must never enter the mempool"
         );
-        let failed_status = service
+        let status = service
             .get_transaction_status_compat(invalid_at_execution.id().clone())
             .await
             .unwrap();
-        assert_eq!(failed_status.status, TransactionStatus::ExecutionFailed);
-        assert!(
-            failed_status.error.unwrap().contains("already taken"),
-            "the submitter can retrieve the execution assertion"
-        );
+        assert_eq!(status.status, TransactionStatus::Unknown);
+        assert!(status.last_error.is_none());
+
         let (status_code, status_json) = nodeos_response(
             &service,
             "/v1/chain/get_transaction_status",
@@ -1421,31 +2179,30 @@ mod tests {
         )
         .await;
         assert_eq!(status_code, 200);
-        assert_eq!(status_json["status"], "execution_failed");
+        assert_eq!(status_json["status"], "unknown");
+
+        let (push_code, push_json) = nodeos_response(
+            &service,
+            "/v1/chain/push_transaction",
+            &push_body(&invalid_at_execution),
+        )
+        .await;
+        assert_typed(
+            push_code,
+            &push_json,
+            500,
+            3_040_000,
+            "transaction_exception",
+        );
         assert!(
-            status_json["error"]
+            push_json["error"]["details"][0]["message"]
                 .as_str()
                 .unwrap_or_default()
-                .contains("already taken")
+                .contains("already taken"),
+            "{push_json}"
         );
 
-        assert!(
-            service
-                .admit_transaction(invalid_at_execution.clone())
-                .await
-                .unwrap(),
-            "a resubmitted transaction is a new admission attempt"
-        );
-        assert_eq!(
-            service
-                .get_transaction_status_compat(invalid_at_execution.id().clone())
-                .await
-                .unwrap()
-                .status,
-            TransactionStatus::Admitted
-        );
-
-        // The rejected batch must not leave the controller or producer loop
+        // The refused push must not leave the controller or producer loop
         // wedged. A subsequent executable transaction must build immediately.
         let executable = newaccount_tx(&genesis_key, &genesis_key, "alice", &chain_id);
         assert!(service.admit_transaction(executable.clone()).await.unwrap());
@@ -1455,11 +2212,49 @@ mod tests {
             .expect("a later executable transaction must build immediately");
         assert_eq!(block.block_num(), 2);
         assert_eq!(block.transactions.len(), 1);
-        assert_eq!(
-            block.transactions[0].transaction_id(),
-            executable.id(),
-            "the failed transaction must not block a later valid transaction"
+        assert_eq!(block.transactions[0].transaction_id(), executable.id());
+    }
+
+    // A transaction that passed push preflight can still fail later when
+    // another admitted transaction changes the state it depends on. It stays
+    // `admitted` with an advisory `last_error` (never `execution_failed`) and
+    // stays pooled until its expiry.
+    #[tokio::test]
+    async fn a_build_failure_keeps_the_transaction_admitted_with_last_error() {
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let first =
+            expiring_newaccount_tx(&genesis_key, "race", TimePointSec::maximum(), &chain_id);
+        let second = expiring_newaccount_tx(
+            &genesis_key,
+            "race",
+            TimePointSec::new(TimePointSec::maximum().sec_since_epoch() - 1),
+            &chain_id,
         );
+        assert_ne!(first.id(), second.id());
+        assert!(service.admit_transaction(first.clone()).await.unwrap());
+        assert!(service.admit_transaction(second.clone()).await.unwrap());
+
+        let block = service.build_block().await.unwrap();
+        assert_eq!(block.transactions.len(), 1);
+        service.note_accepted_block(&block);
+
+        assert!(
+            mempool.read().await.contains(second.id()),
+            "a transaction that failed at block build must stay pooled"
+        );
+        let status = service
+            .get_transaction_status_compat(second.id().clone())
+            .await
+            .unwrap();
+        assert_eq!(status.status, TransactionStatus::Admitted);
+        assert!(
+            status
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("already taken")),
+            "the local failure is exposed as advisory last_error: {status:?}"
+        );
+        assert_eq!(serde_json::to_value(&status).unwrap()["status"], "admitted");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1467,8 +2262,6 @@ mod tests {
         use std::collections::BTreeSet;
 
         let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
-        let rejected = newaccount_tx(&genesis_key, &genesis_key, "pulse", &chain_id);
-        assert!(service.admit_transaction(rejected.clone()).await.unwrap());
 
         const BATCHES: usize = 5;
         const TRANSACTIONS_PER_BATCH: usize = 8;
@@ -1533,8 +2326,6 @@ mod tests {
         }
 
         assert_eq!(all_included, all_admitted);
-        assert!(!all_included.contains(&rejected.id().0.0));
-        assert!(!mempool.read().await.contains(rejected.id()));
     }
 
     #[tokio::test]
@@ -1584,52 +2375,33 @@ mod tests {
         );
     }
 
-    // Admission uses the synchronized database handle installed at controller
-    // initialization rather than taking the controller RwLock. Holding that
-    // lock models the full duration of build_block/verify_block execution.
+    // Push preflight executes the transaction, so admission waits for the
+    // controller execution lock rather than observing a mid-build state. Once
+    // build/verify releases it the admission proceeds with the same preflight.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn admission_progresses_while_controller_execution_lock_is_held() {
+    async fn admission_waits_for_the_controller_execution_lock_then_preflights() {
         let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
         let transaction = newaccount_tx(&genesis_key, &genesis_key, "alice", &chain_id);
         let controller_guard = service.controller.write().await;
 
-        let (complete_tx, mut complete_rx) = oneshot::channel();
         let admission_service = service.clone();
-        tokio::spawn(async move {
-            let _ = complete_tx.send(admission_service.admit_transaction(transaction).await);
-        });
-
-        let mut result = None;
-        for _ in 0..100 {
-            match complete_rx.try_recv() {
-                Ok(admission) => {
-                    result = Some(admission);
-                    break;
-                }
-                Err(oneshot::error::TryRecvError::Empty) => {
-                    std::thread::sleep(Duration::from_millis(1))
-                }
-                Err(oneshot::error::TryRecvError::Closed) => {
-                    panic!("admission task exited before returning a result")
-                }
-            }
-        }
-
+        let admission =
+            tokio::spawn(async move { admission_service.admit_transaction(transaction).await });
+        sleep(Duration::from_millis(50)).await;
         assert!(
-            result
-                .expect("admission remained blocked on the controller execution lock")
-                .expect("admission failed")
+            !admission.is_finished(),
+            "speculative execution must wait for exclusive controller state"
         );
+        drop(controller_guard);
+        assert!(admission.await.unwrap().expect("admission failed"));
         assert!(mempool.read().await.has_transactions());
         let metrics = service.admission_metrics();
         assert_eq!(metrics.state_preflights, 1);
         assert_eq!(metrics.fallback_controller_preflights, 0);
-        assert_eq!(metrics.controller_lock_wait_nanos, 0);
-        drop(controller_guard);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn concurrent_ingress_progresses_during_controller_execution() {
+    async fn concurrent_ingress_waits_for_controller_execution_then_admits() {
         let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
         let controller_guard = service.controller.write().await;
 
@@ -1641,16 +2413,16 @@ mod tests {
                 admission_service.admit_transaction(transaction).await
             }));
         }
-
+        sleep(Duration::from_millis(50)).await;
+        assert!(admissions.iter().all(|admission| !admission.is_finished()));
+        drop(controller_guard);
         for admission in admissions {
             assert!(admission.await.unwrap().unwrap());
         }
         let metrics = service.admission_metrics();
         assert_eq!(metrics.state_preflights, 5);
         assert_eq!(metrics.fallback_controller_preflights, 0);
-        assert_eq!(metrics.controller_lock_wait_nanos, 0);
         assert_eq!(mempool.read().await.has_transactions(), true);
-        drop(controller_guard);
     }
 
     // This exercises the exact path called by Vm::build_block. The controller
@@ -1681,24 +2453,13 @@ mod tests {
                 tokio::spawn(async move { service.admit_transaction(transaction).await })
             })
             .collect();
+        sleep(Duration::from_millis(50)).await;
+        assert!(admissions.iter().all(|admission| !admission.is_finished()));
+        drop(controller_guard);
+        let block = build.await.unwrap().unwrap();
         for admission in admissions {
             assert!(admission.await.unwrap().unwrap());
         }
-        let live_mempool = mempool.read().await;
-        assert!(
-            late_transactions
-                .iter()
-                .all(|transaction| live_mempool.contains(transaction.id())),
-            "ingress must remain visible while production is waiting for the controller"
-        );
-        drop(live_mempool);
-        let metrics = service.admission_metrics();
-        assert_eq!(metrics.state_preflights, 6);
-        assert_eq!(metrics.fallback_controller_preflights, 0);
-        assert_eq!(metrics.controller_lock_wait_nanos, 0);
-
-        drop(controller_guard);
-        let block = build.await.unwrap().unwrap();
         assert_eq!(
             block.transactions.len(),
             1,
@@ -1715,6 +2476,9 @@ mod tests {
                 .all(|transaction| mempool.contains(transaction.id())),
             "transactions admitted during production must remain queued for the next block"
         );
+        let metrics = service.admission_metrics();
+        assert_eq!(metrics.state_preflights, 6);
+        assert_eq!(metrics.fallback_controller_preflights, 0);
     }
 
     // Verify uses the same production batch handoff. Produce the block on an
@@ -1741,15 +2505,20 @@ mod tests {
         wait_for_batch_detach(&verifier_pool).await;
 
         let late = newaccount_tx(&verifier_key, &verifier_key, "carol", &verifier_chain_id);
-        assert!(verifier.admit_transaction(late.clone()).await.unwrap());
+        let admission_service = verifier.clone();
+        let late_clone = late.clone();
+        let admission =
+            tokio::spawn(async move { admission_service.admit_transaction(late_clone).await });
+        sleep(Duration::from_millis(50)).await;
+        assert!(!admission.is_finished());
+
+        drop(controller_guard);
+        verify.await.unwrap().unwrap();
+        assert!(admission.await.unwrap().unwrap());
         assert!(verifier_pool.read().await.contains(late.id()));
         let metrics = verifier.admission_metrics();
         assert_eq!(metrics.state_preflights, 2);
         assert_eq!(metrics.fallback_controller_preflights, 0);
-        assert_eq!(metrics.controller_lock_wait_nanos, 0);
-
-        drop(controller_guard);
-        verify.await.unwrap().unwrap();
         let mempool = verifier_pool.read().await;
         assert!(mempool.contains(queued.id()));
         assert!(mempool.contains(late.id()));
@@ -1777,6 +2546,9 @@ mod tests {
                 tokio::spawn(async move { service.admit_transaction(duplicate).await })
             })
             .collect();
+        sleep(Duration::from_millis(50)).await;
+        assert!(admissions.iter().all(|admission| !admission.is_finished()));
+        drop(controller_guard);
         let mut newly_admitted = 0;
         for admission in admissions {
             newly_admitted += admission.await.unwrap().unwrap() as usize;
@@ -1786,8 +2558,6 @@ mod tests {
             "exactly one concurrent duplicate may enter the pool"
         );
         assert!(mempool.read().await.contains(duplicate.id()));
-
-        drop(controller_guard);
         build.await.unwrap().unwrap();
         assert!(mempool.read().await.contains(duplicate.id()));
     }
@@ -1893,10 +2663,6 @@ mod tests {
         assert_eq!(required_keys["required_keys"], serde_json::json!([]));
 
         let packed = newaccount_tx(&genesis_key, &genesis_key, "alice", &chain_id);
-        service
-            .admit_transaction(packed.clone())
-            .await
-            .expect("test transaction should be admitted before the HTTP request");
         let packed_json = serde_json::to_value(&packed).unwrap();
         let push_body = serde_json::json!({
             "signatures": packed_json["signatures"],
@@ -1912,8 +2678,9 @@ mod tests {
 
         let (code, duplicate) =
             nodeos_response(&service, "/v1/chain/send_transaction", &push_body).await;
-        assert_eq!(code, 200);
-        assert_eq!(duplicate["transaction_id"], pushed["transaction_id"]);
+        // nodeos answers a duplicate whose first copy is still pooled with 409
+        // tx_duplicate (Paul, 2026-12-16).
+        assert_typed(code, &duplicate, 409, 3_040_008, "tx_duplicate");
 
         let block = service.build_block().await.unwrap();
         service.note_accepted_block(&block);
@@ -1949,6 +2716,42 @@ mod tests {
         )
         .await;
         assert_eq!(block_info["timestamp"], block["timestamp"]);
+    }
+
+    #[tokio::test]
+    async fn get_block_and_block_info_expose_tapos_signature_and_schedule_fields() {
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+
+        let (code, block) = nodeos_response(
+            &service,
+            "/v1/chain/get_block",
+            r#"{"block_num_or_id":"1"}"#,
+        )
+        .await;
+        assert_eq!(code, 200);
+        let (code, info) =
+            nodeos_response(&service, "/v1/chain/get_block_info", r#"{"block_num":1}"#).await;
+        assert_eq!(code, 200);
+
+        // get_block: the four fields eosjs/WharfKit read.
+        let id = block["id"].as_str().unwrap();
+        let id_bytes = hex::decode(id).unwrap();
+        let expected_prefix = u32::from_le_bytes(id_bytes[8..12].try_into().unwrap());
+        assert_eq!(block["ref_block_prefix"], expected_prefix);
+        assert_eq!(block["schedule_version"], 0);
+        assert!(block["new_producers"].is_null());
+        let signature = block["producer_signature"].as_str().unwrap();
+        assert!(
+            signature.parse::<pulsevm_core::crypto::Signature>().is_ok(),
+            "get_block signature must be well formed: {signature}"
+        );
+
+        // get_block_info agrees with get_block and never emits an empty-body
+        // signature, which WharfKit rejects with a checksum error.
+        assert_eq!(info["producer_signature"], block["producer_signature"]);
+        assert_ne!(info["producer_signature"], "SIG_K1_");
+        assert_eq!(info["ref_block_prefix"], block["ref_block_prefix"]);
+        assert_eq!(info["schedule_version"], block["schedule_version"]);
     }
 
     #[tokio::test]
@@ -1990,8 +2793,34 @@ mod tests {
             }"#,
         )
         .await;
-        assert_ne!(rows["error"]["name"], "parse_error", "{rows}");
+        assert_ne!(rows["error"]["name"], "invalid_http_request", "{rows}");
         assert_ne!(code, 400);
+    }
+
+    #[tokio::test]
+    async fn get_block_includes_structured_transactions_and_actions() {
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let packed = newaccount_tx(&genesis_key, &genesis_key, "blockreader", &chain_id);
+        service.admit_transaction(packed).await.unwrap();
+        let block = {
+            let mut controller = service.controller.write().await;
+            let mut mempool = mempool.write().await;
+            let block = controller.build_block(&mut mempool).await.unwrap();
+            controller
+                .accept_block(&block.id().unwrap(), &mut mempool)
+                .unwrap();
+            block
+        };
+
+        let returned = service
+            .get_block(block.block_num().to_string())
+            .await
+            .unwrap();
+        let json = serde_json::to_value(returned).unwrap();
+        let transaction = &json["transactions"][0]["trx"]["transaction"];
+        assert_eq!(transaction["actions"][0]["account"], "pulse");
+        assert_eq!(transaction["actions"][0]["name"], "newaccount");
+        assert!(transaction["actions"][0]["data"].is_string());
     }
 
     #[tokio::test]
@@ -2013,7 +2842,9 @@ mod tests {
         ] {
             let (code, body) = nodeos_response(&service, &format!("/v1/chain/{method}"), "{").await;
             assert_eq!(code, 400, "{method} should reject malformed JSON");
-            assert_eq!(body["error"]["name"], "parse_error");
+            // nodeos's shape, with a body code that agrees with the status.
+            assert_eq!(body["code"], 400, "{method}");
+            assert_eq!(body["error"]["name"], "invalid_http_request");
         }
 
         let (code, body) = nodeos_response(
@@ -2022,14 +2853,23 @@ mod tests {
             r#"{"account_name":"missing"}"#,
         )
         .await;
-        assert_eq!(code, 500);
-        assert_eq!(body["error"]["name"], "internal_error");
+        assert_eq!(code, 400);
+        assert_eq!(body["error"]["name"], "account_query_exception");
 
+        // Unknown accounts and blocks are the caller's 400, not a node fault.
         for (method, request) in [
             ("get_abi", r#"{"account_name":"missing"}"#),
             ("get_raw_abi", r#"{"account_name":"missing"}"#),
             ("get_code_hash", r#"{"account_name":"missing"}"#),
             ("get_block_info", r#"{"block_num":999999}"#),
+        ] {
+            let (code, body) =
+                nodeos_response(&service, &format!("/v1/chain/{method}"), request).await;
+            assert_eq!(code, 400, "{method} should be a client error");
+            assert!(body["error"]["what"].is_string());
+        }
+
+        for (method, request) in [
             ("get_block", r#"{"block_num_or_id":"not-a-block"}"#),
             ("push_transaction", r#"{"signatures":[],"packed_trx":""}"#),
         ] {
@@ -2039,23 +2879,1173 @@ mod tests {
             assert!(body["error"]["what"].is_string());
         }
 
+        // `pulse` has no ABI, so it has no `stat` table to read.
         let (code, stats) = nodeos_response(
             &service,
             "/v1/chain/get_currency_stats",
             r#"{"code":"pulse","symbol":"XPR"}"#,
         )
         .await;
-        assert_eq!(code, 200);
-        assert!(stats.is_array() || stats.is_object());
+        assert_typed(
+            code,
+            &stats,
+            500,
+            3_060_003,
+            "contract_table_query_exception",
+        );
 
         let (code, body) = nodeos_response(&service, "/v1/chain/unknown", "{}").await;
         assert_eq!(code, 404);
-        assert_eq!(body["error"]["name"], "unknown_method");
+        assert_eq!(body["error"]["name"], "exception");
+        assert_eq!(body["error"]["details"][0]["message"], "Unknown Endpoint");
 
         let status = crate::api::nodeos_compat::handle_nodeos_request(&service, "/rpc", "{}")
             .await
             .expect_err("non-nodeos URL should be rejected");
         assert_eq!(status.code(), tonic::Code::NotFound);
+    }
+
+    fn expiring_newaccount_tx(
+        signer: &PrivateKey,
+        account: &str,
+        expiration: TimePointSec,
+        chain_id: &Id,
+    ) -> PackedTransaction {
+        let pulse = Name::from_str("pulse").unwrap();
+        let authority = Authority::new(
+            1,
+            vec![KeyWeight::new(signer.get_public_key().into_k1(), 1)],
+            vec![],
+            vec![],
+        );
+        let action = Action::new(
+            pulse,
+            Name::from_str("newaccount").unwrap(),
+            NewAccount {
+                creator: pulse,
+                name: Name::from_str(account).unwrap(),
+                owner: authority.clone(),
+                active: authority,
+            }
+            .pack()
+            .unwrap(),
+            vec![PermissionLevel::new(
+                pulse.as_u64(),
+                Name::from_str("active").unwrap().as_u64(),
+            )],
+        );
+        let trx = Transaction::new(
+            TransactionHeader::new(expiration, 0, 0, 0u32.into(), 0, 0u32.into()),
+            vec![],
+            vec![action],
+        )
+        .sign(signer, chain_id)
+        .unwrap();
+        PackedTransaction::from_signed_transaction(trx).unwrap()
+    }
+
+    fn at_sec(sec: u32) -> TimePoint {
+        TimePointSec::new(sec).into()
+    }
+
+    // Paul saw a transaction read `expired` and then `included`: a block
+    // stamped before the expiry was accepted after the pool had dropped the
+    // transaction by wall clock. A client that re-signs on `expired` pays
+    // twice. Reproduce it with a real block: built before the expiry,
+    // accepted after the wall clock has passed it.
+    #[tokio::test]
+    async fn a_slow_block_inside_the_expiry_never_reads_expired_then_included() {
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let expiration = TimePointSec::new(TimePoint::now().sec_since_epoch() + 2);
+        let tx = expiring_newaccount_tx(&genesis_key, "alice", expiration, &chain_id);
+        assert!(service.admit_transaction(tx.clone()).await.unwrap());
+
+        let block = {
+            let mut controller = service.controller.write().await;
+            let mut mempool = mempool.write().await;
+            controller.build_block(&mut mempool).await.unwrap()
+        };
+        assert_eq!(block.transactions.len(), 1);
+        assert!(block.timestamp().to_time_point() <= expiration.into());
+
+        // Let the wall clock pass the expiry, and drop the transaction the way
+        // the pool does once it has.
+        while TimePoint::now() <= expiration.into() {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        mempool.write().await.prune_expired(&TimePoint::now());
+        assert!(!mempool.read().await.contains(tx.id()));
+
+        let pending = service.transaction_status(tx.id().clone()).await.unwrap();
+        assert_eq!(
+            pending.status,
+            TransactionStatus::Admitted,
+            "a block stamped no later than the expiry can still include it"
+        );
+
+        {
+            let mut controller = service.controller.write().await;
+            let mut mempool = mempool.write().await;
+            controller
+                .accept_block(&block.id().unwrap(), &mut mempool)
+                .unwrap();
+        }
+        service.note_accepted_block(&block);
+        let included = service.transaction_status(tx.id().clone()).await.unwrap();
+        assert_eq!(included.status, TransactionStatus::Included);
+        assert_eq!(included.block_num, Some(block.block_num()));
+    }
+
+    // The rule itself: a block stamped T may include a transaction expiring
+    // at E only while E >= T, and an accepted block's children are stamped
+    // later than it. So `expired` is decided exactly when the accepted head
+    // reaches E without the transaction.
+    #[test]
+    fn expired_once_the_accepted_head_reaches_the_expiration_and_not_before() {
+        let mut store = TransactionStatusStore::default();
+        let id = Id::default();
+        store.admit(id.clone(), at_sec(1_000));
+
+        // Wall clock plays no part: with no accepted block past the
+        // expiration, any later block could still hold it.
+        assert!(store.expire_if_window_closed(&id).is_none());
+        store.note_accepted_block(1, std::iter::empty(), at_sec(999) + milliseconds(500));
+        assert!(store.expire_if_window_closed(&id).is_none());
+        assert_eq!(store.entries[&id].status, TransactionStatus::Admitted);
+
+        store.note_accepted_block(2, std::iter::empty(), at_sec(1_000));
+        let expired = store.expire_if_window_closed(&id).unwrap();
+        assert_eq!(expired.status, TransactionStatus::Expired);
+        assert_eq!(store.entries[&id].status, TransactionStatus::Expired);
+        assert_eq!(serde_json::to_value(&expired).unwrap()["status"], "expired");
+    }
+
+    // A block stamped exactly at the expiration is still allowed to carry the
+    // transaction; recording that block must read included, not expired.
+    #[test]
+    fn a_block_stamped_at_the_expiration_records_inclusion_not_expiry() {
+        let mut store = TransactionStatusStore::default();
+        let id = Id::default();
+        store.admit(id.clone(), at_sec(1_000));
+        store.note_accepted_block(9, [id.clone()].into_iter(), at_sec(1_000));
+        assert!(store.expire_if_window_closed(&id).is_none());
+        assert_eq!(store.entries[&id].status, TransactionStatus::Included);
+        assert_eq!(store.entries[&id].block_num, Some(9));
+    }
+
+    // Once the window closes the pool may or may not have pruned it yet; the
+    // answer is `expired` either way, and it stays that way.
+    #[tokio::test]
+    async fn admitted_transaction_reads_expired_once_an_accepted_block_passes_it() {
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let expiration = TimePointSec::new(TimePoint::now().sec_since_epoch() + 30);
+        let tx = expiring_newaccount_tx(&genesis_key, "alice", expiration, &chain_id);
+        assert!(service.admit_transaction(tx.clone()).await.unwrap());
+        assert!(mempool.read().await.contains(tx.id()));
+
+        let past = SignedBlock::new(
+            Id::default(),
+            TimePoint::from(expiration).into(),
+            Name::from_str("pulse").unwrap(),
+            VecDeque::new(),
+            Digest::default(),
+            Digest::default(),
+        );
+        service.note_accepted_block(&past);
+        let status = service.transaction_status(tx.id().clone()).await.unwrap();
+        assert_eq!(status.status, TransactionStatus::Expired);
+
+        mempool.write().await.prune_expired(&at_sec(u32::MAX));
+        let again = service.transaction_status(tx.id().clone()).await.unwrap();
+        assert_eq!(again.status, TransactionStatus::Expired);
+    }
+
+    // The pool lets a transaction go at its own TTL, which can be well before
+    // the transaction's expiration. Another producer's pool may still hold
+    // it, so this is not an answer the client can act on: it stays admitted.
+    #[tokio::test]
+    async fn dropped_from_this_pool_but_still_includable_reads_admitted() {
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let expiration = TimePointSec::new(TimePoint::now().sec_since_epoch() + 30);
+        let tx = expiring_newaccount_tx(&genesis_key, "alice", expiration, &chain_id);
+        assert!(service.admit_transaction(tx.clone()).await.unwrap());
+        assert_eq!(mempool.write().await.prune_expired(&at_sec(u32::MAX)), 1);
+
+        let status = service.transaction_status(tx.id().clone()).await.unwrap();
+        assert_eq!(status.status, TransactionStatus::Admitted);
+    }
+
+    #[tokio::test]
+    async fn never_seen_transaction_stays_unknown_even_far_in_the_future() {
+        let (service, _mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let tx = newaccount_tx(&genesis_key, &genesis_key, "alice", &chain_id);
+        service
+            .transaction_statuses
+            .write()
+            .unwrap()
+            .note_accepted_block(1, std::iter::empty(), at_sec(u32::MAX));
+        let status = service.transaction_status(tx.id().clone()).await.unwrap();
+        assert_eq!(status.status, TransactionStatus::Unknown);
+    }
+
+    #[tokio::test]
+    async fn included_transaction_is_never_downgraded_to_expired_or_readmitted() {
+        let (service, _mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let tx = newaccount_tx(&genesis_key, &genesis_key, "alice", &chain_id);
+        assert!(service.admit_transaction(tx.clone()).await.unwrap());
+        let block = service.build_block().await.unwrap();
+        service.note_accepted_block(&block);
+        let included = service.transaction_status(tx.id().clone()).await.unwrap();
+        assert_eq!(included.status, TransactionStatus::Included);
+
+        // Late duplicate: whether admission refuses it or accepts it, the
+        // recorded status must stay included, now and past any expiry.
+        let _ = service.admit_transaction(tx.clone()).await;
+        for head in [at_sec(0), at_sec(u32::MAX)] {
+            service
+                .transaction_statuses
+                .write()
+                .unwrap()
+                .note_accepted_block(block.block_num() + 1, std::iter::empty(), head);
+            let status = service.transaction_status(tx.id().clone()).await.unwrap();
+            assert_eq!(status.status, TransactionStatus::Included);
+            assert_eq!(status.block_num, included.block_num);
+        }
+    }
+
+    #[test]
+    fn status_store_expiry_only_rewrites_admitted_entries() {
+        let mut store = TransactionStatusStore::default();
+        let id = Id::default();
+        store.admit(id.clone(), at_sec(10));
+        store.insert(GetTransactionStatusResponse {
+            tx_id: id.clone(),
+            status: TransactionStatus::Included,
+            block_num: Some(7),
+            last_error: None,
+        });
+        store.note_accepted_block(8, std::iter::empty(), at_sec(99));
+        assert!(store.expire_if_window_closed(&id).is_none());
+        store.admit(id.clone(), at_sec(10));
+        assert_eq!(store.entries[&id].status, TransactionStatus::Included);
+    }
+
+    #[test]
+    fn peer_failure_hints_only_annotate_admitted_entries_and_never_change_status() {
+        let mut store = TransactionStatusStore::default();
+        let admitted = tx_id(1);
+        let included = tx_id(2);
+        let unknown = tx_id(3);
+        store.admit(admitted.clone(), at_sec(100));
+        store.note_accepted_block(9, [included.clone()].into_iter(), at_sec(50));
+
+        store.note_peer_execution_failures(
+            [admitted.clone(), included.clone(), unknown].into_iter(),
+        );
+        assert_eq!(store.entries[&admitted].status, TransactionStatus::Admitted);
+        assert_eq!(
+            store.entries[&admitted].last_error.as_deref(),
+            Some("a peer reported that transaction execution failed")
+        );
+        assert_eq!(store.entries[&included].status, TransactionStatus::Included);
+        assert!(store.entries[&included].last_error.is_none());
+        assert!(!store.entries.contains_key(&unknown));
+
+        store.note_accepted_block(10, [admitted.clone()].into_iter(), at_sec(60));
+        assert_eq!(store.entries[&admitted].status, TransactionStatus::Included);
+        assert!(store.entries[&admitted].last_error.is_none());
+    }
+
+    fn tx_id(byte: u8) -> Id {
+        Id::new([byte; 32])
+    }
+
+    // Known gap closed: a state sync skips blocks without recording their
+    // inclusions. An admitted transaction included in one of them used to read
+    // `expired` once the next accepted block passed its expiration, inviting
+    // a second payment. After the sync it is forgotten instead, while what
+    // accepted blocks decided stays.
+    #[test]
+    fn a_state_sync_forgets_admitted_entries_and_keeps_decided_ones() {
+        let mut store = TransactionStatusStore::default();
+        let (skipped, included, synced, later, annotated) =
+            (tx_id(1), tx_id(2), tx_id(3), tx_id(4), tx_id(5));
+        store.admit(skipped.clone(), at_sec(100));
+        store.admit(included.clone(), at_sec(100));
+        store.admit(annotated.clone(), at_sec(100));
+        store.note_accepted_block(5, [included.clone()].into_iter(), at_sec(50));
+        store.note_execution_failure(&annotated, "local failure".into());
+
+        store.note_state_synced(900, [synced.clone()].into_iter(), at_sec(90));
+
+        assert!(!store.entries.contains_key(&skipped));
+        assert!(!store.order.contains(&skipped));
+        assert!(!store.entries.contains_key(&annotated));
+        assert!(store.admitted_expiry.is_empty());
+        assert_eq!(store.entries[&included].block_num, Some(5));
+        assert_eq!(store.entries[&synced].status, TransactionStatus::Included);
+        assert_eq!(store.entries[&synced].block_num, Some(900));
+        assert_eq!(store.accepted_head_time, Some(at_sec(90)));
+
+        // A later block past the old expiration says nothing about it.
+        store.note_accepted_block(901, std::iter::empty(), at_sec(200));
+        assert!(store.expire_if_window_closed(&skipped).is_none());
+        assert!(!store.entries.contains_key(&skipped));
+
+        // Admissions after the sync work as before.
+        store.admit(later.clone(), at_sec(300));
+        store.note_accepted_block(902, std::iter::empty(), at_sec(300));
+        assert_eq!(
+            store.expire_if_window_closed(&later).unwrap().status,
+            TransactionStatus::Expired
+        );
+    }
+
+    #[tokio::test]
+    async fn after_a_state_sync_a_skipped_admitted_transaction_reads_unknown_not_expired() {
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let expiration = TimePointSec::new(TimePoint::now().sec_since_epoch() + 30);
+        let tx = expiring_newaccount_tx(&genesis_key, "alice", expiration, &chain_id);
+        assert!(service.admit_transaction(tx.clone()).await.unwrap());
+        mempool.write().await.prune_expired(&at_sec(u32::MAX));
+        let block_at = |seconds: u32| {
+            SignedBlock::new(
+                Id::default(),
+                at_sec(seconds).into(),
+                Name::from_str("pulse").unwrap(),
+                VecDeque::new(),
+                Digest::default(),
+                Digest::default(),
+            )
+        };
+
+        service.note_state_synced(&block_at(expiration.sec_since_epoch() - 1));
+        service.note_accepted_block(&block_at(expiration.sec_since_epoch() + 1));
+
+        let status = service.transaction_status(tx.id().clone()).await.unwrap();
+        assert_eq!(status.status, TransactionStatus::Unknown);
+    }
+
+    fn assert_typed(code: i32, body: &serde_json::Value, http: i32, fc_code: i64, name: &str) {
+        assert_eq!(code, http, "{body}");
+        assert_eq!(body["code"], http, "{body}");
+        assert_eq!(body["error"]["code"], fc_code, "{body}");
+        assert_eq!(body["error"]["name"], name, "{body}");
+        assert!(body["error"]["what"].is_string(), "{body}");
+        assert!(body["error"]["details"][0]["message"].is_string(), "{body}");
+    }
+
+    // Build the next block from the mempool and accept it into the chain, so
+    // the block log, the dedupe table and the status cache all see it.
+    async fn build_and_accept(service: &RpcService, mempool: &Arc<RwLock<Mempool>>) -> SignedBlock {
+        let block = {
+            let mut controller = service.controller.write().await;
+            let mut mempool = mempool.write().await;
+            let block = controller.build_block(&mut mempool).await.unwrap();
+            controller
+                .accept_block(&block.id().unwrap(), &mut mempool)
+                .unwrap();
+            block
+        };
+        service.note_accepted_block(&block);
+        block
+    }
+
+    #[tokio::test]
+    async fn get_required_keys_accepts_eosjs_expiration_and_prints_legacy_keys() {
+        let (service, _mempool, genesis_key, _chain_id, _temp) = service_with_genesis();
+        let modern = genesis_key.get_public_key().to_string();
+        let request = |expiration: &str, keys: &[&str]| {
+            json!({
+                "transaction": {
+                    "expiration": expiration,
+                    "ref_block_num": 0,
+                    "ref_block_prefix": 0,
+                    "max_net_usage_words": 0,
+                    "max_cpu_usage_ms": 0,
+                    "delay_sec": 0,
+                    "context_free_actions": [],
+                    "actions": [{
+                        "account": "pulse",
+                        "name": "noop",
+                        "authorization": [{"actor": "pulse", "permission": "active"}],
+                        "data": ""
+                    }],
+                    "transaction_extensions": []
+                },
+                "available_keys": keys
+            })
+            .to_string()
+        };
+
+        // eosjs sends milliseconds; whole seconds must keep working too.
+        for expiration in ["2026-11-28T08:00:00.000", "2026-11-28T08:00:00"] {
+            let (code, body) = nodeos_response(
+                &service,
+                "/v1/chain/get_required_keys",
+                &request(expiration, &[&modern]),
+            )
+            .await;
+            assert_eq!(code, 200, "{expiration}: {body}");
+            let key = body["required_keys"][0].as_str().unwrap();
+            // nodeos prints K1 keys in the legacy spelling.
+            assert!(key.starts_with("EOS"), "{key}");
+            assert_eq!(
+                AuthorityPublicKey::from_string(key).unwrap().to_string(),
+                modern
+            );
+        }
+
+        // No usable key: nodeos answers 401 unsatisfied_authorization.
+        let (code, body) = nodeos_response(
+            &service,
+            "/v1/chain/get_required_keys",
+            &request("2026-11-28T08:00:00.000", &[]),
+        )
+        .await;
+        assert_typed(code, &body, 401, 3_090_003, "unsatisfied_authorization");
+        assert_eq!(body["message"], "UnAuthorized");
+    }
+
+    #[tokio::test]
+    async fn get_account_over_http_prints_permission_keys_in_the_legacy_spelling() {
+        let (service, _mempool, genesis_key, _chain_id, _temp) = service_with_genesis();
+        let modern = genesis_key.get_public_key().to_string();
+
+        let (code, account) = nodeos_response(
+            &service,
+            "/v1/chain/get_account",
+            r#"{"account_name":"pulse"}"#,
+        )
+        .await;
+
+        assert_eq!(code, 200);
+        let keys: Vec<&str> = account["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|p| p["required_auth"]["keys"].as_array().unwrap())
+            .map(|k| k["key"].as_str().unwrap())
+            .collect();
+        assert!(!keys.is_empty());
+        for key in keys {
+            assert!(key.starts_with("EOS"), "{key}");
+            assert_eq!(
+                AuthorityPublicKey::from_string(key).unwrap().to_string(),
+                modern
+            );
+        }
+        // The JSON-RPC route is untouched and still returns the modern form.
+        let rpc = service
+            .get_account(Name::from_str("pulse").unwrap(), None)
+            .await
+            .unwrap();
+        assert!(rpc.to_string().contains("PUB_K1_"));
+    }
+
+    #[tokio::test]
+    async fn push_transaction_failures_carry_nodeos_codes_and_statuses() {
+        let (service, _mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let push = |body: String| {
+            let service = service.clone();
+            async move { nodeos_response(&service, "/v1/chain/push_transaction", &body).await }
+        };
+
+        // Expired, and its contract does not exist: expiration is reported
+        // first, as nodeos does.
+        let expired = action_tx(
+            "nocontract",
+            TimePointSec::new(1_577_836_800),
+            &genesis_key,
+            &chain_id,
+        );
+        let (code, body) = push(push_body(&expired)).await;
+        assert_typed(code, &body, 500, 3_040_005, "expired_tx_exception");
+        assert_eq!(body["error"]["what"], "Expired Transaction");
+
+        // A live transaction on a missing contract is a generic transaction error.
+        let missing = action_tx(
+            "nocontract",
+            TimePointSec::maximum(),
+            &genesis_key,
+            &chain_id,
+        );
+        let (code, body) = push(push_body(&missing)).await;
+        assert_typed(code, &body, 500, 3_040_000, "transaction_exception");
+        assert!(
+            body["error"]["details"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("nocontract"),
+            "{body}"
+        );
+
+        // Signed by a key that cannot satisfy pulse@active. nodeos answers a
+        // push with HTTP 500 but keeps the unsatisfied_authorization code
+        // (3090003); get_required_keys answers 401 for the same condition
+        // (Paul, 2026-12-16).
+        let wrong_key = action_tx(
+            "pulse",
+            TimePointSec::maximum(),
+            &PrivateKey::random(),
+            &chain_id,
+        );
+        let (code, body) = push(push_body(&wrong_key)).await;
+        assert_typed(code, &body, 500, 3_090_003, "unsatisfied_authorization");
+
+        // A malformed signature or packed body is a packed_transaction_type
+        // exception, not a request-parse failure.
+        let valid = action_tx("pulse", TimePointSec::maximum(), &genesis_key, &chain_id);
+        let mut bad_signature: serde_json::Value =
+            serde_json::from_str(&push_body(&valid)).unwrap();
+        bad_signature["signatures"] = json!(["SIG_K1_notasignature"]);
+        let (code, body) = push(bad_signature.to_string()).await;
+        assert_typed(
+            code,
+            &body,
+            500,
+            3_010_010,
+            "packed_transaction_type_exception",
+        );
+
+        let (code, body) = push(
+            r#"{"signatures":[],"compression":0,"packed_context_free_data":"","packed_trx":"00"}"#
+                .to_string(),
+        )
+        .await;
+        assert_typed(
+            code,
+            &body,
+            500,
+            3_010_010,
+            "packed_transaction_type_exception",
+        );
+    }
+
+    #[tokio::test]
+    async fn resubmitting_an_included_transaction_is_a_409_tx_duplicate_and_keeps_its_status() {
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let packed = newaccount_tx(&genesis_key, &genesis_key, "dupe", &chain_id);
+        let body = push_body(&packed);
+        // Admit directly: a test node has no peers for push's gossip step.
+        service.admit_transaction(packed.clone()).await.unwrap();
+        let block = build_and_accept(&service, &mempool).await;
+        assert_eq!(block.transactions.len(), 1);
+
+        let (code, dup) = nodeos_response(&service, "/v1/chain/push_transaction", &body).await;
+
+        assert_typed(code, &dup, 409, 3_040_008, "tx_duplicate");
+        let (_, status) = nodeos_response(
+            &service,
+            "/v1/chain/get_transaction_status",
+            &json!({"tx_id": packed.id().to_string()}).to_string(),
+        )
+        .await;
+        assert_eq!(status["status"], "included", "{status}");
+        assert_eq!(status["block_num"], block.block_num());
+    }
+
+    #[tokio::test]
+    async fn a_failed_duplicate_never_downgrades_an_included_status() {
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let packed = newaccount_tx(&genesis_key, &genesis_key, "kept", &chain_id);
+        service.admit_transaction(packed.clone()).await.unwrap();
+        let block = build_and_accept(&service, &mempool).await;
+        let included = service
+            .get_transaction_status_compat(packed.id().clone())
+            .await
+            .unwrap();
+        assert_eq!(included.status, TransactionStatus::Included);
+
+        // A local failure report and a late admission of a duplicate must
+        // neither overwrite the inclusion nor attach a stale error to it.
+        service.remember_transaction_failure(packed.id().clone(), "duplicate".into());
+        service
+            .transaction_statuses
+            .write()
+            .unwrap()
+            .admit(packed.id().clone(), at_sec(u32::MAX));
+
+        let status = service
+            .get_transaction_status_compat(packed.id().clone())
+            .await
+            .unwrap();
+        assert_eq!(status.status, TransactionStatus::Included);
+        assert_eq!(status.block_num, Some(block.block_num()));
+        assert!(status.last_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn unknown_accounts_answer_400_account_query_exception() {
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+        for (method, request) in [
+            ("get_account", r#"{"account_name":"conform.none"}"#),
+            ("get_abi", r#"{"account_name":"conform.none"}"#),
+            ("get_raw_abi", r#"{"account_name":"conform.none"}"#),
+            ("get_code_hash", r#"{"account_name":"conform.none"}"#),
+            (
+                "get_currency_balance",
+                r#"{"code":"eosio.token","account":"pulse","symbol":"XPR"}"#,
+            ),
+            (
+                "get_currency_balance",
+                r#"{"code":"eosio.token","account":"pulse"}"#,
+            ),
+            (
+                "get_currency_stats",
+                r#"{"code":"eosio.token","symbol":"XPR"}"#,
+            ),
+            (
+                "get_table_rows",
+                r#"{"code":"eosio.token","scope":"pulse","table":"accounts","json":true}"#,
+            ),
+        ] {
+            let (code, body) =
+                nodeos_response(&service, &format!("/v1/chain/{method}"), request).await;
+            assert_typed(code, &body, 400, 3_060_002, "account_query_exception");
+            assert_eq!(body["message"], "Account lookup", "{method}");
+        }
+
+        // The token query names the missing contract, as nodeos does.
+        let (_, body) = nodeos_response(
+            &service,
+            "/v1/chain/get_currency_balance",
+            r#"{"code":"eosio.token","account":"pulse","symbol":"XPR"}"#,
+        )
+        .await;
+        assert_eq!(
+            body["error"]["details"][0]["message"],
+            "Fail to retrieve account for eosio.token"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_account_without_a_contract_has_no_abi_and_the_empty_abi_hash() {
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let packed = newaccount_tx(&genesis_key, &genesis_key, "noabi", &chain_id);
+        service.admit_transaction(packed).await.unwrap();
+        build_and_accept(&service, &mempool).await;
+
+        let (code, abi) =
+            nodeos_response(&service, "/v1/chain/get_abi", r#"{"account_name":"noabi"}"#).await;
+        assert_eq!(code, 200, "{abi}");
+        assert_eq!(abi["account_name"], "noabi");
+        assert!(abi.get("abi").is_none(), "{abi}");
+
+        let (code, raw) = nodeos_response(
+            &service,
+            "/v1/chain/get_raw_abi",
+            r#"{"account_name":"noabi"}"#,
+        )
+        .await;
+        assert_eq!(code, 200, "{raw}");
+        // sha256 of the empty string, as nodeos reports for "no ABI".
+        assert_eq!(
+            raw["abi_hash"],
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(raw["abi"], "");
+    }
+
+    #[tokio::test]
+    async fn blocks_that_are_not_held_answer_400_unknown_block() {
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let (_, info) = nodeos_response(&service, "/v1/chain/get_info", "{}").await;
+        assert_eq!(info["earliest_available_block_num"], 1);
+
+        for request in [
+            ("get_block", r#"{"block_num_or_id":999999}"#),
+            (
+                "get_block",
+                r#"{"block_num_or_id":"00000000000000000000000000000000000000000000000000000000deadbeef"}"#,
+            ),
+            ("get_block_info", r#"{"block_num":999999}"#),
+        ] {
+            let (code, body) =
+                nodeos_response(&service, &format!("/v1/chain/{}", request.0), request.1).await;
+            assert_typed(code, &body, 400, 3_100_002, "unknown_block_exception");
+            assert_eq!(body["message"], "Unknown Block");
+        }
+
+        // A node holding only the tail of the chain (restored past a cut
+        // height, or pruned) says so in get_info and refuses the earlier blocks.
+        for name in ["tail1", "tail2"] {
+            let packed = newaccount_tx(&genesis_key, &genesis_key, name, &chain_id);
+            service.admit_transaction(packed).await.unwrap();
+            build_and_accept(&service, &mempool).await;
+        }
+        service
+            .controller
+            .read()
+            .await
+            .block_log()
+            .unwrap()
+            .prune_from(3)
+            .unwrap();
+        let (_, info) = nodeos_response(&service, "/v1/chain/get_info", "{}").await;
+        assert_eq!(info["earliest_available_block_num"], 3);
+        let (code, body) =
+            nodeos_response(&service, "/v1/chain/get_block", r#"{"block_num_or_id":2}"#).await;
+        assert_typed(code, &body, 400, 3_100_002, "unknown_block_exception");
+        let (code, _) =
+            nodeos_response(&service, "/v1/chain/get_block", r#"{"block_num_or_id":3}"#).await;
+        assert_eq!(code, 200);
+    }
+
+    #[tokio::test]
+    async fn table_by_scope_without_a_table_or_a_code_is_an_empty_200() {
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+        for request in [
+            r#"{"code":"eosio.token","limit":5}"#,
+            r#"{"code":"eosio.null","limit":5}"#,
+            r#"{"code":"conform.none","limit":5}"#,
+            r#"{"limit":5}"#,
+        ] {
+            let (code, body) =
+                nodeos_response(&service, "/v1/chain/get_table_by_scope", request).await;
+            assert_eq!(code, 200, "{request}: {body}");
+            assert_eq!(body["rows"], json!([]), "{request}");
+            assert_eq!(body["more"], "", "{request}");
+        }
+        // With nothing at all in the object the route never runs: nodeos's
+        // http_plugin treats `{}` as a missing body for params_required routes.
+        let (code, body) = nodeos_response(&service, "/v1/chain/get_table_by_scope", "{}").await;
+        assert_typed(code, &body, 400, 3_200_006, "invalid_http_request");
+    }
+
+    /// The routes nodeos 5.0.3 registers as `possible_no_params` or `no_params`
+    /// (chain_api_plugin.cpp); every other route it serves is `params_required`.
+    const OPTIONAL_BODY_ROUTES: [&str; 4] = [
+        "get_info",
+        "get_activated_protocol_features",
+        "get_consensus_parameters",
+        "get_producer_schedule",
+    ];
+
+    #[tokio::test]
+    async fn an_empty_body_on_a_params_required_route_is_a_request_body_is_required() {
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+        let required = |body: &serde_json::Value| {
+            assert_eq!(
+                body["error"]["details"][0]["message"], "A Request body is required",
+                "{body}"
+            );
+        };
+        let checked = crate::api::nodeos_compat::CHAIN_HANDLER_METHODS
+            .iter()
+            .filter(|m| !OPTIONAL_BODY_ROUTES.contains(m))
+            .filter(|m| !crate::api::nodeos_compat::UNSERVED_METHODS.contains(m))
+            // These two have their own parse_params in chain_api_plugin.cpp,
+            // which only treats a zero-length body as missing.
+            .filter(|m| !["get_transaction_id", "get_transaction_status"].contains(m));
+        let mut routes = 0;
+        for method in checked {
+            // is_empty_content in http_plugin.hpp: spaces trimmed at the ends,
+            // then nothing, or braces holding only spaces and tabs.
+            for request in ["", "{}", "  {  }  ", "{\t}", " "] {
+                let (code, body) =
+                    nodeos_response(&service, &format!("/v1/chain/{method}"), request).await;
+                assert_typed(code, &body, 400, 3_200_006, "invalid_http_request");
+                required(&body);
+            }
+            routes += 1;
+        }
+        // Includes the 501 routes and push_block: nodeos parses before it runs.
+        assert!(routes >= 25, "only {routes} routes checked");
+
+        for method in ["get_transaction_id", "get_transaction_status"] {
+            let (code, body) = nodeos_response(&service, &format!("/v1/chain/{method}"), "").await;
+            assert_typed(code, &body, 400, 3_200_006, "invalid_http_request");
+            required(&body);
+            // `{}` is a body to them; it fails their own parsing instead.
+            let (_, body) = nodeos_response(&service, &format!("/v1/chain/{method}"), "{}").await;
+            assert_ne!(
+                body["error"]["details"][0]["message"], "A Request body is required",
+                "{method}"
+            );
+        }
+
+        // A newline is not trimmed or skipped, so this is a body to parse.
+        let (code, body) = nodeos_response(&service, "/v1/chain/get_account", "{\n}").await;
+        assert_typed(code, &body, 400, 3_200_006, "invalid_http_request");
+        assert_eq!(
+            body["error"]["details"][0]["message"],
+            "Unable to parse valid input from POST body"
+        );
+
+        for method in OPTIONAL_BODY_ROUTES {
+            for request in ["", "{}"] {
+                let (code, body) =
+                    nodeos_response(&service, &format!("/v1/chain/{method}"), request).await;
+                assert_eq!(code, 200, "{method} {request:?}: {body}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn push_block_is_routed_but_blocks_only_arrive_through_consensus() {
+        use crate::api::nodeos_compat::{
+            CHAIN_HANDLER_METHODS,
+            supported_apis,
+        };
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+        // Registered, so MetalGo routes it here instead of its plain-text 404.
+        assert!(CHAIN_HANDLER_METHODS.contains(&"push_block"));
+
+        // Recorded nodeos 5.0.3 answer for push_block#001-err-empty-object.
+        let (code, body) = nodeos_response(&service, "/v1/chain/push_block", "{}").await;
+        assert_typed(code, &body, 400, 3_200_006, "invalid_http_request");
+        assert_eq!(
+            body["error"]["details"][0]["message"],
+            "A Request body is required"
+        );
+
+        let (code, body) = nodeos_response(
+            &service,
+            "/v1/chain/push_block",
+            r#"{"timestamp":"2026-01-01T00:00:00.000","producer":"pulse"}"#,
+        )
+        .await;
+        assert_eq!(code, 501, "{body}");
+        assert_eq!(body["code"], 501);
+        assert_eq!(body["error"]["name"], "exception");
+        assert!(
+            body["error"]["details"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("push_block"),
+            "{body}"
+        );
+        assert!(!supported_apis().contains(&"/v1/chain/push_block".to_string()));
+    }
+
+    /// A minimal ABI declaring `tables` (all `i64`, row type `account`).
+    fn abi_with_tables(tables: &[&str]) -> Vec<u8> {
+        fn string(out: &mut Vec<u8>, s: &str) {
+            out.push(s.len() as u8);
+            out.extend_from_slice(s.as_bytes());
+        }
+        let mut abi = Vec::new();
+        string(&mut abi, "eosio::abi/1.2");
+        abi.push(0); // types
+        abi.push(1); // structs
+        string(&mut abi, "account");
+        string(&mut abi, "");
+        abi.push(1);
+        string(&mut abi, "balance");
+        string(&mut abi, "asset");
+        abi.push(0); // actions
+        abi.push(tables.len() as u8);
+        for table in tables {
+            abi.extend_from_slice(&Name::from_str(table).unwrap().as_u64().to_le_bytes());
+            string(&mut abi, "i64");
+            abi.push(0); // key_names
+            abi.push(0); // key_types
+            string(&mut abi, "account");
+        }
+        abi.extend_from_slice(&[0, 0, 0]);
+        abi
+    }
+
+    #[tokio::test]
+    async fn token_queries_default_missing_fields_and_need_the_token_tables_in_the_abi() {
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+
+        // fc leaves a field the body omits at its default, so a missing
+        // `account` or `symbol` still reaches the contract lookup (recorded
+        // nodeos answers for get_currency_balance#007 and get_currency_stats#005).
+        for (method, request) in [
+            ("get_currency_balance", r#"{"code":"eosio.token"}"#),
+            ("get_currency_stats", r#"{"code":"eosio.token"}"#),
+        ] {
+            let (code, body) =
+                nodeos_response(&service, &format!("/v1/chain/{method}"), request).await;
+            assert_typed(code, &body, 400, 3_060_002, "account_query_exception");
+            assert_eq!(
+                body["error"]["details"][0]["message"], "Fail to retrieve account for eosio.token",
+                "{method}"
+            );
+        }
+
+        // `pulse` exists but has no ABI: nodeos's get_table_type finds no
+        // `accounts` / `stat` table and throws contract_table_query_exception.
+        for (method, request, table) in [
+            (
+                "get_currency_balance",
+                r#"{"code":"pulse","account":"pulse"}"#,
+                "accounts",
+            ),
+            (
+                "get_currency_balance",
+                r#"{"code":"pulse","account":"pulse","symbol":"XPR"}"#,
+                "accounts",
+            ),
+            (
+                "get_currency_stats",
+                r#"{"code":"pulse","symbol":"XPR"}"#,
+                "stat",
+            ),
+        ] {
+            let (code, body) =
+                nodeos_response(&service, &format!("/v1/chain/{method}"), request).await;
+            assert_typed(
+                code,
+                &body,
+                500,
+                3_060_003,
+                "contract_table_query_exception",
+            );
+            assert_eq!(
+                body["error"]["details"][0]["message"],
+                format!("Table {table} is not specified in the ABI"),
+                "{method}"
+            );
+        }
+
+        // A contract whose ABI declares only `stat` still fails the balance query.
+        let install = |name: &'static str, abi: Vec<u8>| {
+            let service = service.clone();
+            async move {
+                let controller = service.controller.read().await;
+                let mut db = controller.database();
+                let code = Name::from_str(name).unwrap().as_u64();
+                db.create_account(code, 0).unwrap();
+                db.create_account_metadata(code, false).unwrap();
+                db.update_account_abi(code, &abi).unwrap();
+            }
+        };
+        install("stat.only", abi_with_tables(&["stat"])).await;
+        let (code, body) = nodeos_response(
+            &service,
+            "/v1/chain/get_currency_balance",
+            r#"{"code":"stat.only","account":"pulse"}"#,
+        )
+        .await;
+        assert_typed(
+            code,
+            &body,
+            500,
+            3_060_003,
+            "contract_table_query_exception",
+        );
+        let (code, body) = nodeos_response(
+            &service,
+            "/v1/chain/get_currency_stats",
+            r#"{"code":"stat.only","symbol":"XPR"}"#,
+        )
+        .await;
+        assert_eq!((code, body), (200, json!({})));
+
+        // A token contract with both tables and no rows: empty answers.
+        install("tok.test", abi_with_tables(&["accounts", "stat"])).await;
+        for (method, request, empty) in [
+            (
+                "get_currency_balance",
+                r#"{"code":"tok.test","account":"pulse"}"#,
+                json!([]),
+            ),
+            ("get_currency_balance", r#"{"code":"tok.test"}"#, json!([])),
+            (
+                "get_currency_stats",
+                r#"{"code":"tok.test","symbol":"XPR"}"#,
+                json!({}),
+            ),
+            ("get_currency_stats", r#"{"code":"tok.test"}"#, json!({})),
+        ] {
+            let (code, body) =
+                nodeos_response(&service, &format!("/v1/chain/{method}"), request).await;
+            assert_eq!((code, &body), (200, &empty), "{method} {request}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_block_of_a_produced_block_prints_every_field_nodeos_prints() {
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let packed = newaccount_tx(&genesis_key, &genesis_key, "blockfields", &chain_id);
+        service.admit_transaction(packed).await.unwrap();
+        let produced = build_and_accept(&service, &mempool).await;
+        let id = produced.id().unwrap().to_string();
+        let (_, genesis) =
+            nodeos_response(&service, "/v1/chain/get_block", r#"{"block_num_or_id":1}"#).await;
+
+        for request in [
+            format!(r#"{{"block_num_or_id":{}}}"#, produced.block_num()),
+            format!(r#"{{"block_num_or_id":"{}"}}"#, produced.block_num()),
+            format!(r#"{{"block_num_or_id":"{id}"}}"#),
+        ] {
+            let (code, block) = nodeos_response(&service, "/v1/chain/get_block", &request).await;
+            assert_eq!(code, 200, "{request}: {block}");
+            // nodeos 5.0.3: the signed_block's own fields plus the id,
+            // block_num and ref_block_prefix get_block adds. The 62c7
+            // conformance run had ref_block_prefix and producer_signature
+            // missing on produced blocks; pin the set so neither drops again.
+            let mut keys: Vec<&str> = block
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                [
+                    "action_mroot",
+                    "block_extensions",
+                    "block_num",
+                    "confirmed",
+                    "header_extensions",
+                    "id",
+                    "new_producers",
+                    "previous",
+                    "producer",
+                    "producer_signature",
+                    "ref_block_prefix",
+                    "schedule_version",
+                    "timestamp",
+                    "transaction_mroot",
+                    "transactions"
+                ],
+                "{request}"
+            );
+            assert_eq!(block["id"], id);
+            assert_eq!(block["block_num"], produced.block_num());
+            let id_bytes = hex::decode(&id).unwrap();
+            assert_eq!(
+                block["ref_block_prefix"],
+                u32::from_le_bytes(id_bytes[8..12].try_into().unwrap())
+            );
+            assert!(block["new_producers"].is_null());
+            assert_eq!(
+                block["producer_signature"],
+                produced.signed_block_header.signature.to_string()
+            );
+            // A real signature, not the all-zero default the genesis block holds.
+            assert_ne!(block["producer_signature"], genesis["producer_signature"]);
+            assert_eq!(block["transactions"].as_array().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn request_parse_errors_use_nodeos_invalid_http_request_shape() {
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+        for (method, request) in [
+            ("get_account", "{"),
+            ("get_account", "[1,2,3]"),
+            ("get_block", r#"{}"#),
+            ("push_transaction", r#"{}"#),
+            ("get_table_rows", r#"{"code":"pulse"}"#),
+        ] {
+            let (code, body) =
+                nodeos_response(&service, &format!("/v1/chain/{method}"), request).await;
+            assert_typed(code, &body, 400, 3_200_006, "invalid_http_request");
+            assert_eq!(body["message"], "Invalid Request", "{method} {request}");
+        }
+
+        // An unknown route's body repeats its own 404.
+        let (code, body) = nodeos_response(&service, "/v1/chain/nonexistent", "{}").await;
+        assert_eq!(code, 404);
+        assert_eq!(body["code"], 404);
+    }
+
+    #[test]
+    fn admission_errors_classify_to_nodeos_exceptions() {
+        use crate::api::leap_error::{
+            EOSIO_ASSERT_MESSAGE,
+            EXPIRED_TX,
+            LeapError,
+            MISSING_AUTH,
+            TRANSACTION_EXCEPTION,
+            TX_CPU_USAGE_EXCEEDED,
+            TX_DUPLICATE,
+            TX_EXP_TOO_FAR,
+            TX_NET_USAGE_EXCEEDED,
+            UNSATISFIED_AUTHORIZATION,
+        };
+        let classify = |error: ChainError| LeapError::from_rpc(&admission_error(error));
+        assert_eq!(
+            classify(ChainError::TransactionError("transaction expired".into())),
+            Some(&EXPIRED_TX)
+        );
+        assert_eq!(
+            classify(ChainError::TransactionError(
+                "transaction has too long lifetime".into()
+            )),
+            Some(&TX_EXP_TOO_FAR)
+        );
+        assert_eq!(
+            classify(ChainError::DatabaseError("duplicate tx".into())),
+            Some(&TX_DUPLICATE)
+        );
+        assert_eq!(
+            classify(ChainError::AuthorizationError("no signature".into())),
+            Some(&UNSATISFIED_AUTHORIZATION)
+        );
+        assert_eq!(
+            classify(ChainError::MissingAuthError("missing authority".into())),
+            Some(&MISSING_AUTH)
+        );
+        assert_eq!(
+            classify(ChainError::TransactionError("anything else".into())),
+            Some(&TRANSACTION_EXCEPTION)
+        );
+        // A contract's own assertion is its own nodeos type, not a blanket
+        // transaction_exception: clients branch on 3050003 (Paul, 2026-12-16).
+        assert_eq!(
+            classify(ChainError::ApplyError(
+                "eosio assert failed: overdrawn balance".into()
+            )),
+            Some(&EOSIO_ASSERT_MESSAGE)
+        );
+        assert_eq!(
+            classify(ChainError::ApplyError("some other apply error".into())),
+            Some(&TRANSACTION_EXCEPTION)
+        );
+        // The block's remaining budget is reported as the resource-specific
+        // type, not the generic transaction exception.
+        assert_eq!(
+            classify(ChainError::BlockResourceExhausted(
+                "not enough space left in block: 11768 > 9264".into()
+            )),
+            Some(&TX_NET_USAGE_EXCEEDED)
+        );
+        assert_eq!(
+            classify(ChainError::BlockResourceExhausted(
+                "not enough CPU left in block: 100 > 50".into()
+            )),
+            Some(&TX_CPU_USAGE_EXCEEDED)
+        );
+        // An internal fault is not dressed up as a client error.
+        assert_eq!(classify(ChainError::InternalError("boom".into())), None);
+    }
+
+    #[test]
+    fn included_status_survives_later_failed_or_admitted_writes() {
+        let id = Id::default();
+        let status = |status, block_num| GetTransactionStatusResponse {
+            tx_id: id.clone(),
+            status,
+            block_num,
+            last_error: None,
+        };
+        let mut store = TransactionStatusStore::default();
+        store.insert(status(TransactionStatus::Included, Some(7)));
+
+        store.insert(status(TransactionStatus::Unknown, None));
+        store.admit(id.clone(), at_sec(u32::MAX));
+
+        let kept = &store.entries[&id];
+        assert_eq!(kept.status, TransactionStatus::Included);
+        assert_eq!(kept.block_num, Some(7));
+
+        // An admitted duplicate can still be retried, and a later inclusion
+        // (a reorg moving the transaction) replaces an earlier one.
+        let other = Id::from_str(&"11".repeat(32)).unwrap();
+        store.admit(other.clone(), at_sec(u32::MAX));
+        store.note_execution_failure(&other, "failed".into());
+        assert_eq!(store.entries[&other].status, TransactionStatus::Admitted);
+        assert_eq!(store.entries[&other].last_error.as_deref(), Some("failed"));
+        store.insert(status(TransactionStatus::Included, Some(9)));
+        assert_eq!(store.entries[&id].block_num, Some(9));
     }
 
     #[tokio::test]
@@ -2070,5 +4060,548 @@ mod tests {
         let response: serde_json::Value = serde_json::from_str(&response).unwrap();
         assert_eq!(response["id"], 1);
         assert_eq!(response["result"]["head_block_num"], 1);
+    }
+
+    // ---- native routes beyond the core query set -----------------------------
+
+    #[tokio::test]
+    async fn supported_apis_lists_exactly_the_routes_that_are_served() {
+        // Arrange
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+        let (code, listed) = nodeos_response(&service, "/v1/node/get_supported_apis", "").await;
+        assert_eq!(code, 200);
+        let listed: Vec<String> = listed["apis"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|api| api.as_str().unwrap().to_string())
+            .collect();
+
+        // Act: probe every registered route with a body that is not empty. A
+        // served route answers anything but a 404/501 routing answer. `{}`
+        // would not do: like nodeos, an empty body is refused with a 400 before
+        // a route runs, so it cannot tell a served route from a 501 one.
+        let mut served = Vec::new();
+        for method in crate::api::nodeos_compat::CHAIN_HANDLER_METHODS {
+            let url = format!("/v1/chain/{method}");
+            let (code, body) = nodeos_response(&service, &url, r#"{"probe":1}"#).await;
+            let unserved_shape =
+                (code == 404 || code == 501) && body["error"]["name"] == "exception";
+            if !unserved_shape {
+                served.push(url);
+            }
+        }
+        served.push("/v1/node/get_supported_apis".to_string());
+        served.sort();
+
+        // Assert
+        assert_eq!(listed, served);
+        for unserved in [
+            "get_block_header_state",
+            "get_scheduled_transactions",
+            "get_accounts_by_authorizers",
+            "push_block",
+        ] {
+            assert!(
+                !listed.contains(&format!("/v1/chain/{unserved}")),
+                "{unserved}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn routes_pulsevm_cannot_serve_answer_in_nodeos_json_shape_not_plain_text() {
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+        for method in [
+            "get_block_header_state",
+            "get_scheduled_transactions",
+            "compute_transaction",
+            "send_read_only_transaction",
+            "push_block",
+        ] {
+            let (code, body) =
+                nodeos_response(&service, &format!("/v1/chain/{method}"), r#"{"probe":1}"#).await;
+            assert_eq!(code, 501, "{method}");
+            assert_eq!(body["code"], 501);
+            assert_eq!(body["error"]["name"], "exception");
+            assert!(
+                body["error"]["details"][0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(method)
+            );
+        }
+        // nodeos 5.0.3 does not route this one at all.
+        let (code, body) = nodeos_response(
+            &service,
+            "/v1/chain/get_accounts_by_authorizers",
+            r#"{"accounts":["pulse"]}"#,
+        )
+        .await;
+        assert_eq!(code, 404);
+        assert_eq!(body["error"]["details"][0]["message"], "Unknown Endpoint");
+        let (code, _) = nodeos_response(&service, "/v1/node/nothing", "{}").await;
+        assert_eq!(code, 404);
+    }
+
+    #[tokio::test]
+    async fn send_transaction2_answers_failure_traces_only_for_execution_time_failures() {
+        let (service, _mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let send = |packed: &PackedTransaction, trace: bool| {
+            let body = format!(
+                r#"{{"return_failure_trace":{trace},"retry_trx":false,"transaction":{}}}"#,
+                push_body(packed)
+            );
+            let service = service.clone();
+            async move { nodeos_response(&service, "/v1/chain/send_transaction2", &body).await }
+        };
+        let missing = action_tx(
+            "nocontract",
+            TimePointSec::maximum(),
+            &genesis_key,
+            &chain_id,
+        );
+
+        // An explicit `false` answers the typed error, as the conformance
+        // corpus records Leap doing.
+        let (code, body) = send(&missing, false).await;
+        assert_typed(code, &body, 500, 3_040_000, "transaction_exception");
+
+        // With the flag nodeos answers 202 and puts the failure in
+        // `processed.except`.
+        let (code, body) = send(&missing, true).await;
+        assert_eq!(code, 202, "{body}");
+        assert_eq!(body["transaction_id"], missing.id().to_string());
+        assert_eq!(body["processed"]["id"], missing.id().to_string());
+        assert_eq!(body["processed"]["except"]["name"], "transaction_exception");
+        assert_eq!(body["processed"]["except"]["code"], 3_040_000);
+        assert!(body["processed"]["receipt"].is_null());
+
+        // With the field absent nodeos defaults it to true and answers the
+        // same 202 trace (Paul, 2026-12-16).
+        let body = format!(
+            r#"{{"retry_trx":false,"transaction":{}}}"#,
+            push_body(&missing)
+        );
+        let (code, body) = nodeos_response(&service, "/v1/chain/send_transaction2", &body).await;
+        assert_eq!(code, 202, "{body}");
+        assert_eq!(body["processed"]["except"]["name"], "transaction_exception");
+        assert_eq!(body["processed"]["except"]["code"], 3_040_000);
+
+        // Expiry is decided before execution, so it stays an error.
+        let expired = action_tx(
+            "nocontract",
+            TimePointSec::new(1_577_836_800),
+            &genesis_key,
+            &chain_id,
+        );
+        let (code, body) = send(&expired, true).await;
+        assert_typed(code, &body, 500, 3_040_005, "expired_tx_exception");
+    }
+
+    #[tokio::test]
+    async fn push_transactions_reports_each_transaction_and_writes_failures_as_text() {
+        let (service, _mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        // A test node has no peers to gossip to, so an admitted transaction cannot
+        // be pushed here; the success entry is covered by the response builder's
+        // unit test. Two failures of different kinds exercise the batch.
+        let expired = action_tx(
+            "nocontract",
+            TimePointSec::new(1_577_836_800),
+            &genesis_key,
+            &chain_id,
+        );
+        let missing = action_tx(
+            "nocontract",
+            TimePointSec::maximum(),
+            &genesis_key,
+            &chain_id,
+        );
+        let body = format!("[{},{}]", push_body(&expired), push_body(&missing));
+
+        let (code, results) = nodeos_response(&service, "/v1/chain/push_transactions", &body).await;
+
+        assert_eq!(code, 202, "{results}");
+        assert_eq!(results[0]["transaction_id"], "0".repeat(64));
+        assert!(
+            results[0]["processed"]["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("3040005 expired_tx_exception: ")
+        );
+        assert_eq!(results[1]["transaction_id"], "0".repeat(64));
+        let error = results[1]["processed"]["error"].as_str().unwrap();
+        assert!(
+            error.starts_with("3040000 transaction_exception: Transaction exception\n"),
+            "{error}"
+        );
+        assert!(error.contains("nocontract"), "{error}");
+        let (code, empty) = nodeos_response(&service, "/v1/chain/push_transactions", "[]").await;
+        assert_eq!((code, empty), (202, json!([])));
+    }
+
+    #[tokio::test]
+    async fn block_routes_carry_extensions_and_the_raw_block_drops_derived_fields() {
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+
+        let (code, block) =
+            nodeos_response(&service, "/v1/chain/get_block", r#"{"block_num_or_id":1}"#).await;
+        assert_eq!(code, 200);
+        assert_eq!(block["header_extensions"], json!([]));
+        assert_eq!(block["block_extensions"], json!([]));
+        assert!(block["producer_signature"].is_string());
+        assert!(block["id"].is_string());
+
+        let (code, raw) = nodeos_response(
+            &service,
+            "/v1/chain/get_raw_block",
+            r#"{"block_num_or_id":"1"}"#,
+        )
+        .await;
+        assert_eq!(code, 200);
+        let mut keys: Vec<&str> = raw
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "action_mroot",
+                "block_extensions",
+                "confirmed",
+                "header_extensions",
+                "new_producers",
+                "previous",
+                "producer",
+                "producer_signature",
+                "schedule_version",
+                "timestamp",
+                "transaction_mroot",
+                "transactions"
+            ]
+        );
+
+        let (code, header) = nodeos_response(
+            &service,
+            "/v1/chain/get_block_header",
+            r#"{"block_num_or_id":1}"#,
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(header["id"], block["id"]);
+        assert_eq!(
+            header["signed_block_header"]["producer_signature"],
+            block["producer_signature"]
+        );
+        assert_eq!(
+            header["signed_block_header"]["header_extensions"],
+            json!([])
+        );
+        assert!(header.get("block_extensions").is_none());
+        let (_, with) = nodeos_response(
+            &service,
+            "/v1/chain/get_block_header",
+            r#"{"block_num_or_id":1,"include_extensions":true}"#,
+        )
+        .await;
+        assert_eq!(with["block_extensions"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn chain_description_routes_serve_what_the_node_holds() {
+        let (service, _mempool, genesis_key, _chain_id, _temp) = service_with_genesis();
+
+        let (code, schedule) =
+            nodeos_response(&service, "/v1/chain/get_producer_schedule", "{}").await;
+        assert_eq!(code, 200);
+        let producer = &schedule["active"]["producers"][0];
+        assert_eq!(producer["producer_name"], "pulse");
+        let legacy = AuthorityPublicKey::from_string(&genesis_key.get_public_key().to_string())
+            .unwrap()
+            .to_legacy_string();
+        assert_eq!(producer["authority"][1]["keys"][0]["key"], legacy);
+        assert!(schedule["pending"].is_null() && schedule["proposed"].is_null());
+
+        let (code, params) =
+            nodeos_response(&service, "/v1/chain/get_consensus_parameters", "").await;
+        assert_eq!(code, 200);
+        assert_eq!(params["chain_config"]["max_block_net_usage"], 1_048_576);
+        assert_eq!(params["wasm_config"]["max_call_depth"], 251);
+
+        let (code, features) =
+            nodeos_response(&service, "/v1/chain/get_activated_protocol_features", "{}").await;
+        assert_eq!(code, 200);
+        assert_eq!(features["activated_protocol_features"], json!([]));
+
+        let (code, code_info) = nodeos_response(
+            &service,
+            "/v1/chain/get_code",
+            r#"{"account_name":"pulse","code_as_wasm":true}"#,
+        )
+        .await;
+        assert_eq!(code, 200, "{code_info}");
+        assert_eq!(code_info["account_name"], "pulse");
+        assert_eq!(code_info["wasm"], "");
+        // The system account carries the built-in ABI, decoded here and base64 below.
+        assert!(code_info["abi"]["structs"].is_array(), "{code_info}");
+        let (code, raw) = nodeos_response(
+            &service,
+            "/v1/chain/get_raw_code_and_abi",
+            r#"{"account_name":"pulse"}"#,
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(!raw["abi"].as_str().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_transaction_id_matches_the_id_nodeos_computed_for_the_same_transaction() {
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+        // The un-exploded form (action data as hex) from the recorded corpus,
+        // for which nodeos 5.0.3 answered the id asserted below.
+        let transaction = r#"{"expiration":"2020-01-01T00:00:00","ref_block_num":29813,"ref_block_prefix":3336436344,"max_net_usage_words":0,"max_cpu_usage_ms":0,"delay_sec":0,"context_free_actions":[],"actions":[{"account":"eosio.token","name":"transfer","authorization":[{"actor":"eosio","permission":"active"}],"data":"0000000000ea305500408c7a02ea3055102700000000000004585052000000000b636f6e666f726d616e6365"}],"transaction_extensions":[]}"#;
+
+        let (code, id) =
+            nodeos_response(&service, "/v1/chain/get_transaction_id", transaction).await;
+
+        assert_eq!(code, 200);
+        assert_eq!(
+            id,
+            "d729b223bda4ae74a49d742c15dfbc64cb1ff31197b37cd0c147b81348aa128e"
+        );
+        let (code, body) =
+            nodeos_response(&service, "/v1/chain/get_transaction_id", "[1,2,3]").await;
+        assert_typed(code, &body, 400, 3_200_006, "invalid_http_request");
+    }
+
+    #[tokio::test]
+    async fn producers_without_a_system_contract_report_a_table_query_error() {
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+
+        let (code, body) = nodeos_response(
+            &service,
+            "/v1/chain/get_producers",
+            r#"{"json":true,"limit":5}"#,
+        )
+        .await;
+        assert_typed(
+            code,
+            &body,
+            500,
+            3_060_003,
+            "contract_table_query_exception",
+        );
+        assert!(
+            body["error"]["details"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not specified in the ABI")
+        );
+
+        // nodeos reads an empty object as a missing body on this route.
+        let (code, body) = nodeos_response(&service, "/v1/chain/get_producers", "{}").await;
+        assert_typed(code, &body, 400, 3_200_006, "invalid_http_request");
+    }
+
+    #[tokio::test]
+    async fn table_rows_mistakes_carry_contract_table_query_codes() {
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+        for request in [
+            r#"{"code":"pulse","scope":"pulse","table":"global","json":true}"#,
+            r#"{"code":"pulse","scope":"pulse","table":"producers","json":true,"index_position":2,"key_type":"foo"}"#,
+            r#"{"code":"pulse","scope":"pulse","table":"producers","json":true,"index_position":"nonsense","key_type":"float64"}"#,
+        ] {
+            let (code, body) = nodeos_response(&service, "/v1/chain/get_table_rows", request).await;
+            assert_typed(
+                code,
+                &body,
+                500,
+                3_060_003,
+                "contract_table_query_exception",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn get_table_rows_decodes_a_float128_field_as_nodeos_hex() {
+        // Arrange: a contract whose one table row is `{owner: name, value: float128}`.
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+        fn string(out: &mut Vec<u8>, s: &str) {
+            out.push(s.len() as u8);
+            out.extend_from_slice(s.as_bytes());
+        }
+        let mut abi = Vec::new();
+        string(&mut abi, "eosio::abi/1.2");
+        abi.push(0); // types
+        abi.push(1); // structs
+        string(&mut abi, "row");
+        string(&mut abi, "");
+        abi.push(2);
+        string(&mut abi, "owner");
+        string(&mut abi, "name");
+        string(&mut abi, "value");
+        string(&mut abi, "float128");
+        abi.push(0); // actions
+        abi.push(1); // tables
+        abi.extend_from_slice(&Name::from_str("rows").unwrap().as_u64().to_le_bytes());
+        string(&mut abi, "i64");
+        abi.push(0); // key_names
+        abi.push(0); // key_types
+        string(&mut abi, "row");
+        abi.extend_from_slice(&[0, 0, 0]);
+        let code = Name::from_str("flt.test").unwrap().as_u64();
+        let table = Name::from_str("rows").unwrap().as_u64();
+        let owner = Name::from_str("alice").unwrap().as_u64();
+        // 1.0 as an IEEE binary128: only the top 16 bits of the high word are set.
+        let one: u128 = 0x3fff_u128 << 112;
+        let mut row = owner.to_le_bytes().to_vec();
+        row.extend_from_slice(&one.to_le_bytes());
+        {
+            let controller = service.controller.read().await;
+            let mut db = controller.database();
+            db.create_account(code, 0).unwrap();
+            db.create_account_metadata(code, false).unwrap();
+            db.update_account_abi(code, &abi).unwrap();
+            db.create_key_value_object_standalone(code, code, table, code, owner, &row)
+                .unwrap();
+        }
+
+        // Act
+        let (code, body) = nodeos_response(
+            &service,
+            "/v1/chain/get_table_rows",
+            r#"{"code":"flt.test","scope":"flt.test","table":"rows","json":true}"#,
+        )
+        .await;
+
+        // Assert: fc's to_variant(float128_t) is "0x" and the 16 bytes as they
+        // sit in memory (little-endian), lowercase.
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(
+            body["rows"][0]["value"],
+            "0x0000000000000000000000000000ff3f"
+        );
+        assert_eq!(body["rows"][0]["owner"], "alice");
+    }
+
+    #[tokio::test]
+    async fn a_malformed_block_id_is_a_typed_error_on_every_block_route() {
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+        // nodeos parses the id with fc's from_hex, which throws on a non-hex
+        // character; get_raw_block rethrows that (and its own empty / over 64
+        // characters assert) as block_id_type_exception, which http_plugin
+        // answers with the generic 500.
+        let not_an_id = [
+            r#""zz""#.to_string(),
+            format!(r#""{}""#, "g".repeat(64)),
+            format!(r#""{}""#, "a".repeat(65)),
+            r#""""#.to_string(),
+        ];
+        // Hex shorter than an id is zero-padded by fc and then simply not found.
+        // A negative number wraps to a block number nobody has: Paul got 400
+        // unknown_block_exception from Leap for the JSON number -1.
+        let unknown = [
+            r#""abcd""#.to_string(),
+            r#""4294967296""#.to_string(),
+            "-1".to_string(),
+            r#""-1""#.to_string(),
+        ];
+        for route in ["get_block", "get_block_header", "get_raw_block"] {
+            let path = format!("/v1/chain/{route}");
+            for id in &not_an_id {
+                let request = format!(r#"{{"block_num_or_id":{id}}}"#);
+                let (code, body) = nodeos_response(&service, &path, &request).await;
+                assert_typed(code, &body, 500, 3_010_008, "block_id_type_exception");
+            }
+            for id in &unknown {
+                let request = format!(r#"{{"block_num_or_id":{id}}}"#);
+                let (code, body) = nodeos_response(&service, &path, &request).await;
+                assert_typed(code, &body, 400, 3_100_002, "unknown_block_exception");
+            }
+        }
+        // get_block_info takes a uint32, so an id never reaches a block lookup:
+        // nodeos fails to parse the body.
+        for request in [r#"{"block_num":"zz"}"#, r#"{"block_num":"abcd"}"#] {
+            let (code, body) = nodeos_response(&service, "/v1/chain/get_block_info", request).await;
+            assert_typed(code, &body, 400, 3_200_006, "invalid_http_request");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_required_keys_without_a_transaction_is_a_500_invalid_transaction() {
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+        for request in [
+            r#"{"available_keys":[]}"#,
+            r#"{"transaction":null,"available_keys":[]}"#,
+        ] {
+            let (code, body) =
+                nodeos_response(&service, "/v1/chain/get_required_keys", request).await;
+            assert_typed(code, &body, 500, 3_010_006, "transaction_type_exception");
+        }
+        // A non-object body is still an unparsable request.
+        let (code, body) =
+            nodeos_response(&service, "/v1/chain/get_required_keys", "[1,2,3]").await;
+        assert_typed(code, &body, 400, 3_200_006, "invalid_http_request");
+    }
+
+    /// Replay request bodies from nodeos 5.0.3's conformance corpus and compare
+    /// the HTTP status, `error.name`, the first error detail (where recorded)
+    /// and the top-level key set with what nodeos answered. The fixture is a hand-picked subset
+    /// (only requests whose answer does not depend on the contracts of the recorded chain), so
+    /// the test is offline and deterministic.
+    #[tokio::test]
+    async fn recorded_nodeos_answers_match_on_status_error_name_and_keys() {
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+        let fixture = include_str!("../../tests/fixtures/leap_corpus_subset.jsonl");
+        let mut replayed = 0;
+        for line in fixture.lines().filter(|line| !line.trim().is_empty()) {
+            let case: serde_json::Value = serde_json::from_str(line).unwrap();
+            let id = case["id"].as_str().unwrap();
+            let body = case["body"].as_str().unwrap_or("");
+
+            let (code, answer) =
+                nodeos_response(&service, case["path"].as_str().unwrap(), body).await;
+
+            assert_eq!(
+                code as i64,
+                case["status"].as_i64().unwrap(),
+                "{id}: {answer}"
+            );
+            if let Some(name) = case["error_name"].as_str() {
+                assert_eq!(answer["error"]["name"], name, "{id}: {answer}");
+            }
+            // The first detail is the message a client shows; later ones carry
+            // fc internals (file names, parser offsets) and are not compared.
+            if let Some(detail) = case["detail"].as_str() {
+                assert_eq!(
+                    answer["error"]["details"][0]["message"], detail,
+                    "{id}: {answer}"
+                );
+            }
+            match &case["keys"] {
+                serde_json::Value::Array(expected) => {
+                    let mut actual: Vec<&str> = answer
+                        .as_object()
+                        .unwrap()
+                        .keys()
+                        .map(String::as_str)
+                        .collect();
+                    actual.sort_unstable();
+                    let expected: Vec<&str> =
+                        expected.iter().map(|k| k.as_str().unwrap()).collect();
+                    assert_eq!(actual, expected, "{id}");
+                }
+                // A bare JSON string, as `get_transaction_id` answers.
+                serde_json::Value::String(kind) if kind == "str" => {
+                    assert!(answer.is_string(), "{id}")
+                }
+                other => panic!("{id}: unexpected key spec {other}"),
+            }
+            replayed += 1;
+        }
+        assert!(replayed >= 50, "fixture shrank to {replayed} cases");
     }
 }

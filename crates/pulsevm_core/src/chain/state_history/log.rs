@@ -41,7 +41,17 @@ pub enum ShLogError {
     Corrupt(u64),
     MissedBlock(String),
     NotFound(u32),
-    BadMagic { at: u64, found: u64, expect: u64 },
+    BadMagic {
+        at: u64,
+        found: u64,
+        expect: u64,
+    },
+    /// The checksum sidecar, not the log, failed a check. Kept apart from
+    /// `Corrupt` so an operator is not sent after a log that may be fine.
+    SidecarDamaged {
+        path: PathBuf,
+        reason: String,
+    },
 }
 
 impl fmt::Display for ShLogError {
@@ -54,6 +64,11 @@ impl fmt::Display for ShLogError {
             ShLogError::BadMagic { at, found, expect } => write!(
                 f,
                 "bad magic at offset {at}: found {found:#x}, expected {expect:#x}"
+            ),
+            ShLogError::SidecarDamaged { path, reason } => write!(
+                f,
+                "checksum sidecar {} is damaged ({reason}); the log itself was not shown to be damaged",
+                path.display()
             ),
         }
     }
@@ -180,6 +195,48 @@ fn tmp_path(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// First bytes of a checksum sidecar. Without it a sidecar from the earlier
+/// header-less format, or one whose start was overwritten, would be read as
+/// records and silently match nothing.
+const CHECKSUM_HEADER: &[u8; 8] = b"PVSHSUM2";
+/// One checksum record: block (4) + position (8) + payload size (8) + SHA-256 of
+/// the payload (32) + the first 8 bytes of SHA-256 over those 52 bytes. The last
+/// field is what lets a damaged record be told apart from a damaged log entry.
+const CHECKSUM_BODY_SIZE: usize = 4 + 8 + 8 + 32;
+const CHECKSUM_RECORD_SIZE: u64 = CHECKSUM_BODY_SIZE as u64 + 8;
+/// How many of the newest checksum records `verify_checksum` reads. Startup
+/// verifies the last few entries; the margin covers the stale records left by
+/// rolled-back appends.
+const CHECKSUM_WINDOW_RECORDS: u64 = 256;
+/// Record size of the header-less sidecar written up to a552c519: the same
+/// fields without the self-check. Only used to recognise such a file on
+/// upgrade; nothing reads its records.
+const OLD_CHECKSUM_RECORD_SIZE: u64 = CHECKSUM_BODY_SIZE as u64;
+
+/// What start-up found in a checksum sidecar, before anything was changed.
+/// The repair (if any) is applied separately, once the log has been checked,
+/// so a start that is refused leaves every file as it was found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ChecksumSidecar {
+    /// No file, or an empty one.
+    Absent,
+    /// The header and whole records, nothing else.
+    Intact { records_end: u64 },
+    /// The header and whole records up to `records_end`, then a partial record
+    /// up to `len`. The file is not fsynced, so a power cut can leave this.
+    TornTail { records_end: u64, len: u64 },
+    /// A file in the format before the header existed. Its records cannot be
+    /// told apart from damage, so they are not used.
+    OldFormat { len: u64 },
+}
+
+/// A change made to a sidecar by [`StateHistoryLog::repair_checksum_sidecar`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ChecksumSidecarRepair {
+    TruncatedTornTail { from: u64, to: u64 },
+    MovedOldFormat { from: PathBuf, to: PathBuf },
+}
+
 /* -------------------- log struct -------------------- */
 
 /// All mutable state lives behind a single mutex. This removes the
@@ -244,6 +301,26 @@ impl ContiguousIndex {
         true
     }
 
+    /// The first block of `entries` that [`push`](Self::push) would refuse if
+    /// they were added in order, without adding any.
+    fn first_unacceptable(&self, entries: &[(u32, u64)]) -> Option<u32> {
+        let mut next = self.range().map(|(_, last)| last.checked_add(1));
+        let mut previous = self.offsets.last().copied();
+        for &(block, offset) in entries {
+            if let Some(expected) = next
+                && expected != Some(block)
+            {
+                return Some(block);
+            }
+            if previous.is_some_and(|p| offset <= p) {
+                return Some(block);
+            }
+            next = Some(block.checked_add(1));
+            previous = Some(offset);
+        }
+        None
+    }
+
     fn clear(&mut self) {
         self.first = None;
         self.offsets.clear();
@@ -306,6 +383,7 @@ pub struct StateHistoryLog {
     name: String,
     log_path: PathBuf,
     idx_path: PathBuf,
+    sums_path: PathBuf,
     magic: u64,
     inner: Mutex<Inner>,
     #[cfg(test)]
@@ -394,6 +472,7 @@ impl StateHistoryLog {
     ) -> Result<Self, ShLogError> {
         let log_path = dir.as_ref().join(format!("{name}.log"));
         let idx_path = dir.as_ref().join(format!("{name}.index"));
+        let sums_path = dir.as_ref().join(format!("{name}.sums"));
 
         let mut log_file = OpenOptions::new()
             .read(true)
@@ -432,12 +511,19 @@ impl StateHistoryLog {
                 }
             }
         }
-        // Truncate a torn trailing index record; otherwise the next
-        // append lands after garbage and permanently corrupts the
-        // index framing.
-        if index_file_len > valid_idx_bytes {
-            idx_file.set_len(valid_idx_bytes)?;
-        }
+        // A torn trailing index record must be cut, or the next append lands
+        // after garbage and permanently corrupts the index framing. The cut is
+        // made only once the rest of the open has validated: a refusal leaves
+        // every file exactly as it was found.
+        let idx_trim = (index_file_len > valid_idx_bytes).then_some(valid_idx_bytes);
+        // The newest entry the index vouches for. The index is written after the
+        // log bytes it points at, so an entry past a "partial" one is proof the
+        // partial one is damage and not a torn tail.
+        let indexed_high_water = if index_shape_valid {
+            index.range().and_then(|(_, last)| index.get(last))
+        } else {
+            None
+        };
 
         // `reset_to`/`clear` publish the log and index with two renames. A crash
         // between them can pair a new log with an old index (or vice versa), so
@@ -466,7 +552,7 @@ impl StateHistoryLog {
         };
 
         if !index_matches_log {
-            index = rebuild_index(&mut log_file, &mut idx_file, magic)?;
+            index = rebuild_index(&mut log_file, &mut idx_file, magic, indexed_high_water)?;
         } else {
             let (_, last) = index
                 .range()
@@ -480,18 +566,27 @@ impl StateHistoryLog {
             // Recover entries the log has but the index doesn't (crash after log
             // sync, before index write). This preserves acknowledged blocks while
             // keeping the index publication ordered after the log.
-            let recovered = scan_entries(&mut log_file, ok_end, magic)?;
-            if !recovered.is_empty() {
+            let scan = scan_entries(&mut log_file, ok_end, magic, indexed_high_water)?;
+            // Check the whole run before any file is touched.
+            if let Some(bad) = index.first_unacceptable(&scan.entries) {
+                return Err(ShLogError::MissedBlock(format!(
+                    "{name}.log recovery is not contiguous at block {bad}"
+                )));
+            }
+            if let Some(len) = scan.trim_to {
+                log_file.set_len(len)?;
+            }
+            if let Some(len) = idx_trim {
+                idx_file.set_len(len)?;
+            }
+            if !scan.entries.is_empty() {
                 idx_file.seek(SeekFrom::Start(valid_idx_bytes))?;
                 let mut w = BufWriter::new(&idx_file);
-                for (block, pos) in &recovered {
+                for (block, pos) in &scan.entries {
                     w.write_all(&block.to_le_bytes())?;
                     w.write_all(&pos.to_le_bytes())?;
-                    if !index.push(*block, *pos) {
-                        return Err(ShLogError::MissedBlock(format!(
-                            "{name}.log recovery is not contiguous at block {block}"
-                        )));
-                    }
+                    let accepted = index.push(*block, *pos);
+                    debug_assert!(accepted, "the run was validated above");
                 }
                 w.flush()?;
             }
@@ -507,6 +602,7 @@ impl StateHistoryLog {
             name: name.to_string(),
             log_path,
             idx_path,
+            sums_path,
             magic,
             inner: Mutex::new(Inner {
                 log: BufWriter::with_capacity(APPEND_BUFFER_SIZE, log_file),
@@ -770,8 +866,284 @@ impl StateHistoryLog {
         if !inner.index.push(block_num, pos) {
             return Err(ShLogError::Corrupt(pos));
         }
+        // After everything that can refuse the append, and best effort: the
+        // checksum only helps a later startup notice damage, so failing to
+        // record one is not a reason to fail the block.
+        if let Err(error) = self.record_checksum(block_num, pos, payload) {
+            error!(
+                "{}: could not record the entry checksum: {error}",
+                self.name
+            );
+        }
 
         Ok(())
+    }
+
+    /// Append `(block, position, size, SHA-256 of the payload)` to the sidecar
+    /// file. The payload of an entry has no integrity field of its own (the
+    /// header is fixed by the SHiP format), so without this a few flipped bytes
+    /// inside a row decode fine and are served as history. Records are
+    /// append-only and matched by block, position and size, newest first, so
+    /// the stale ones a rollback leaves are never mistaken for a live entry.
+    fn record_checksum(&self, block_num: u32, pos: u64, payload: &[u8]) -> io::Result<()> {
+        use sha2::{
+            Digest as _,
+            Sha256,
+        };
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.sums_path)?;
+        let mut record = Vec::with_capacity(CHECKSUM_HEADER.len() + CHECKSUM_RECORD_SIZE as usize);
+        // Header and first record go out in one write, so a kill between the
+        // two cannot leave a headerless file. An empty file left by a kill
+        // between create and write is treated as having no records.
+        if file.metadata()?.len() == 0 {
+            record.extend_from_slice(CHECKSUM_HEADER);
+        }
+        let body_start = record.len();
+        record.extend_from_slice(&block_num.to_le_bytes());
+        record.extend_from_slice(&pos.to_le_bytes());
+        record.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        record.extend_from_slice(&Sha256::digest(payload));
+        let check = Sha256::digest(&record[body_start..]);
+        record.extend_from_slice(&check[..8]);
+        file.write_all(&record)
+    }
+
+    fn sidecar_damaged(&self, reason: String) -> ShLogError {
+        ShLogError::SidecarDamaged {
+            path: self.sums_path.clone(),
+            reason,
+        }
+    }
+
+    /// Read the newest whole records before `records_end` and check each one
+    /// against its own check. Every record in the window is checked before any
+    /// is trusted: a damaged block or size field would otherwise just fail to
+    /// match and read as "no record", which is a pass.
+    fn read_checked_record_window(
+        &self,
+        file: &mut File,
+        records_end: u64,
+    ) -> Result<Vec<u8>, ShLogError> {
+        use sha2::{
+            Digest as _,
+            Sha256,
+        };
+        let header_len = CHECKSUM_HEADER.len() as u64;
+        let whole_records = (records_end - header_len) / CHECKSUM_RECORD_SIZE;
+        let window = whole_records.min(CHECKSUM_WINDOW_RECORDS);
+        let window_start = header_len + (whole_records - window) * CHECKSUM_RECORD_SIZE;
+        file.seek(SeekFrom::Start(window_start))?;
+        let mut bytes = vec![0u8; (window * CHECKSUM_RECORD_SIZE) as usize];
+        file.read_exact(&mut bytes)?;
+        for (i, record) in bytes
+            .chunks_exact(CHECKSUM_RECORD_SIZE as usize)
+            .enumerate()
+        {
+            let (body, check) = record.split_at(CHECKSUM_BODY_SIZE);
+            if Sha256::digest(body)[..8] != *check {
+                return Err(self.sidecar_damaged(format!(
+                    "the record at byte {} fails its own check",
+                    window_start + i as u64 * CHECKSUM_RECORD_SIZE
+                )));
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// Whether any of the first records, read on the current grid after the
+    /// header position, passes its own check. A file in the old format never
+    /// does (its 52-byte records have no check, and the odds of 8 random bytes
+    /// matching are 2^-64), while a current file whose header was hit still
+    /// does. Without this a current file with a damaged header whose length
+    /// happens to be a multiple of 52 (12 records, say) would be taken for the
+    /// old format and moved aside instead of refused.
+    fn has_self_consistent_records(file: &mut File, len: u64) -> io::Result<bool> {
+        use sha2::{
+            Digest as _,
+            Sha256,
+        };
+        let header_len = CHECKSUM_HEADER.len() as u64;
+        if len < header_len + CHECKSUM_RECORD_SIZE {
+            return Ok(false);
+        }
+        let records = ((len - header_len) / CHECKSUM_RECORD_SIZE).min(CHECKSUM_WINDOW_RECORDS);
+        file.seek(SeekFrom::Start(header_len))?;
+        let mut bytes = vec![0u8; (records * CHECKSUM_RECORD_SIZE) as usize];
+        file.read_exact(&mut bytes)?;
+        Ok(bytes
+            .chunks_exact(CHECKSUM_RECORD_SIZE as usize)
+            .any(|record| {
+                let (body, check) = record.split_at(CHECKSUM_BODY_SIZE);
+                Sha256::digest(body)[..8] == *check
+            }))
+    }
+
+    /// Classify the sidecar without changing it. Refuses (as `SidecarDamaged`)
+    /// anything that is neither a clean current-format file, a current file
+    /// whose only damage is a partial last record, nor a clean old-format file.
+    /// For a partial last record every whole record in the checked window must
+    /// pass its own check first: only a tail that sits on an otherwise sound
+    /// file is taken for a torn write.
+    pub(crate) fn inspect_checksum_sidecar(&self) -> Result<ChecksumSidecar, ShLogError> {
+        let mut file = match File::open(&self.sums_path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(ChecksumSidecar::Absent);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let len = file.metadata()?.len();
+        if len == 0 {
+            return Ok(ChecksumSidecar::Absent);
+        }
+        let header_len = CHECKSUM_HEADER.len() as u64;
+        let mut header = [0u8; 8];
+        let header_ok = len >= header_len && {
+            file.read_exact(&mut header)?;
+            &header == CHECKSUM_HEADER
+        };
+        if !header_ok {
+            if len % OLD_CHECKSUM_RECORD_SIZE == 0
+                && !Self::has_self_consistent_records(&mut file, len)?
+            {
+                return Ok(ChecksumSidecar::OldFormat { len });
+            }
+            return Err(self.sidecar_damaged(
+                "it does not start with the expected format header, and is not a clean file in the earlier header-less format either".into(),
+            ));
+        }
+        let whole_records = (len - header_len) / CHECKSUM_RECORD_SIZE;
+        let records_end = header_len + whole_records * CHECKSUM_RECORD_SIZE;
+        self.read_checked_record_window(&mut file, records_end)
+            .map_err(|error| match error {
+                ShLogError::SidecarDamaged { reason, .. } if records_end != len => self
+                    .sidecar_damaged(format!(
+                        "{reason}, so the partial record at its end is not taken for a torn write"
+                    )),
+                other => other,
+            })?;
+        Ok(if records_end == len {
+            ChecksumSidecar::Intact { records_end }
+        } else {
+            ChecksumSidecar::TornTail { records_end, len }
+        })
+    }
+
+    /// Apply what `inspect_checksum_sidecar` found: cut a torn tail back to the
+    /// record grid (so the next append is not written off it, which would
+    /// make every later record unreadable), or move an old-format file aside
+    /// (never deleted, never over an earlier one). Call once the log itself
+    /// has been checked, before anything is appended.
+    pub(crate) fn repair_checksum_sidecar(
+        &self,
+        found: &ChecksumSidecar,
+    ) -> Result<Option<ChecksumSidecarRepair>, ShLogError> {
+        match *found {
+            ChecksumSidecar::Absent | ChecksumSidecar::Intact { .. } => Ok(None),
+            ChecksumSidecar::TornTail { records_end, len } => {
+                let file = OpenOptions::new().write(true).open(&self.sums_path)?;
+                let now = file.metadata()?.len();
+                if now != len {
+                    return Err(self.sidecar_damaged(format!(
+                        "it changed length from {len} to {now} while starting"
+                    )));
+                }
+                file.set_len(records_end)?;
+                file.sync_all()?;
+                Ok(Some(ChecksumSidecarRepair::TruncatedTornTail {
+                    from: len,
+                    to: records_end,
+                }))
+            }
+            ChecksumSidecar::OldFormat { .. } => {
+                let mut target = self.sums_path.clone().into_os_string();
+                target.push(".old-format");
+                let base = target.clone();
+                let mut suffix = 0u32;
+                while Path::new(&target).exists() {
+                    suffix += 1;
+                    target = base.clone();
+                    target.push(format!(".{suffix}"));
+                }
+                let target = PathBuf::from(target);
+                std::fs::rename(&self.sums_path, &target)?;
+                fsync_parent_dir(&target)?;
+                Ok(Some(ChecksumSidecarRepair::MovedOldFormat {
+                    from: self.sums_path.clone(),
+                    to: target,
+                }))
+            }
+        }
+    }
+
+    /// Check `payload` (as read back for `block_num`) against the checksum
+    /// recorded when it was appended, in a sidecar `inspect_checksum_sidecar`
+    /// has classified. `Ok(true)` when it matches; `Ok(false)` when no
+    /// checksum was recorded for this entry (a log written before checksums, an
+    /// old-format sidecar, or a block whose record did not survive a crash):
+    /// absence is not damage, but the caller should say how much there was.
+    /// Only the newest records are consulted, so this is for the tail of the log.
+    pub(crate) fn verify_checksum_in(
+        &self,
+        sidecar: &ChecksumSidecar,
+        block_num: u32,
+        payload: &[u8],
+    ) -> Result<bool, ShLogError> {
+        use sha2::{
+            Digest as _,
+            Sha256,
+        };
+        let pos = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .index
+                .get(block_num)
+                .ok_or(ShLogError::NotFound(block_num))?
+        };
+        let records_end = match *sidecar {
+            ChecksumSidecar::Absent | ChecksumSidecar::OldFormat { .. } => return Ok(false),
+            ChecksumSidecar::Intact { records_end }
+            | ChecksumSidecar::TornTail { records_end, .. } => records_end,
+        };
+        let mut file = File::open(&self.sums_path)?;
+        let bytes = self.read_checked_record_window(&mut file, records_end)?;
+        let size = payload.len() as u64;
+        for record in bytes.chunks_exact(CHECKSUM_RECORD_SIZE as usize).rev() {
+            let same_entry = u32::from_le_bytes(record[0..4].try_into().unwrap()) == block_num
+                && u64::from_le_bytes(record[4..12].try_into().unwrap()) == pos
+                && u64::from_le_bytes(record[12..20].try_into().unwrap()) == size;
+            if same_entry {
+                return if record[20..52] == Sha256::digest(payload)[..] {
+                    Ok(true)
+                } else {
+                    Err(ShLogError::Corrupt(pos))
+                };
+            }
+        }
+        Ok(false)
+    }
+
+    /// `verify_checksum_in` on the sidecar as it is now.
+    ///
+    /// A sidecar that is not a header plus whole, self-consistent records
+    /// (allowing a partial last record) is `SidecarDamaged`, never a pass:
+    /// once the record grid is off, every later lookup would miss and the
+    /// check would turn itself off without a word.
+    #[cfg(test)]
+    pub(crate) fn verify_checksum(
+        &self,
+        block_num: u32,
+        payload: &[u8],
+    ) -> Result<bool, ShLogError> {
+        let sidecar = self.inspect_checksum_sidecar()?;
+        self.verify_checksum_in(&sidecar, block_num, payload)
+    }
+
+    pub(crate) fn sums_path(&self) -> &Path {
+        &self.sums_path
     }
 
     /// Flush and make the complete log/index prefix durable. The log is synced
@@ -795,11 +1167,18 @@ impl StateHistoryLog {
         // file out from under the offset we just looked up. Once we
         // hold an fd, the old inode stays valid for the read.
         let (pos, mut f) = {
-            let inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap();
             let pos = inner
                 .index
                 .get(block_num)
                 .ok_or(ShLogError::NotFound(block_num))?;
+            // Flush buffered appends so the reader observes everything the
+            // in-memory index references. Bulk replay batches appends
+            // without syncing; without this, reads of unflushed tail
+            // records fail as Corrupt against the short on-disk file.
+            // This is a userspace flush, not a durability barrier.
+            inner.log.flush()?;
+            inner.idx.flush()?;
             let f = OpenOptions::new().read(true).open(&self.log_path)?;
             (pos, f)
         };
@@ -857,7 +1236,7 @@ impl StateHistoryLog {
             )));
         }
         let (first, last, start_offset, f) = {
-            let inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap();
             let (first, last) = inner.index.range().ok_or(ShLogError::NotFound(start))?;
             if start < first || end > last {
                 return Err(ShLogError::NotFound(if start < first {
@@ -867,6 +1246,10 @@ impl StateHistoryLog {
                 }));
             }
             let start_offset = inner.index.get(start).ok_or(ShLogError::NotFound(start))?;
+            // Same flush as read_block: the range reader validates against
+            // the on-disk file, so buffered appends must be visible first.
+            inner.log.flush()?;
+            inner.idx.flush()?;
             let f = OpenOptions::new().read(true).open(&self.log_path)?;
             (first, last, start_offset, f)
         };
@@ -1058,6 +1441,9 @@ impl StateHistoryLog {
         std::fs::rename(&tmp_log, &self.log_path)?;
         std::fs::rename(&tmp_idx, &self.idx_path)?;
         fsync_parent_dir(&self.log_path)?;
+        // The rebased log is a different file; checksums of the old one do not
+        // describe it.
+        let _ = std::fs::remove_file(&self.sums_path);
 
         let new_pos = StateHistoryLogHeader::SIZE + payload.len() as u64;
         let mut new_index = ContiguousIndex::default();
@@ -1098,6 +1484,7 @@ impl StateHistoryLog {
         inner.idx.flush()?;
         inner.log.get_ref().set_len(0)?;
         inner.idx.get_ref().set_len(0)?;
+        let _ = std::fs::remove_file(&self.sums_path);
         inner.log.seek(SeekFrom::Start(0))?;
         inner.idx.seek(SeekFrom::Start(0))?;
         inner.log.get_ref().sync_data()?;
@@ -1151,21 +1538,30 @@ fn rebuild_index(
     log_file: &mut File,
     idx_file: &mut File,
     expect_magic: u64,
+    indexed_high_water: Option<u64>,
 ) -> Result<ContiguousIndex, ShLogError> {
-    let entries = scan_entries(log_file, 0, expect_magic)?;
+    let scan = scan_entries(log_file, 0, expect_magic, indexed_high_water)?;
+    // Build and check the whole index in memory first. A log that cannot be
+    // indexed (a damaged block id makes it non-contiguous) is refused with the
+    // log and the old index file untouched, so the damage can be looked at.
+    let mut index = ContiguousIndex::default();
+    for &(block, pos) in &scan.entries {
+        if !index.push(block, pos) {
+            return Err(ShLogError::MissedBlock(format!(
+                "rebuilt state-history log is not contiguous at block {block}"
+            )));
+        }
+    }
+    if let Some(len) = scan.trim_to {
+        log_file.set_len(len)?;
+    }
     idx_file.set_len(0)?;
     idx_file.seek(SeekFrom::Start(0))?;
-    let mut index = ContiguousIndex::default();
     {
         let mut writer = BufWriter::new(&mut *idx_file);
-        for (block, pos) in entries {
+        for (block, pos) in &scan.entries {
             writer.write_all(&block.to_le_bytes())?;
             writer.write_all(&pos.to_le_bytes())?;
-            if !index.push(block, pos) {
-                return Err(ShLogError::MissedBlock(format!(
-                    "rebuilt state-history log is not contiguous at block {block}"
-                )));
-            }
         }
         writer.flush()?;
     }
@@ -1176,23 +1572,69 @@ fn rebuild_index(
 /// Returns (block_num, offset) pairs in file order. A wrong magic
 /// anywhere other than a torn tail is a hard error — that's not a
 /// crash artifact, it's corruption or a version mismatch.
+/// Whether every byte of `file` from `pos` to `len_total` is zero.
+fn rest_is_zero(file: &mut File, pos: u64, len_total: u64) -> Result<bool, ShLogError> {
+    file.seek(SeekFrom::Start(pos))?;
+    let mut remaining = len_total.saturating_sub(pos);
+    let mut chunk = vec![0u8; 64 * 1024];
+    while remaining > 0 {
+        let take = remaining.min(chunk.len() as u64) as usize;
+        file.read_exact(&mut chunk[..take])?;
+        if chunk[..take].iter().any(|byte| *byte != 0) {
+            return Ok(false);
+        }
+        remaining -= take as u64;
+    }
+    Ok(true)
+}
+
+/// What [`scan_entries`] found. Reading the log never changes it: a torn tail is
+/// reported as `trim_to` and the caller cuts it only after everything else has
+/// validated, so a refusal leaves the files as they were.
+struct LogScan {
+    entries: Vec<(u32, u64)>,
+    trim_to: Option<u64>,
+}
+
 fn scan_entries(
     file: &mut File,
     start: u64,
     expect_magic: u64,
-) -> Result<Vec<(u32, u64)>, ShLogError> {
+    indexed_high_water: Option<u64>,
+) -> Result<LogScan, ShLogError> {
     let len_total = file.metadata()?.len();
     let mut pos = start;
     let mut out = Vec::new();
+    let mut trim_to = None;
 
     while pos < len_total {
         // Partial header at the tail: torn write, truncate and stop.
         if pos + StateHistoryLogHeader::SIZE > len_total {
-            file.set_len(pos)?;
+            trim_to = Some(pos);
             break;
         }
         let header = StateHistoryLogHeader::read_at(file, pos)?;
+        // A power cut can leave the file longer than the data that reached it:
+        // the filesystem extended it, the writes never landed, and the tail reads
+        // as zeros. That is a write that did not happen, and is trimmed like any
+        // torn tail. This is checked BEFORE the magic is compared and whatever
+        // magic is expected: the node opens its logs with magic 0, so a zero
+        // header matches it, and every 48 zero bytes would be read as an entry for
+        // block 0. No entry is all zeros (it carries a block id), so a remainder
+        // that is all zeros is never data.
+        if header.magic == 0 && rest_is_zero(file, pos, len_total)? {
+            trim_to = Some(pos);
+            break;
+        }
+        // An all-zero header with data after it is not a cut either: no entry has
+        // a zero block id, so it is a hole in the middle of the file. With magic 0
+        // it would otherwise pass the magic test and be read as an entry.
+        if header.magic == 0 && header.block_id.0.0 == [0u8; 32] && header.payload_size == 0 {
+            return Err(ShLogError::Corrupt(pos));
+        }
         if header.magic != expect_magic {
+            // Anything else that is not a header is real corruption and stays a
+            // hard error.
             return Err(ShLogError::BadMagic {
                 at: pos,
                 found: header.magic,
@@ -1204,14 +1646,23 @@ fn scan_entries(
             .and_then(|v| v.checked_add(header.payload_size))
             .ok_or(ShLogError::Corrupt(pos))?;
         if end > len_total {
-            // Partial payload at the tail: torn write, truncate and stop.
-            file.set_len(pos)?;
+            // A payload that runs past the end of the file is a torn write only
+            // if it is the last entry. If the index recorded a later entry, this
+            // size field was damaged (an 8-byte field flipped), and cutting here
+            // would silently throw away every entry after it.
+            if indexed_high_water.is_some_and(|newest| newest > pos) {
+                return Err(ShLogError::Corrupt(pos));
+            }
+            trim_to = Some(pos);
             break;
         }
         out.push((num_from_block_id(&header.block_id), pos));
         pos = end;
     }
-    Ok(out)
+    Ok(LogScan {
+        entries: out,
+        trim_to,
+    })
 }
 
 #[cfg(test)]
@@ -1459,6 +1910,171 @@ mod tests {
         log.read_block(new_last).unwrap();
     }
 
+    // Power cut: the filesystem made the log longer but the data never landed, so
+    // the file ends in zeros. Paul's cut images had the trace index running to the
+    // last good block and 581 zero bytes after the log's last entry; the node
+    // refused to open it ("recovery is not contiguous at block 0"). Zeros are what
+    // a write that did not happen leaves; they are trimmed like any torn tail.
+    #[test]
+    fn a_zero_filled_tail_is_truncated_on_open_whatever_its_length() {
+        for zeros in [1usize, 47, 48, 49, 100, 581, 4096, 70_000] {
+            let (dir, magic) = setup(&format!("zerotail{zeros}"));
+            drop(StateHistoryLog::open_with_magic(dir.path(), "block_log", magic).unwrap());
+            let raw = parse_raw(&dir.log_path(), magic);
+            let (last_num, _, _) = raw.last().unwrap().clone();
+            let good_len = std::fs::metadata(dir.log_path()).unwrap().len();
+            {
+                use std::io::Write;
+                let mut file = OpenOptions::new()
+                    .append(true)
+                    .open(dir.log_path())
+                    .unwrap();
+                file.write_all(&vec![0u8; zeros]).unwrap();
+            }
+
+            let log = StateHistoryLog::open_with_magic(dir.path(), "block_log", magic)
+                .unwrap_or_else(|error| panic!("{zeros} zero bytes must be trimmed: {error}"));
+            assert_eq!(log.range().unwrap().1, last_num, "{zeros} zero bytes");
+            assert_eq!(
+                std::fs::metadata(dir.log_path()).unwrap().len(),
+                good_len,
+                "{zeros} zero bytes are cut off the file"
+            );
+            log.read_block(last_num).unwrap();
+        }
+    }
+
+    // The node opens all three of its logs with magic 0 (controller.rs), which is
+    // what the zero-tail trim above never saw: a zero header matches a zero magic,
+    // so the tail was read as entries for block 0 ("recovery is not contiguous at
+    // block 0"). Every case here uses the magic the node really uses.
+    #[test]
+    fn zero_tails_are_trimmed_on_a_log_opened_with_magic_zero() {
+        for zeros in [1usize, 40, 47, 48, 49, 100, 581, 4096, 70_000] {
+            let dir = TestDir::new(&format!("zeromagic{zeros}"));
+            {
+                let log = StateHistoryLog::open_with_magic(dir.path(), "block_log", 0).unwrap();
+                for n in 1..=FIXTURE_BLOCKS {
+                    log.append(make_id(n, n as u8), format!("payload-{n}").as_bytes())
+                        .unwrap();
+                }
+            }
+            let good_len = std::fs::metadata(dir.log_path()).unwrap().len();
+            {
+                use std::io::Write;
+                let mut file = OpenOptions::new()
+                    .append(true)
+                    .open(dir.log_path())
+                    .unwrap();
+                file.write_all(&vec![0u8; zeros]).unwrap();
+            }
+            let log = StateHistoryLog::open_with_magic(dir.path(), "block_log", 0)
+                .unwrap_or_else(|error| panic!("{zeros} zero bytes, magic 0: {error}"));
+            assert_eq!(log.range().unwrap().1, FIXTURE_BLOCKS, "{zeros}");
+            assert_eq!(
+                std::fs::metadata(dir.log_path()).unwrap().len(),
+                good_len,
+                "{zeros} zero bytes are cut off"
+            );
+            log.read_block(FIXTURE_BLOCKS).unwrap();
+            // And a block appended afterwards is contiguous, not behind phantoms.
+            log.append(make_id(FIXTURE_BLOCKS + 1, 9), b"next").unwrap();
+            assert_eq!(log.range().unwrap().1, FIXTURE_BLOCKS + 1);
+        }
+    }
+
+    // The last entry zeroed in place (its bytes replaced by zeros, the file the
+    // same length): the entry never reached the disk, so it is dropped and the
+    // log ends at the block before.
+    #[test]
+    fn a_last_entry_zeroed_in_place_is_dropped_with_magic_zero() {
+        let dir = TestDir::new("zeroinplace");
+        {
+            let log = StateHistoryLog::open_with_magic(dir.path(), "block_log", 0).unwrap();
+            for n in 1..=FIXTURE_BLOCKS {
+                log.append(make_id(n, n as u8), format!("payload-{n}").as_bytes())
+                    .unwrap();
+            }
+        }
+        let raw = parse_raw(&dir.log_path(), 0);
+        let (_, last_pos, _) = raw.last().unwrap().clone();
+        let len = std::fs::metadata(dir.log_path()).unwrap().len();
+        {
+            use std::io::{
+                Seek,
+                SeekFrom,
+                Write,
+            };
+            let mut file = OpenOptions::new().write(true).open(dir.log_path()).unwrap();
+            file.seek(SeekFrom::Start(last_pos)).unwrap();
+            file.write_all(&vec![0u8; (len - last_pos) as usize])
+                .unwrap();
+        }
+        let log = StateHistoryLog::open_with_magic(dir.path(), "block_log", 0).unwrap();
+        assert_eq!(log.range().unwrap().1, FIXTURE_BLOCKS - 1);
+        assert_eq!(std::fs::metadata(dir.log_path()).unwrap().len(), last_pos);
+    }
+
+    // Zeros are only a torn tail when nothing but zeros follows. Zeros with real
+    // data after them are damage, not a cut, and stay a hard error.
+    #[test]
+    fn zeros_followed_by_data_are_not_trimmed_with_magic_zero() {
+        let dir = TestDir::new("zerothendata");
+        {
+            let log = StateHistoryLog::open_with_magic(dir.path(), "block_log", 0).unwrap();
+            for n in 1..=FIXTURE_BLOCKS {
+                log.append(make_id(n, n as u8), format!("payload-{n}").as_bytes())
+                    .unwrap();
+            }
+        }
+        let good_len = std::fs::metadata(dir.log_path()).unwrap().len();
+        {
+            use std::io::Write;
+            let mut file = OpenOptions::new()
+                .append(true)
+                .open(dir.log_path())
+                .unwrap();
+            file.write_all(&[0u8; 96]).unwrap();
+            file.write_all(&[0xAB; 7]).unwrap();
+        }
+        let before = std::fs::read(dir.log_path()).unwrap();
+        let outcome = StateHistoryLog::open_with_magic(dir.path(), "block_log", 0);
+        assert!(outcome.is_err(), "damage must not be silently cut");
+        assert_eq!(
+            std::fs::read(dir.log_path()).unwrap(),
+            before,
+            "the file is left as it was ({good_len} good bytes)"
+        );
+    }
+
+    // The same with the index ahead of nothing: only the log's tail is zeros and
+    // the index is as it was (the index is not fsynced, so after a power cut it
+    // can also end in zero records; both are rebuilt from what is in the log).
+    #[test]
+    fn zero_records_at_the_end_of_the_index_and_zeros_in_the_log_both_recover() {
+        let (dir, magic) = setup("zeroidx");
+        drop(StateHistoryLog::open_with_magic(dir.path(), "block_log", magic).unwrap());
+        let raw = parse_raw(&dir.log_path(), magic);
+        let last_num = raw.last().unwrap().0;
+        {
+            use std::io::Write;
+            let mut log = OpenOptions::new()
+                .append(true)
+                .open(dir.log_path())
+                .unwrap();
+            log.write_all(&[0u8; 581]).unwrap();
+            let mut idx = OpenOptions::new()
+                .append(true)
+                .open(dir.idx_path())
+                .unwrap();
+            idx.write_all(&[0u8; 63 * IDX_RECORD_SIZE as usize])
+                .unwrap();
+        }
+        let log = StateHistoryLog::open_with_magic(dir.path(), "block_log", magic).unwrap();
+        assert_eq!(log.range().unwrap().1, last_num);
+        log.read_block(last_num).unwrap();
+    }
+
     #[test]
     fn orphaned_log_entry_is_reindexed_on_open() {
         let (dir, magic) = setup("orphan");
@@ -1568,6 +2184,42 @@ mod tests {
         assert_eq!(reopened.range().unwrap().1, last + 2);
         assert_eq!(reopened.read_block(last + 1).unwrap(), b"first");
         assert_eq!(reopened.read_block(last + 2).unwrap(), b"second");
+    }
+
+    #[test]
+    fn reads_observe_unflushed_deferred_appends() {
+        // Bulk replay batches appends without syncing while serving reads
+        // off the same log (follow mode). A read must observe every
+        // logically committed append: before the read-path flush, tail
+        // reads failed as Corrupt against the short on-disk file.
+        let (dir, magic) = setup("deferred-read");
+        let log = StateHistoryLog::open_with_magic(dir.path(), "block_log", magic).unwrap();
+        let last = log.range().unwrap().1;
+        let syncs_before = log.data_sync_count();
+
+        // Enough payload to overflow the userspace buffers several times
+        // over, with a length that is not a multiple of the buffer
+        // capacity, so the tail is guaranteed partially unflushed, not
+        // merely unsynced.
+        let big = vec![0x5Au8; 100_003];
+        for offset in 1..=4u32 {
+            log.append_deferred_sync(make_id(last + offset, 0xB0 + offset as u8), &big)
+                .unwrap();
+        }
+        // No durability barrier ran: everything is still userspace-buffered.
+        assert_eq!(log.data_sync_count(), syncs_before);
+        // Yet every committed append reads back, including the tail.
+        for offset in 1..=4u32 {
+            assert_eq!(log.read_block(last + offset).unwrap(), big);
+        }
+        let mut seen = Vec::new();
+        log.read_range(last + 1, last + 4, |block, payload| {
+            seen.push((block, payload.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen.len(), 4);
+        assert!(seen.iter().all(|(_, payload)| *payload == big));
     }
 
     #[test]
@@ -1850,5 +2502,405 @@ mod tests {
         let log = StateHistoryLog::open_with_magic(dir.path(), "block_log", magic).unwrap();
         assert_eq!(log.range().unwrap(), (50, 50));
         assert_eq!(log.read_block(50).unwrap(), b"resume-50");
+    }
+
+    fn flip_bytes(path: &Path, at: u64, count: usize) {
+        let mut bytes = std::fs::read(path).unwrap();
+        for byte in &mut bytes[at as usize..at as usize + count] {
+            *byte ^= 0xff;
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn snapshot_files(dir: &TestDir, magic_name: &str) -> Vec<Vec<u8>> {
+        ["log", "index"]
+            .iter()
+            .map(|ext| std::fs::read(dir.path().join(format!("{magic_name}.{ext}"))).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_damaged_size_in_the_first_entry_is_refused_not_cut_off() {
+        let dir = TestDir::new("size_damage");
+        let log = StateHistoryLog::open_with_magic(dir.path(), "x", 7).unwrap();
+        for n in 1..=4u32 {
+            log.append(make_id(n, 1), &vec![n as u8; 100]).unwrap();
+        }
+        drop(log);
+        // The first entry's size field says it runs far past the end of the
+        // file. The index no longer matches the log, so the log is re-scanned,
+        // and as a torn tail this would throw away all four entries. The index
+        // shows entries 2 to 4 existed, so it is damage.
+        flip_bytes(&dir.path().join("x.log"), 40, 8);
+        let before = snapshot_files(&dir, "x");
+
+        assert!(StateHistoryLog::open_with_magic(dir.path(), "x", 7).is_err());
+        assert_eq!(
+            snapshot_files(&dir, "x"),
+            before,
+            "nothing was cut or rewritten"
+        );
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_reindexed_is_refused_with_both_files_untouched() {
+        let dir = TestDir::new("reindex_refusal");
+        let log = StateHistoryLog::open_with_magic(dir.path(), "x", 7).unwrap();
+        for n in 1..=3u32 {
+            log.append(make_id(n, 1), &[n as u8; 50]).unwrap();
+        }
+        drop(log);
+        // Damage the block number in the first header: the entries are no longer
+        // consecutive, which only shows up while rebuilding the index.
+        flip_bytes(&dir.path().join("x.log"), 8, 4);
+        let before = snapshot_files(&dir, "x");
+
+        let error = StateHistoryLog::open_with_magic(dir.path(), "x", 7).unwrap_err();
+
+        assert!(error.to_string().contains("not contiguous"), "{error}");
+        assert_eq!(snapshot_files(&dir, "x"), before);
+    }
+
+    #[test]
+    fn a_real_torn_tail_is_still_cut_when_the_index_agrees_it_is_last() {
+        let dir = TestDir::new("torn_still_cut");
+        let log = StateHistoryLog::open_with_magic(dir.path(), "x", 7).unwrap();
+        for n in 1..=3u32 {
+            log.append(make_id(n, 1), &[n as u8; 50]).unwrap();
+        }
+        drop(log);
+        let path = dir.path().join("x.log");
+        let len = std::fs::metadata(&path).unwrap().len();
+        // The last entry lost its final bytes, and the index (not synced) was
+        // lost with them.
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(len - 5).unwrap();
+        std::fs::remove_file(dir.path().join("x.index")).unwrap();
+
+        let reopened = StateHistoryLog::open_with_magic(dir.path(), "x", 7).unwrap();
+
+        assert_eq!(reopened.range(), Some((1, 2)));
+    }
+
+    #[test]
+    fn checksums_match_miss_and_mismatch() {
+        let dir = TestDir::new("checksums");
+        let log = StateHistoryLog::open_with_magic(dir.path(), "x", 7).unwrap();
+        log.append(make_id(1, 1), &[1u8; 40]).unwrap();
+        log.append(make_id(2, 1), &[2u8; 40]).unwrap();
+        assert!(log.verify_checksum(1, &[1u8; 40]).is_ok());
+        assert!(log.verify_checksum(2, &[2u8; 40]).is_ok());
+        let mut damaged = [2u8; 40];
+        damaged[39] ^= 1;
+        assert!(log.verify_checksum(2, &damaged).is_err());
+        // Same block, different size: not the entry the record describes.
+        assert!(log.verify_checksum(2, &[2u8; 41]).is_ok());
+        // No sidecar at all: nothing to compare with.
+        drop(log);
+        std::fs::remove_file(dir.path().join("x.sums")).unwrap();
+        let reopened = StateHistoryLog::open_with_magic(dir.path(), "x", 7).unwrap();
+        assert!(reopened.verify_checksum(2, &damaged).is_ok());
+    }
+
+    #[test]
+    fn a_rolled_back_and_rewritten_entry_is_checked_against_its_newest_record() {
+        let dir = TestDir::new("checksums_rollback");
+        let log = StateHistoryLog::open_with_magic(dir.path(), "x", 7).unwrap();
+        log.append(make_id(1, 1), &[1u8; 40]).unwrap();
+        let checkpoint = log.checkpoint().unwrap();
+        log.append(make_id(2, 1), &[2u8; 40]).unwrap();
+        log.rollback_to(&checkpoint).unwrap();
+        // Same block, same position, same size, different content.
+        log.append(make_id(2, 1), &[9u8; 40]).unwrap();
+        assert!(log.verify_checksum(2, &[9u8; 40]).is_ok());
+        assert!(log.verify_checksum(2, &[2u8; 40]).is_err());
+    }
+
+    fn two_entries_with_sidecar(tag: &str) -> (TestDir, StateHistoryLog, PathBuf) {
+        let dir = TestDir::new(tag);
+        let log = StateHistoryLog::open_with_magic(dir.path(), "x", 7).unwrap();
+        log.append(make_id(1, 1), &[1u8; 40]).unwrap();
+        log.append(make_id(2, 1), &[2u8; 40]).unwrap();
+        let sums = dir.path().join("x.sums");
+        (dir, log, sums)
+    }
+
+    fn assert_sidecar_blamed<T: std::fmt::Debug>(result: Result<T, ShLogError>, what: &str) {
+        match result {
+            Err(error @ ShLogError::SidecarDamaged { .. }) => {
+                let text = error.to_string();
+                assert!(text.contains("x.sums"), "{what}: {text}");
+                assert!(text.contains("not shown to be damaged"), "{what}: {text}");
+            }
+            other => panic!("{what}: expected sidecar damage, got {other:?}"),
+        }
+    }
+
+    fn append_bytes(path: &Path, bytes: &[u8]) {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(bytes)
+            .unwrap();
+    }
+
+    // Rehearsal finding: three stray bytes on the end of the sidecar threw every
+    // record written after them off the record grid, so no later entry ever
+    // found its record and the check quietly stopped checking anything. Bytes
+    // past the last whole record look exactly like a torn write (the sidecar is
+    // not fsynced), so they are now cut back to the grid rather than refused:
+    // the records before them are still verified, and the next record lands on
+    // the grid again.
+    #[test]
+    fn three_stray_bytes_on_the_sidecar_are_cut_back_with_earlier_records_still_enforced() {
+        let (_dir, log, sums) = two_entries_with_sidecar("sums_stray");
+        let clean_len = std::fs::metadata(&sums).unwrap().len();
+        append_bytes(&sums, &[0xab; 3]);
+
+        let found = log.inspect_checksum_sidecar().unwrap();
+        assert_eq!(
+            found,
+            ChecksumSidecar::TornTail {
+                records_end: clean_len,
+                len: clean_len + 3
+            }
+        );
+        // The records before the stray bytes still catch damage and still match.
+        assert!(matches!(
+            log.verify_checksum_in(&found, 2, &[7u8; 40]),
+            Err(ShLogError::Corrupt(_))
+        ));
+        assert!(log.verify_checksum_in(&found, 2, &[2u8; 40]).unwrap());
+        assert!(log.verify_checksum_in(&found, 1, &[1u8; 40]).unwrap());
+
+        assert_eq!(
+            log.repair_checksum_sidecar(&found).unwrap(),
+            Some(ChecksumSidecarRepair::TruncatedTornTail {
+                from: clean_len + 3,
+                to: clean_len
+            })
+        );
+        assert_eq!(std::fs::metadata(&sums).unwrap().len(), clean_len);
+        log.append(make_id(3, 1), &[3u8; 40]).unwrap();
+        assert!(log.verify_checksum(3, &[3u8; 40]).unwrap());
+        let mut damaged = [3u8; 40];
+        damaged[0] ^= 1;
+        assert!(matches!(
+            log.verify_checksum(3, &damaged),
+            Err(ShLogError::Corrupt(_))
+        ));
+    }
+
+    // Stray bytes that later records were appended after are not a torn tail:
+    // they sit in the middle, the records after them are off the grid, and the
+    // sidecar is refused as before.
+    #[test]
+    fn stray_bytes_in_the_middle_of_the_sidecar_are_still_refused() {
+        let (_dir, log, sums) = two_entries_with_sidecar("sums_mid");
+        append_bytes(&sums, &[0xab; 3]);
+        log.append(make_id(3, 1), &[3u8; 40]).unwrap();
+
+        assert_sidecar_blamed(log.inspect_checksum_sidecar(), "inspect");
+        assert_sidecar_blamed(log.verify_checksum(3, &[3u8; 40]), "good");
+        assert_sidecar_blamed(log.verify_checksum(1, &[1u8; 40]), "older");
+    }
+
+    // A torn tail on a file whose last whole record is itself damaged is not a
+    // torn write: refused, and nothing is cut.
+    #[test]
+    fn a_partial_tail_after_a_damaged_record_is_refused_and_not_cut() {
+        let (_dir, log, sums) = two_entries_with_sidecar("sums_tail_damage");
+        let mut bytes = std::fs::read(&sums).unwrap();
+        let at = bytes.len() - 30;
+        bytes[at] ^= 0x01;
+        bytes.extend_from_slice(&[0xab; 3]);
+        std::fs::write(&sums, &bytes).unwrap();
+
+        assert_sidecar_blamed(log.inspect_checksum_sidecar(), "inspect");
+        assert_eq!(std::fs::read(&sums).unwrap(), bytes);
+    }
+
+    fn old_format_sidecar(records: u64) -> Vec<u8> {
+        // What a552c519 wrote: block, position, size, digest, no header and
+        // no per-record check.
+        let mut bytes = Vec::new();
+        for block in 1..=records {
+            bytes.extend_from_slice(&(block as u32).to_le_bytes());
+            bytes.extend_from_slice(&(block * 88).to_le_bytes());
+            bytes.extend_from_slice(&40u64.to_le_bytes());
+            bytes.extend_from_slice(&[block as u8; 32]);
+        }
+        assert_eq!(bytes.len() as u64, records * OLD_CHECKSUM_RECORD_SIZE);
+        bytes
+    }
+
+    // Rehearsal finding: a node upgraded from a552c519 refused to start on its
+    // own header-less sidecar. A clean old-format file is now moved aside
+    // (kept, never over an earlier one) and the node starts without it.
+    #[test]
+    fn an_old_format_sidecar_is_moved_aside_not_refused() {
+        let (dir, log, sums) = two_entries_with_sidecar("sums_old_format");
+        let old = old_format_sidecar(2);
+        std::fs::write(&sums, &old).unwrap();
+
+        let found = log.inspect_checksum_sidecar().unwrap();
+        assert_eq!(found, ChecksumSidecar::OldFormat { len: 104 });
+        assert!(!log.verify_checksum_in(&found, 2, &[9u8; 40]).unwrap());
+
+        let aside = dir.path().join("x.sums.old-format");
+        assert_eq!(
+            log.repair_checksum_sidecar(&found).unwrap(),
+            Some(ChecksumSidecarRepair::MovedOldFormat {
+                from: sums.clone(),
+                to: aside.clone()
+            })
+        );
+        assert!(!sums.exists());
+        assert_eq!(std::fs::read(&aside).unwrap(), old);
+
+        // A second one does not overwrite the first.
+        let older = old_format_sidecar(3);
+        std::fs::write(&sums, &older).unwrap();
+        let found = log.inspect_checksum_sidecar().unwrap();
+        let repaired = log.repair_checksum_sidecar(&found).unwrap();
+        let second = dir.path().join("x.sums.old-format.1");
+        assert_eq!(
+            repaired,
+            Some(ChecksumSidecarRepair::MovedOldFormat {
+                from: sums.clone(),
+                to: second.clone()
+            })
+        );
+        assert_eq!(std::fs::read(&aside).unwrap(), old);
+        assert_eq!(std::fs::read(&second).unwrap(), older);
+
+        // New records start a fresh, checked sidecar.
+        log.append(make_id(3, 1), &[3u8; 40]).unwrap();
+        assert!(log.verify_checksum(3, &[3u8; 40]).unwrap());
+    }
+
+    // A current sidecar with 12 records is 8 + 12 * 60 = 728 = 14 * 52 bytes:
+    // with its header hit it has the old format's length. It must still be
+    // refused, not moved aside.
+    #[test]
+    fn a_current_sidecar_with_a_damaged_header_is_not_taken_for_the_old_format() {
+        let dir = TestDir::new("sums_header_52");
+        let log = StateHistoryLog::open_with_magic(dir.path(), "x", 7).unwrap();
+        for block in 1..=12u32 {
+            log.append(make_id(block, 1), &[block as u8; 40]).unwrap();
+        }
+        let sums = dir.path().join("x.sums");
+        let mut bytes = std::fs::read(&sums).unwrap();
+        assert_eq!(bytes.len() as u64 % OLD_CHECKSUM_RECORD_SIZE, 0);
+        bytes[0] ^= 0x01;
+        std::fs::write(&sums, &bytes).unwrap();
+
+        assert_sidecar_blamed(log.inspect_checksum_sidecar(), "flipped header");
+        assert_eq!(std::fs::read(&sums).unwrap(), bytes);
+    }
+
+    #[test]
+    fn header_less_files_that_are_not_clean_old_format_are_refused() {
+        let (_dir, log, sums) = two_entries_with_sidecar("sums_not_old");
+        for (what, bytes) in [
+            ("three bytes", vec![0xab; 3]),
+            ("one old record and a bit", {
+                let mut bytes = old_format_sidecar(1);
+                bytes.push(0);
+                bytes
+            }),
+        ] {
+            std::fs::write(&sums, &bytes).unwrap();
+            assert_sidecar_blamed(log.inspect_checksum_sidecar(), what);
+            assert_eq!(std::fs::read(&sums).unwrap(), bytes, "{what}");
+        }
+    }
+
+    // Rehearsal finding: one flipped byte in the sidecar refused a good log with
+    // a message blaming the log. Wherever the byte lands, the record must fail
+    // its own check and the sidecar must take the blame.
+    #[test]
+    fn one_flipped_byte_in_the_sidecar_blames_the_sidecar_and_not_the_log() {
+        let len = {
+            let (_dir, _log, sums) = two_entries_with_sidecar("sums_len");
+            std::fs::metadata(sums).unwrap().len()
+        };
+        let last_record = len - CHECKSUM_RECORD_SIZE;
+        for at in [
+            0,                                      // format header
+            last_record,                            // block number
+            last_record + 6,                        // position
+            last_record + 14,                       // size
+            last_record + 30,                       // payload digest
+            last_record + CHECKSUM_RECORD_SIZE - 1, // the record's own check
+        ] {
+            let (dir, log, sums) = two_entries_with_sidecar("sums_flip");
+            let mut bytes = std::fs::read(&sums).unwrap();
+            bytes[at as usize] ^= 0x01;
+            std::fs::write(&sums, bytes).unwrap();
+
+            assert_sidecar_blamed(log.verify_checksum(2, &[2u8; 40]), &format!("byte {at}"));
+            drop(dir);
+        }
+    }
+
+    // A cut inside the last record is what a power cut leaves: the newest
+    // entry loses its record, the earlier ones keep theirs and stay enforced.
+    #[test]
+    fn a_sidecar_cut_inside_its_last_record_is_a_torn_tail() {
+        let (_dir, log, sums) = two_entries_with_sidecar("sums_truncated");
+        let len = std::fs::metadata(&sums).unwrap().len();
+        for cut in [1, 10, CHECKSUM_RECORD_SIZE - 1] {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&sums)
+                .unwrap()
+                .set_len(len - cut)
+                .unwrap();
+            let found = log.inspect_checksum_sidecar().unwrap();
+            assert_eq!(
+                found,
+                ChecksumSidecar::TornTail {
+                    records_end: len - CHECKSUM_RECORD_SIZE,
+                    len: len - cut
+                },
+                "cut {cut}"
+            );
+            assert!(!log.verify_checksum_in(&found, 2, &[2u8; 40]).unwrap());
+            assert!(matches!(
+                log.verify_checksum_in(&found, 1, &[7u8; 40]),
+                Err(ShLogError::Corrupt(_))
+            ));
+        }
+        // Shorter than the format header.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&sums)
+            .unwrap()
+            .set_len(3)
+            .unwrap();
+        assert_sidecar_blamed(log.verify_checksum(2, &[2u8; 40]), "cut into header");
+    }
+
+    // A crash after the log append but before the sidecar write leaves the
+    // sidecar one whole record short (or, on the very first entry, empty).
+    // That is absence, not damage, and must keep starting.
+    #[test]
+    fn a_sidecar_missing_its_newest_records_is_not_damage() {
+        let (_dir, log, sums) = two_entries_with_sidecar("sums_short");
+        let len = std::fs::metadata(&sums).unwrap().len();
+        let file = std::fs::OpenOptions::new().write(true).open(&sums).unwrap();
+        file.set_len(len - CHECKSUM_RECORD_SIZE).unwrap();
+        assert!(log.verify_checksum(2, &[2u8; 40]).is_ok());
+        assert!(log.verify_checksum(1, &[1u8; 40]).is_ok());
+        file.set_len(CHECKSUM_HEADER.len() as u64).unwrap();
+        assert!(log.verify_checksum(1, &[1u8; 40]).is_ok());
+        file.set_len(0).unwrap();
+        assert!(log.verify_checksum(1, &[1u8; 40]).is_ok());
+        // An empty sidecar gets its header back on the next append.
+        log.append(make_id(3, 1), &[3u8; 40]).unwrap();
+        assert!(log.verify_checksum(3, &[3u8; 40]).is_ok());
+        assert!(log.verify_checksum(3, &[4u8; 40]).is_err());
     }
 }

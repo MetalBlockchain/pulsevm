@@ -99,8 +99,13 @@ pub fn newaccount(
     )?;
     db.create_account_metadata(create.name.as_u64(), false)?;
 
-    validate_authority_precondition(db, &create.owner)?;
-    validate_authority_precondition(db, &create.active)?;
+    // Releases before the v4 rule accepted WebAuthn keys here without the
+    // WEBAUTHN_KEY feature, so blocks below the activation height must keep
+    // doing so or a replaying node would reject history those nodes built.
+    let enforce_webauthn_feature =
+        context.protocol_feature_enabled(ProtocolFeature::WebAuthnAuthorityKeys);
+    validate_authority_precondition(db, &create.owner, enforce_webauthn_feature)?;
+    validate_authority_precondition(db, &create.active, enforce_webauthn_feature)?;
 
     AuthorizationManager::create_permission(
         db,
@@ -151,6 +156,15 @@ pub fn newaccount(
     Ok(())
 }
 
+/// Whether `setcode` accepts a module with a WASM start section at this block.
+///
+/// The protocol schedule, rather than the node's replay mode, controls this
+/// rule for ordinary deployments. XPR native replay keeps its dedicated
+/// validator below.
+pub(crate) fn start_sections_allowed(context: &ApplyContext) -> Result<bool, ChainError> {
+    Ok(context.protocol_feature_enabled(ProtocolFeature::WasmStartSection))
+}
+
 pub fn setcode(
     context: &mut ApplyContext,
     db: &mut Database,
@@ -187,7 +201,7 @@ pub fn setcode(
                 act.code.as_slice(),
                 maximum_section_elements,
             )
-        } else if context.protocol_feature_enabled(ProtocolFeature::WasmStartSection) {
+        } else if start_sections_allowed(context)? {
             pulsevm_wasm_validation::validate_wasm_with_start_section(act.code.as_slice())
         } else {
             pulsevm_wasm_validation::validate_wasm(act.code.as_slice())
@@ -334,7 +348,13 @@ pub fn updateauth(
         )?;
     }
 
-    validate_authority_precondition(db, &update.auth)?;
+    // The previous release never checked authority keys here either (the check
+    // arrived in the same change as the newaccount one), so below the v4
+    // activation height a block that updates an authority with a WebAuthn key
+    // must still be accepted by a node replaying it.
+    let enforce_webauthn_feature =
+        context.protocol_feature_enabled(ProtocolFeature::WebAuthnAuthorityKeys);
+    validate_authority_precondition(db, &update.auth, enforce_webauthn_feature)?;
 
     let requested = PermissionLevel::new(update.account.as_u64(), update.permission.as_u64());
 
@@ -526,7 +546,17 @@ pub fn unlinkauth(
     Ok(())
 }
 
-fn validate_authority_precondition(db: &mut Database, auth: &Authority) -> Result<(), ChainError> {
+fn validate_authority_precondition(
+    db: &mut Database,
+    auth: &Authority,
+    enforce_webauthn_feature: bool,
+) -> Result<(), ChainError> {
+    if enforce_webauthn_feature {
+        crate::chain::authorization_manager::validate_protocol_key_features(
+            db,
+            &auth.keys().iter().map(|key| key.key.clone()).collect(),
+        )?;
+    }
     for a in auth.accounts() {
         // C++ does a throwing `get<account_object>` purely to assert existence;
         // is_account is the same predicate and is served off the arena.
@@ -558,4 +588,30 @@ fn validate_authority_precondition(db: &mut Database, auth: &Authority) -> Resul
         })?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod authority_feature_tests {
+    use super::*;
+
+    #[test]
+    fn account_authority_cannot_install_webauthn_before_activation() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut db = Database::new(dir.path().to_str().unwrap(), 64 * 1024 * 1024).unwrap();
+        let authority = Authority::new(
+            1,
+            vec![crate::authority::KeyWeight::new(
+                pulsevm_crypto::AuthorityPublicKey::WebAuthn {
+                    point: [2; 33],
+                    user_presence: 1,
+                    rpid: "example.com".into(),
+                },
+                1,
+            )],
+            vec![],
+            vec![],
+        );
+        let error = validate_authority_precondition(&mut db, &authority, true).unwrap_err();
+        assert!(error.to_string().contains("WEBAUTHN_KEY"));
+    }
 }

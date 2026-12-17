@@ -65,7 +65,7 @@ mod net_tests {
     fn assert_block_net_exceeded(result: Result<TransactionTrace, ChainError>) {
         match result {
             Ok(_) => panic!("expected block net limit error, got success"),
-            Err(ChainError::TransactionError(msg)) => assert!(
+            Err(ChainError::BlockResourceExhausted(msg)) => assert!(
                 msg.contains("not enough space left in block"),
                 "unexpected error message: {msg}"
             ),

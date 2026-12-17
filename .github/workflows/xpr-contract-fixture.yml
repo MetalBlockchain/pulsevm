@@ -1,0 +1,39 @@
+name: XPR contract fixture integrity
+
+on:
+  pull_request:
+    paths:
+      - 'docker/handover/fixtures/xpr/system/**'
+      - 'scripts/ci/xpr-fixture/verify-system-contracts.py'
+      - '.github/workflows/xpr-contract-fixture.yml'
+  push:
+    branches: [ main ]
+    paths:
+      - 'docker/handover/fixtures/xpr/system/**'
+      - 'scripts/ci/xpr-fixture/verify-system-contracts.py'
+      - '.github/workflows/xpr-contract-fixture.yml'
+  schedule:
+    - cron: '23 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xpr-contract-fixture-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  rebuild:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout PulseVM
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # The upstream source repository is not available to GitHub-hosted
+      # runners. Validate the committed artifacts against the pinned source
+      # manifest; maintainers can still run rebuild-system-contracts.sh when
+      # they have a checkout of that source commit.
+      - name: Verify pinned contract fixture checksums
+        run: python3 scripts/ci/xpr-fixture/verify-system-contracts.py

@@ -44,6 +44,17 @@ pub struct Mempool {
     // transaction during block building are both cheap even when many entries
     // share the same five-minute deadline.
     expiration_counts: BTreeMap<u32, usize>,
+    // Transactions that failed execution against unchanged state, and the
+    // block height before which they must not be retried. A transaction that
+    // fails after admission used to be re-executed on every block for its whole
+    // lifetime (Paul, 2026-12-16: 250-305 attempts for one transaction, and a
+    // tenfold block rate for ten minutes). Backing off bounds that work without
+    // dropping the transaction: it stays pooled and is retried once the chain
+    // has moved on, which is when the state it depends on may have changed.
+    retry_not_before: HashMap<Id, u32>,
+    // Consecutive failed attempts per transaction, used to size the next
+    // backoff. Cleared with the deadline.
+    retry_failures: HashMap<Id, u32>,
 }
 
 /// Transactions detached from the live pool for block construction or
@@ -64,6 +75,14 @@ impl MempoolBatch {
 pub const MAX_MEMPOOL_SIZE: usize = 10000;
 /// Local, non-consensus retention bound. See `docs/mempool-admission.md` §6.
 pub const DEFAULT_MEMPOOL_TRANSACTION_TTL_SECS: u32 = 300;
+/// Blocks a transaction waits after its first failed attempt before it is
+/// retried. Doubles per consecutive failure up to
+/// `MAX_RETRY_BACKOFF_DOUBLINGS`, so a transaction that keeps failing costs a
+/// handful of attempts over its lifetime instead of one per block.
+pub const RETRY_BACKOFF_BLOCKS: u32 = 2;
+/// Cap on the doubling, so the backoff tops out at
+/// `RETRY_BACKOFF_BLOCKS << MAX_RETRY_BACKOFF_DOUBLINGS` blocks.
+pub const MAX_RETRY_BACKOFF_DOUBLINGS: u32 = 5;
 
 impl Mempool {
     pub fn new() -> Self {
@@ -73,6 +92,8 @@ impl Mempool {
             reserved_ids: HashSet::new(),
             expiration_by_id: HashMap::new(),
             expiration_counts: BTreeMap::new(),
+            retry_not_before: HashMap::new(),
+            retry_failures: HashMap::new(),
         }
     }
 
@@ -154,6 +175,8 @@ impl Mempool {
         if let Some(index) = self.transactions_list.iter().position(|x| x.id() == tx_id) {
             let transaction = self.transactions_list.remove(index).unwrap();
             self.transactions_map.remove(tx_id);
+            self.retry_not_before.remove(tx_id);
+            self.retry_failures.remove(tx_id);
             let expiration = self.expiration_by_id.remove(transaction.id());
             if let Some(expiration) = expiration {
                 self.remove_expiration(expiration);
@@ -163,6 +186,59 @@ impl Mempool {
 
     pub fn has_transactions(&self) -> bool {
         self.transactions_list.len() > 0
+    }
+
+    /// The pooled transactions in execution order. Used by push preflight to
+    /// replay the pending pool ahead of a new transaction, so a transaction
+    /// that depends on one already admitted is not refused against stale state.
+    pub fn transactions(&self) -> impl Iterator<Item = &PackedTransaction> {
+        self.transactions_list.iter()
+    }
+
+    /// Whether the pool holds a transaction that is due to be retried at
+    /// `block_num`. A transaction backing off after a failed attempt is still
+    /// pooled, but waking the builder for it would only re-run it against the
+    /// same state and fail again.
+    pub fn has_retryable_transactions(&self, block_num: u32) -> bool {
+        self.transactions_list
+            .iter()
+            .any(|transaction| self.is_retryable(transaction.id(), block_num))
+    }
+
+    /// Whether `tx_id` may be executed in the block at `block_num`. A
+    /// transaction with no recorded failure is always retryable.
+    pub fn is_retryable(&self, tx_id: &Id, block_num: u32) -> bool {
+        self.retry_not_before
+            .get(tx_id)
+            .is_none_or(|not_before| block_num >= *not_before)
+    }
+
+    /// Record that `tx_id` failed execution against the state at `block_num`,
+    /// so it is not retried until the chain has advanced past it. The delay
+    /// grows with consecutive failures, capped so a transaction is still
+    /// retried well inside its lifetime. The transaction stays pooled: this
+    /// bounds the work a failing transaction can cause, it does not drop it.
+    pub fn defer_retry(&mut self, tx_id: &Id, block_num: u32) {
+        let failures = self
+            .retry_failures
+            .get(tx_id)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        self.retry_failures.insert(*tx_id, failures);
+        // The first failure waits the base delay; each further one doubles it,
+        // up to the cap.
+        let doublings = failures.saturating_sub(1).min(MAX_RETRY_BACKOFF_DOUBLINGS);
+        let delay = RETRY_BACKOFF_BLOCKS.saturating_mul(1u32 << doublings);
+        self.retry_not_before
+            .insert(*tx_id, block_num.saturating_add(delay));
+    }
+
+    /// Forget any backoff for `tx_id`, so a transaction that is re-admitted
+    /// after being dropped starts fresh.
+    pub fn clear_retry_backoff(&mut self, tx_id: &Id) {
+        self.retry_not_before.remove(tx_id);
+        self.retry_failures.remove(tx_id);
     }
 
     pub fn contains(&self, tx_id: &Id) -> bool {
@@ -188,6 +264,8 @@ impl Mempool {
             reserved_ids: HashSet::new(),
             expiration_by_id: std::mem::take(&mut self.expiration_by_id),
             expiration_counts: std::mem::take(&mut self.expiration_counts),
+            retry_not_before: std::mem::take(&mut self.retry_not_before),
+            retry_failures: std::mem::take(&mut self.retry_failures),
         };
         let reservations = transactions.transactions_map.clone();
         self.reserved_ids.extend(reservations.iter().cloned());
@@ -275,6 +353,10 @@ impl Mempool {
             .map(|tx| tx.id().clone())
             .collect();
         self.expiration_by_id
+            .retain(|id, _| self.transactions_map.contains(id));
+        self.retry_not_before
+            .retain(|id, _| self.transactions_map.contains(id));
+        self.retry_failures
             .retain(|id, _| self.transactions_map.contains(id));
         self.expiration_counts.clear();
         let expirations: Vec<u32> = self.expiration_by_id.values().copied().collect();
@@ -513,5 +595,67 @@ mod tests {
         ));
         // A duplicate is still "already present", not a refusal.
         assert_eq!(mempool.try_add_transaction(tx(0)).unwrap(), false);
+    }
+
+    #[test]
+    fn a_failed_transaction_backs_off_and_is_not_retried_every_block() {
+        let mut mempool = Mempool::new();
+        let failing = tx(200);
+        mempool.add_transaction(failing.clone());
+
+        // A transaction with no recorded failure is retryable at any height.
+        assert!(mempool.is_retryable(failing.id(), 1));
+        assert!(mempool.has_retryable_transactions(1));
+
+        // After a failure at block 10 it is not retried until the backoff
+        // elapses, and the timer sees nothing to wake the builder for.
+        mempool.defer_retry(failing.id(), 10);
+        assert!(!mempool.is_retryable(failing.id(), 10));
+        assert!(!mempool.is_retryable(failing.id(), 11));
+        assert!(!mempool.has_retryable_transactions(11));
+        assert!(mempool.is_retryable(failing.id(), 12));
+        assert!(mempool.has_retryable_transactions(12));
+
+        // The transaction is still pooled: backing off bounds the work, it
+        // does not drop the transaction.
+        assert!(mempool.contains(failing.id()));
+    }
+
+    #[test]
+    fn consecutive_failures_grow_the_backoff_up_to_the_cap() {
+        let mut mempool = Mempool::new();
+        let failing = tx(201);
+        mempool.add_transaction(failing.clone());
+
+        let mut height = 10;
+        let mut delays = Vec::new();
+        for _ in 0..(MAX_RETRY_BACKOFF_DOUBLINGS + 3) {
+            mempool.defer_retry(failing.id(), height);
+            let next = (height..height + 1_000)
+                .find(|candidate| mempool.is_retryable(failing.id(), *candidate))
+                .expect("the backoff is bounded");
+            delays.push(next - height);
+            height = next;
+        }
+        // The first delay is the base, then it doubles, then it stops growing.
+        assert_eq!(delays[0], RETRY_BACKOFF_BLOCKS);
+        assert_eq!(delays[1], RETRY_BACKOFF_BLOCKS * 2);
+        let cap = RETRY_BACKOFF_BLOCKS << MAX_RETRY_BACKOFF_DOUBLINGS;
+        assert_eq!(*delays.last().unwrap(), cap);
+        assert!(delays.windows(2).all(|pair| pair[1] >= pair[0]));
+    }
+
+    #[test]
+    fn removing_a_transaction_clears_its_backoff() {
+        let mut mempool = Mempool::new();
+        let failing = tx(202);
+        mempool.add_transaction(failing.clone());
+        mempool.defer_retry(failing.id(), 10);
+        mempool.remove_transaction(failing.id());
+
+        // Re-admitted later, it starts fresh rather than inheriting the old
+        // failure count.
+        mempool.add_transaction(failing.clone());
+        assert!(mempool.is_retryable(failing.id(), 10));
     }
 }
