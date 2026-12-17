@@ -144,6 +144,13 @@ impl SharedChannel {
         *guard = Some(channel.clone());
         Ok(channel)
     }
+
+    /// Drop the cached channel so the next call reconnects. Used when a request
+    /// fails in a way that suggests the cached connection is stale (for example
+    /// the node restarted on a different port).
+    async fn invalidate(&self) {
+        *self.channel.lock().await = None;
+    }
 }
 
 /// A [`WarpSigner`] backed by MetalGo's `warp.Signer` service.
@@ -180,11 +187,15 @@ impl WarpSigner for GrpcWarpSigner {
             .bridge
             .block_on(async move {
                 let mut client = SignerClient::new(channel.get().await?);
-                let response = client
-                    .sign(request)
-                    .await
-                    .map_err(|e| ChainError::WarpError(format!("warp signer failed: {e}")))?;
-                Ok(response.into_inner().signature)
+                match client.sign(request).await {
+                    Ok(response) => Ok(response.into_inner().signature),
+                    Err(e) => {
+                        // The cached channel may be stale; drop it so the next
+                        // call reconnects.
+                        channel.invalidate().await;
+                        Err(ChainError::WarpError(format!("warp signer failed: {e}")))
+                    }
+                }
             })
             .map_err(|e| WarpSignerError::Transport(e.to_string()))?;
 
@@ -259,11 +270,22 @@ impl super::manager::WarpAggregator for GrpcWarpAggregator {
 /// A [`ValidatorSetSource`] backed by MetalGo's `validatorstate` service.
 ///
 /// Resolves a source chain id to its subnet, then fetches that subnet's
-/// canonical warp validator set at the current P-chain height. The set is what
+/// canonical warp validator set at the requested P-chain height. The set is what
 /// inbound message verification checks the aggregate signature against.
+///
+/// A validator set is a pure function of `(chain, height)`, so results are
+/// cached. Verification runs during block execution, and a cache hit keeps the
+/// common path free of network I/O.
+/// Cache key: (source chain id, P-chain height).
+type ValidatorSetCacheKey = ([u8; 32], u64);
+/// Cached validator set lookup result.
+type ValidatorSetCache =
+    std::collections::HashMap<ValidatorSetCacheKey, Option<CanonicalValidatorSet>>;
+
 pub struct GrpcValidatorSetSource {
     bridge: BlockingBridge,
     channel: SharedChannel,
+    cache: std::sync::Mutex<ValidatorSetCache>,
 }
 
 impl GrpcValidatorSetSource {
@@ -271,6 +293,7 @@ impl GrpcValidatorSetSource {
         GrpcValidatorSetSource {
             bridge,
             channel: SharedChannel::new(server_addr),
+            cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 }
@@ -281,10 +304,15 @@ impl ValidatorSetSource for GrpcValidatorSetSource {
         source_chain_id: &[u8; 32],
         p_chain_height: u64,
     ) -> Result<Option<CanonicalValidatorSet>, ChainError> {
+        let key = (*source_chain_id, p_chain_height);
+        if let Some(cached) = self.cache.lock().unwrap().get(&key) {
+            return Ok(cached.clone());
+        }
+
         let channel = self.channel.clone();
         let chain_id = source_chain_id.to_vec();
 
-        self.bridge.block_on(async move {
+        let result = self.bridge.block_on(async move {
             let mut client = ValidatorStateClient::new(channel.get().await?);
 
             let subnet_id = client
@@ -325,7 +353,10 @@ impl ValidatorSetSource for GrpcValidatorSetSource {
                 .collect::<Result<Vec<_>, _>>()?;
 
             Ok(Some(CanonicalValidatorSet::new(validators)))
-        })
+        })?;
+
+        self.cache.lock().unwrap().insert(key, result.clone());
+        Ok(result)
     }
 }
 
@@ -633,6 +664,23 @@ mod tests {
         // failure must surface as an error, not as "unknown chain".
         let source = GrpcValidatorSetSource::new(bridge, "127.0.0.1:1".to_string());
         assert!(source.validator_set(&CHAIN_ID, 10).is_err());
+    }
+
+    // A validator set is a pure function of (chain, height), so the source
+    // caches it: a second lookup at the same height must not hit the network.
+    #[test]
+    fn grpc_validator_source_caches_by_height() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let node = rt.block_on(TestNode::start());
+
+        let bridge = BlockingBridge::new().unwrap();
+        let source = GrpcValidatorSetSource::new(bridge, node.addr.clone());
+
+        let first = source.validator_set(&CHAIN_ID, 10).unwrap().unwrap();
+        // Stop the server: a cache hit must still succeed.
+        drop(node);
+        let second = source.validator_set(&CHAIN_ID, 10).unwrap().unwrap();
+        assert_eq!(first.total_weight(), second.total_weight());
     }
 
     #[test]

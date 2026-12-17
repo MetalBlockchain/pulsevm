@@ -636,6 +636,10 @@ pub struct Controller {
     verified_blocks: HashMap<Id, SignedBlock>,
     // The chain ID supplied by MetalGo. It is retained as the transaction
     // signing ID for compatibility with existing deployments.
+    // The P-chain height each verified block was executed against. The accept
+    // fallback re-executes a block, and must use the same height it was verified
+    // at or warp verification would resolve a different validator set.
+    verified_p_chain_heights: HashMap<Id, u64>,
     chain_id: Id,
     // The MetalGo-assigned platform blockchain ID. Kept separately so APIs and
     // diagnostics can identify the host ID without conflating it with the
@@ -953,6 +957,11 @@ pub struct StateSummary {
 /// logs so a restart-after-sync can recover it (see `apply_state_snapshot`).
 const SYNCED_SCHEDULE_FILE: &str = "synced_schedule.bin";
 const WARP_OUTBOX_FILE: &str = "warp_outbox.bin";
+/// Maximum number of emitted warp messages retained for relayers. The outbox is
+/// a convenience for fetching recent messages, not an archive: a relayer that
+/// misses a message can re-derive it from the block. Bounding it keeps the
+/// persisted file and the in-memory map from growing without limit.
+const WARP_OUTBOX_CAPACITY: usize = 4096;
 const WARP_OUTBOX_MAGIC: &[u8; 8] = b"PVMWRP01";
 const SYNCED_SCHEDULE_MAGIC: &[u8; 8] = b"PVMSCH01";
 
@@ -1160,6 +1169,7 @@ impl Controller {
             preferred_id: Id::default(),
             db: Database::default(),
             verified_blocks: HashMap::new(),
+            verified_p_chain_heights: HashMap::new(),
             chain_id: Id::default(),
             platform_chain_id: Id::default(),
             genesis_chain_id: Id::default(),
@@ -2359,6 +2369,8 @@ impl Controller {
         // chain unwinds past it.
         self.finalize_block_resources(block.block_num())?;
         self.verified_blocks.insert(block_id, block.clone());
+        self.verified_p_chain_heights
+            .insert(block_id, self.warp_p_chain_height());
         self.pending_chain.push(PendingBlock {
             id: block_id,
             parent: self.preferred_id,
@@ -2709,6 +2721,8 @@ impl Controller {
 
         let block_id = block.id()?;
         self.verified_blocks.insert(block_id, block.clone());
+        self.verified_p_chain_heights
+            .insert(block_id, self.warp_p_chain_height());
 
         // Retain the executed block on the pending chain so `accept_block` can
         // commit it without re-executing. The arena session stays open in lockstep.
@@ -2860,6 +2874,12 @@ impl Controller {
             // Fallback accept re-executes from scratch. This is a rare path (a
             // fork sibling won, or nothing was pending) and it is not guaranteed
             // that this block came through `verify_block` here, so check.
+            //
+            // Re-execute at the height this block was verified at, so warp
+            // verification resolves the same validator set it did then.
+            if let Some(height) = self.verified_p_chain_heights.get(block_id).copied() {
+                self.set_warp_p_chain_height(height);
+            }
             match self.execute_block(
                 &block,
                 &block_status,
@@ -2933,6 +2953,7 @@ impl Controller {
             )));
         }
         self.verified_blocks.remove(block_id);
+        self.verified_p_chain_heights.remove(block_id);
         self.last_accepted_block = block.clone();
         self.last_accepted_block_id = accepted_block_id;
         self.header_signing_state = accepted_signing_state;
@@ -2949,6 +2970,7 @@ impl Controller {
             }
         }
         if outbox_changed {
+            self.prune_warp_outbox();
             self.persist_warp_outbox()?;
         }
         for upgrade in self
@@ -4710,6 +4732,7 @@ impl Controller {
         self.last_accepted_block_id = block_id;
         self.preferred_id = block_id;
         self.verified_blocks.clear();
+        self.verified_p_chain_heights.clear();
         // The cache commits to the pre-sync tip; drop it.
         self.snapshot_cache = None;
         self.clear_state_sync_install_marker()?;
@@ -4882,6 +4905,19 @@ impl Controller {
         temp.persist(&target).map_err(|error| {
             ChainError::InternalError(format!(
                 "install migration header state at {}: {}",
+    /// Drop the oldest outbox entries once the map exceeds its capacity. The
+    /// map is ordered by message id, not by emission order, so this evicts an
+    /// arbitrary-but-deterministic subset; the outbox is a convenience cache,
+    /// not a consensus structure.
+    fn prune_warp_outbox(&mut self) {
+        while self.warp_outbox.len() > WARP_OUTBOX_CAPACITY {
+            let Some(oldest) = self.warp_outbox.keys().next().copied() else {
+                break;
+            };
+            self.warp_outbox.remove(&oldest);
+        }
+    }
+
     /// Persist the warp outbox beside the chain logs so emitted messages survive
     /// a restart. The file is rewritten atomically on each accept that emits a
     /// message.
@@ -5057,10 +5093,18 @@ impl Controller {
         self.warp_outbox.get(id).cloned()
     }
 
-    /// All unsigned warp messages emitted by accepted blocks, in id order.
-    pub fn warp_messages(&self) -> Vec<([u8; 32], Vec<u8>)> {
-        self.warp_outbox
-            .iter()
+    /// Unsigned warp messages emitted by accepted blocks, in id order, starting
+    /// after `after` (exclusive) and returning at most `limit`.
+    pub fn warp_messages(
+        &self,
+        after: Option<[u8; 32]>,
+        limit: usize,
+    ) -> Vec<([u8; 32], Vec<u8>)> {
+        let iter: Box<dyn Iterator<Item = (&[u8; 32], &Vec<u8>)>> = match after {
+            Some(after) => Box::new(self.warp_outbox.range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))),
+            None => Box::new(self.warp_outbox.iter()),
+        };
+        iter.take(limit)
             .map(|(id, bytes)| (*id, bytes.clone()))
             .collect()
     }
@@ -5075,21 +5119,26 @@ impl Controller {
         let signer = manager
             .signer()
             .ok_or_else(|| ChainError::WarpError("node has no warp signing key".into()))?;
-        crate::chain::warp::answer_signature_request(signer.as_ref(), request_body)
-            .map_err(|e| ChainError::WarpError(e.to_string()))
+        crate::chain::warp::answer_signature_request(
+            signer.as_ref(),
+            manager.network_id(),
+            manager.source_chain_id(),
+            request_body,
+        )
+        .map_err(|e| ChainError::WarpError(e.to_string()))
     }
 
-    /// Request an aggregate signature over an emitted message from this chain's
-    /// subnet validators, returning the serialized signed message.
+    /// Resolve everything needed to aggregate a signature over an emitted
+    /// message: the warp manager and the parsed unsigned message.
     ///
-    /// This is a relayer operation, not a consensus one: it performs a
-    /// peer-to-peer round trip and its result depends on which validators
-    /// respond, so it must never run during block execution.
-    pub fn aggregate_warp_message(
+    /// Aggregation itself is a peer-to-peer round trip, so the caller must drop
+    /// the controller lock before performing it. This method exists so the
+    /// lookup happens under the lock and the network call does not.
+    pub fn warp_aggregation_context(
         &self,
         message_id: &[u8; 32],
         p_chain_height: Option<u64>,
-    ) -> Result<Vec<u8>, ChainError> {
+    ) -> Result<(Arc<WarpManager>, crate::chain::warp::UnsignedMessage), ChainError> {
         let message_bytes = self.warp_outbox.get(message_id).ok_or_else(|| {
             ChainError::WarpError(format!(
                 "warp message {} not found",
@@ -5104,10 +5153,10 @@ impl Controller {
             .warp_manager()
             .ok_or_else(|| ChainError::WarpError("cross-chain messaging is not configured".into()))?;
         let manager = match p_chain_height {
-            Some(height) => (**manager).clone().with_p_chain_height(height),
-            None => (**manager).clone(),
+            Some(height) => Arc::new((**manager).clone().with_p_chain_height(height)),
+            None => manager.clone(),
         };
-        manager.aggregate(&unsigned, Vec::new(), manager.subnet_id())
+        Ok((manager, unsigned))
     }
 
     pub fn get_block(&self, id: Id) -> Result<Option<SignedBlock>, ChainError> {
@@ -5201,6 +5250,14 @@ impl Controller {
     ///
     /// Must be called before executing a block (build, verify, or accept) with
     /// the height MetalGo supplied for that block.
+    /// The P-chain height the warp manager is currently configured with.
+    pub fn warp_p_chain_height(&self) -> u64 {
+        self.wasm_runtime
+            .warp_manager()
+            .map(|manager| manager.p_chain_height())
+            .unwrap_or(0)
+    }
+
     pub fn set_warp_p_chain_height(&mut self, p_chain_height: u64) {
         let Some(manager) = self.wasm_runtime.warp_manager().cloned() else {
             return;
@@ -12516,13 +12573,13 @@ mod tests {
         )?);
         let block = controller.build_block(&mut mempool).await?;
         assert!(
-            controller.warp_messages().is_empty(),
+            controller.warp_messages(None, usize::MAX).is_empty(),
             "a built-but-unaccepted block must not publish warp messages"
         );
 
         controller.accept_block(&block.id()?, &mut mempool)?;
 
-        let messages = controller.warp_messages();
+        let messages = controller.warp_messages(None, usize::MAX);
         assert_eq!(messages.len(), 1, "accept must publish the emitted message");
         let (id, bytes) = &messages[0];
         let unsigned = crate::chain::warp::UnsignedMessage::from_bytes(bytes)
@@ -12574,7 +12631,7 @@ mod tests {
         let block = controller.build_block(&mut mempool).await?;
         controller.accept_block(&block.id()?, &mut mempool)?;
 
-        let before = controller.warp_messages();
+        let before = controller.warp_messages(None, usize::MAX);
         assert_eq!(before.len(), 1, "accept must publish the emitted message");
         let (id, bytes) = before[0].clone();
         controller.shutdown()?;
@@ -12654,10 +12711,85 @@ mod tests {
         Ok(())
     }
 
+    // The outbox is bounded: once it exceeds capacity the oldest entries are
+    // evicted so the persisted file cannot grow without limit.
+    #[test]
+    fn warp_outbox_is_bounded() {
+        let mut controller = Controller::new();
+        for i in 0..(WARP_OUTBOX_CAPACITY + 10) {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            controller.warp_outbox.insert(id, vec![1, 2, 3]);
+        }
+        controller.prune_warp_outbox();
+        assert_eq!(controller.warp_outbox.len(), WARP_OUTBOX_CAPACITY);
+    }
+
+    // The list accessor paginates: a caller passes the last id it saw and gets
+    // the next page.
+    #[test]
+    fn warp_messages_paginates() {
+        let mut controller = Controller::new();
+        for i in 0..5u8 {
+            let mut id = [0u8; 32];
+            id[0] = i;
+            controller.warp_outbox.insert(id, vec![i]);
+        }
+
+        let first = controller.warp_messages(None, 2);
+        assert_eq!(first.len(), 2);
+        let second = controller.warp_messages(Some(first[1].0), 2);
+        assert_eq!(second.len(), 2);
+        assert!(second[0].0 > first[1].0);
+        let third = controller.warp_messages(Some(second[1].0), 2);
+        assert_eq!(third.len(), 1);
+    }
+
+    // The accept fallback re-executes a block that is not the retained front.
+    // It must run at the P-chain height the block was verified at, not whatever
+    // height the node was last configured with.
+    #[tokio::test]
+    async fn accept_fallback_uses_verified_p_chain_height() -> Result<(), ChainError> {
+        let (mut controller, private_key, chain_id, _temp) = init_test_controller()?;
+        controller.configure_warp(
+            1,
+            [0xAA; 32],
+            None,
+            Arc::new(crate::chain::warp::StaticValidatorSource::new()),
+        );
+
+        let expiration = TimePointSec::new(TimePointSec::now().sec_since_epoch() + 60);
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(create_account_with_expiration(
+            &private_key,
+            Name::from_str("glenn")?,
+            chain_id,
+            expiration,
+        )?);
+
+        controller.set_warp_p_chain_height(7);
+        let block = controller.build_block(&mut mempool).await?;
+        let block_id = block.id()?;
+        assert_eq!(controller.verified_p_chain_heights.get(&block_id), Some(&7));
+
+        // Simulate the fallback: drop the retained pending state and change the
+        // configured height, then accept the block.
+        controller.clear_pending()?;
+        controller.set_warp_p_chain_height(99);
+        controller.accept_block(&block_id, &mut mempool)?;
+
+        assert_eq!(
+            controller.warp_p_chain_height(),
+            7,
+            "accept fallback must re-execute at the height the block was verified at"
+        );
+        Ok(())
+    }
+
     #[test]
     fn warp_outbox_starts_empty_and_round_trips() {
         let mut controller = Controller::new();
-        assert!(controller.warp_messages().is_empty());
+        assert!(controller.warp_messages(None, usize::MAX).is_empty());
         assert!(controller.get_warp_message(&[0u8; 32]).is_none());
 
         // Simulate an accepted block publishing a message.
@@ -12667,6 +12799,9 @@ mod tests {
         controller.warp_outbox.insert(id, bytes.clone());
 
         assert_eq!(controller.get_warp_message(&id), Some(bytes));
-        assert_eq!(controller.warp_messages(), vec![(id, unsigned.to_bytes())]);
+        assert_eq!(
+            controller.warp_messages(None, usize::MAX),
+            vec![(id, unsigned.to_bytes())]
+        );
     }
 }

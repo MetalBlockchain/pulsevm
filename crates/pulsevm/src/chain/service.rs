@@ -76,6 +76,9 @@ use crate::{
     },
 };
 
+/// Default page size for `pulsevm.getWarpMessages`.
+const DEFAULT_WARP_MESSAGE_PAGE: u32 = 100;
+
 /// Parse a warp message id from a hex string (with or without a `0x` prefix).
 fn parse_warp_message_id(message_id: &str) -> Result<[u8; 32], ErrorObjectOwned> {
     let hex_str = message_id.strip_prefix("0x").unwrap_or(message_id);
@@ -163,7 +166,11 @@ pub trait Rpc {
     async fn get_warp_message(&self, message_id: String) -> Result<Bytes, ErrorObjectOwned>;
 
     #[method(name = "pulsevm.getWarpMessages")]
-    async fn get_warp_messages(&self) -> Result<Vec<Bytes>, ErrorObjectOwned>;
+    async fn get_warp_messages(
+        &self,
+        after: Option<String>,
+        limit: Option<u32>,
+    ) -> Result<Vec<Bytes>, ErrorObjectOwned>;
 
     #[method(name = "pulsevm.aggregateWarpMessage")]
     async fn aggregate_warp_message(
@@ -886,10 +893,16 @@ impl RpcServer for RpcService {
             })
     }
 
-    async fn get_warp_messages(&self) -> Result<Vec<Bytes>, ErrorObjectOwned> {
+    async fn get_warp_messages(
+        &self,
+        after: Option<String>,
+        limit: Option<u32>,
+    ) -> Result<Vec<Bytes>, ErrorObjectOwned> {
+        let after = after.as_deref().map(parse_warp_message_id).transpose()?;
+        let limit = limit.unwrap_or(DEFAULT_WARP_MESSAGE_PAGE) as usize;
         let controller = self.controller.read().await;
         Ok(controller
-            .warp_messages()
+            .warp_messages(after, limit)
             .into_iter()
             .map(|(_, bytes)| Bytes::from(bytes))
             .collect())
@@ -901,9 +914,22 @@ impl RpcServer for RpcService {
         p_chain_height: Option<u64>,
     ) -> Result<Bytes, ErrorObjectOwned> {
         let id = parse_warp_message_id(&message_id)?;
-        let controller = self.controller.read().await;
-        controller
-            .aggregate_warp_message(&id, p_chain_height)
+
+        // Resolve the message and manager under the lock, then drop it: the
+        // aggregation below is a peer-to-peer round trip that can take seconds,
+        // and holding the controller lock across it would stall block
+        // production and verification.
+        let (manager, unsigned) = {
+            let controller = self.controller.read().await;
+            controller
+                .warp_aggregation_context(&id, p_chain_height)
+                .map_err(|e| {
+                    ErrorObjectOwned::owned(500, "warp_aggregation_failed", Some(e.to_string()))
+                })?
+        };
+
+        manager
+            .aggregate(&unsigned, Vec::new(), manager.subnet_id())
             .map(Bytes::from)
             .map_err(|e| {
                 ErrorObjectOwned::owned(500, "warp_aggregation_failed", Some(e.to_string()))

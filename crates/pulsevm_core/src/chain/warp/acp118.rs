@@ -25,17 +25,23 @@ use super::{
 /// MetalGo's `p2p.SignatureRequestHandlerID`, the ACP-118 protocol identifier.
 pub const SIGNATURE_REQUEST_HANDLER_ID: u64 = 2;
 
+/// Upper bound on a signature request body. A request carries one unsigned
+/// message; anything larger is rejected before decoding so a peer cannot force
+/// an unbounded allocation.
+pub const MAX_SIGNATURE_REQUEST_LEN: usize = 64 * 1024;
+
 /// Failure to decode or answer an ACP-118 signature request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Acp118Error {
-    /// The request did not carry the ACP-118 handler id.
-    WrongHandler,
     /// The request body was not a valid `SignatureRequest`.
     MalformedRequest(String),
     /// The message could not be parsed.
     MalformedMessage(String),
-    /// This node has no signing key.
-    NoSigner,
+    /// The message was not addressed to this chain on this network.
+    WrongMessageContext {
+        network_id: u32,
+        source_chain_id: [u8; 32],
+    },
     /// Signing failed.
     SignFailed(String),
 }
@@ -43,10 +49,16 @@ pub enum Acp118Error {
 impl core::fmt::Display for Acp118Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Acp118Error::WrongHandler => write!(f, "not an ACP-118 signature request"),
             Acp118Error::MalformedRequest(m) => write!(f, "malformed signature request: {m}"),
             Acp118Error::MalformedMessage(m) => write!(f, "malformed warp message: {m}"),
-            Acp118Error::NoSigner => write!(f, "node has no warp signing key"),
+            Acp118Error::WrongMessageContext {
+                network_id,
+                source_chain_id,
+            } => write!(
+                f,
+                "message is for network {network_id} chain {} and is not this chain's to sign",
+                hex::encode(source_chain_id)
+            ),
             Acp118Error::SignFailed(m) => write!(f, "failed to sign warp message: {m}"),
         }
     }
@@ -79,16 +91,36 @@ pub fn parse_handler_id(request: &[u8]) -> Option<(u64, &[u8])> {
 ///
 /// The caller must have already checked that the request is addressed to
 /// [`SIGNATURE_REQUEST_HANDLER_ID`].
+///
+/// Only messages this chain is entitled to sign are answered: the message must
+/// be for this Avalanche network and name this chain as its source. Without that
+/// check any peer could use the node as a signing oracle for arbitrary
+/// messages.
 pub fn answer_signature_request(
     signer: &dyn WarpSigner,
+    network_id: u32,
+    source_chain_id: [u8; 32],
     request_body: &[u8],
 ) -> Result<Vec<u8>, Acp118Error> {
-    let request = prost::Message::decode(request_body)
+    if request_body.len() > MAX_SIGNATURE_REQUEST_LEN {
+        return Err(Acp118Error::MalformedRequest(format!(
+            "request is {} bytes, limit is {MAX_SIGNATURE_REQUEST_LEN}",
+            request_body.len()
+        )));
+    }
+
+    let request: SignatureRequest = prost::Message::decode(request_body)
         .map_err(|e| Acp118Error::MalformedRequest(e.to_string()))?;
-    let request: SignatureRequest = request;
 
     let unsigned = UnsignedMessage::from_bytes(&request.message)
         .map_err(|e| Acp118Error::MalformedMessage(e.to_string()))?;
+
+    if unsigned.network_id != network_id || unsigned.source_chain_id != source_chain_id {
+        return Err(Acp118Error::WrongMessageContext {
+            network_id: unsigned.network_id,
+            source_chain_id: unsigned.source_chain_id,
+        });
+    }
 
     let signature = signer
         .sign(&unsigned)
@@ -133,7 +165,7 @@ mod tests {
         let message = UnsignedMessage::new(1, [2u8; 32], b"payload".to_vec());
         let body = encode_request(&message);
 
-        let response_bytes = answer_signature_request(&signer, &body).unwrap();
+        let response_bytes = answer_signature_request(&signer, 1, [2u8; 32], &body).unwrap();
         let response: SignatureResponse =
             prost::Message::decode(response_bytes.as_slice()).unwrap();
 
@@ -149,8 +181,39 @@ mod tests {
     fn rejects_malformed_request() {
         let signer = LocalBlsSigner::from_ikm(&[9u8; 32]).unwrap();
         assert!(matches!(
-            answer_signature_request(&signer, &[0xff, 0xff, 0xff]),
+            answer_signature_request(&signer, 1, [2u8; 32], &[0xff, 0xff, 0xff]),
             Err(Acp118Error::MalformedRequest(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_oversized_request() {
+        let signer = LocalBlsSigner::from_ikm(&[9u8; 32]).unwrap();
+        let body = vec![0u8; MAX_SIGNATURE_REQUEST_LEN + 1];
+        assert!(matches!(
+            answer_signature_request(&signer, 1, [2u8; 32], &body),
+            Err(Acp118Error::MalformedRequest(_))
+        ));
+    }
+
+    /// A peer must not be able to use this node as a signing oracle for a
+    /// message that belongs to another chain or network.
+    #[test]
+    fn rejects_message_for_another_chain() {
+        let signer = LocalBlsSigner::from_ikm(&[9u8; 32]).unwrap();
+
+        // Wrong source chain.
+        let other_chain = UnsignedMessage::new(1, [3u8; 32], b"payload".to_vec());
+        assert!(matches!(
+            answer_signature_request(&signer, 1, [2u8; 32], &encode_request(&other_chain)),
+            Err(Acp118Error::WrongMessageContext { .. })
+        ));
+
+        // Wrong network.
+        let other_network = UnsignedMessage::new(2, [2u8; 32], b"payload".to_vec());
+        assert!(matches!(
+            answer_signature_request(&signer, 1, [2u8; 32], &encode_request(&other_network)),
+            Err(Acp118Error::WrongMessageContext { .. })
         ));
     }
 }

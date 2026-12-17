@@ -7,11 +7,10 @@
 //! needs:
 //!
 //! * [`WarpManager::emit`] — turn a contract's `(source_address, payload)` into an
-//!   [`UnsignedMessage`] addressed from this chain. The caller records it so the
-//!   node signs it and a relayer can carry it onward.
-//! * [`WarpManager::verify`] — check a fully-signed inbound [`Message`] against the
-//!   source subnet's validator set and hand the contract back the authenticated
-//!   payload.
+//!   [`UnsignedMessage`] addressed from this chain. The caller records it so the node signs it and
+//!   a relayer can carry it onward.
+//! * [`WarpManager::verify`] — check a fully-signed inbound [`Message`] against the source subnet's
+//!   validator set and hand the contract back the authenticated payload.
 //!
 //! Aggregating validator signatures into the [`Message`] is the relayer's job,
 //! not the VM's — the VM only *produces* unsigned messages and *verifies* signed
@@ -150,12 +149,6 @@ impl WarpManager {
         self
     }
 
-    /// Whether this node can request aggregate signatures from its subnet's
-    /// validators.
-    pub fn can_aggregate(&self) -> bool {
-        self.aggregator.is_some()
-    }
-
     /// Request an aggregate signature over `message` from the validators of
     /// `subnet_id`, returning the serialized signed message.
     ///
@@ -180,13 +173,6 @@ impl WarpManager {
             self.quorum_den,
             Some(self.p_chain_height),
         )
-    }
-
-    /// Override the quorum fraction (defaults to 67%).
-    pub fn with_quorum(mut self, numerator: u64, denominator: u64) -> Self {
-        self.quorum_num = numerator;
-        self.quorum_den = denominator;
-        self
     }
 
     pub fn network_id(&self) -> u32 {
@@ -242,6 +228,16 @@ impl WarpManager {
         }
 
         let source_chain_id = message.unsigned.source_chain_id;
+
+        // A message this chain emitted is not an inbound message. Accepting it
+        // would let a contract treat its own outbound message as authenticated
+        // input, which the reference warp precompile rejects.
+        if source_chain_id == self.source_chain_id {
+            return Err(ChainError::WarpError(
+                "message originates from this chain".into(),
+            ));
+        }
+
         let validators = self
             .validators
             .validator_set(&source_chain_id, self.p_chain_height)?
@@ -383,6 +379,25 @@ mod tests {
         let dest = dest_manager(set);
         let err = dest.verify(&signed.to_bytes()).unwrap_err();
         assert!(matches!(err, ChainError::WarpError(_)));
+    }
+
+    #[test]
+    fn verify_rejects_self_sourced_message() {
+        let (sks, set) = chain_a_validators();
+        // Chain A emits and signs its own message; verifying it on A must fail.
+        let source_mgr = WarpManager::new(
+            NETWORK,
+            CHAIN_A,
+            None,
+            Arc::new(StaticValidatorSource::new()),
+        );
+        let unsigned = source_mgr.emit(b"a".to_vec(), b"b".to_vec());
+        let signed = relayer_sign(&unsigned, &sks, &set);
+
+        let mut src = StaticValidatorSource::new();
+        src.insert(CHAIN_A, set);
+        let self_mgr = WarpManager::new(NETWORK, CHAIN_A, None, Arc::new(src));
+        assert!(self_mgr.verify(&signed.to_bytes()).is_err());
     }
 
     #[test]
