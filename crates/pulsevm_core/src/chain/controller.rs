@@ -12310,6 +12310,81 @@ mod tests {
             .expect("a funded payer is admitted");
         Ok(())
 
+    // A contract that emits a warp message via `pulse_send_warp_message`. The
+    // payload is the action data, so the test controls the message contents.
+    const SEND_WARP_WAT: &str = r#"
+        (module
+          (import "env" "action_data_size" (func $ads (result i32)))
+          (import "env" "read_action_data" (func $read (param i32 i32) (result i32)))
+          (import "env" "pulse_send_warp_message" (func $send (param i32 i32 i32)))
+          (memory 1)
+          (export "memory" (memory 0))
+          (func (export "apply") (param i64 i64 i64)
+            (local $len i32)
+            (local.set $len (call $ads))
+            (drop (call $read (i32.const 0) (local.get $len)))
+            (call $send (i32.const 0) (local.get $len) (i32.const 1024))))
+    "#;
+
+    // A message emitted by a contract is published to the outbox only when its
+    // block is accepted: a built-but-unaccepted block must not expose it.
+    #[tokio::test]
+    async fn emitted_warp_message_is_published_on_accept() -> Result<(), ChainError> {
+        let (mut controller, private_key, chain_id, _temp) = init_test_controller()?;
+        controller.configure_warp(
+            1,
+            [0xAA; 32],
+            None,
+            Arc::new(crate::chain::warp::StaticValidatorSource::new()),
+        );
+        let account = Name::from_str("warpemit")?;
+        let mut mempool = Mempool::new();
+
+        mempool.add_transaction(create_account(&private_key, account, chain_id)?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        mempool.add_transaction(set_code(
+            &private_key,
+            account,
+            crate::wat2wasm(SEND_WARP_WAT).expect("valid WAT"),
+            chain_id,
+        )?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        // Emit a message in a block, but do not accept it yet.
+        let payload = b"hello warp".to_vec();
+        mempool.add_transaction(call_contract(
+            &private_key,
+            account,
+            Name::from_str("emit")?,
+            &payload,
+            chain_id,
+        )?);
+        let block = controller.build_block(&mut mempool).await?;
+        assert!(
+            controller.warp_messages().is_empty(),
+            "a built-but-unaccepted block must not publish warp messages"
+        );
+
+        controller.accept_block(&block.id()?, &mut mempool)?;
+
+        let messages = controller.warp_messages();
+        assert_eq!(messages.len(), 1, "accept must publish the emitted message");
+        let (id, bytes) = &messages[0];
+        let unsigned = crate::chain::warp::UnsignedMessage::from_bytes(bytes)
+            .map_err(|e| ChainError::WarpError(e.to_string()))?;
+        assert_eq!(unsigned.id(), *id);
+        assert_eq!(unsigned.network_id, 1);
+        assert_eq!(unsigned.source_chain_id, chain_id.0.0);
+        assert_eq!(controller.get_warp_message(id), Some(bytes.clone()));
+
+        Ok(())
+    }
+
     #[test]
     fn warp_outbox_starts_empty_and_round_trips() {
         let mut controller = Controller::new();
