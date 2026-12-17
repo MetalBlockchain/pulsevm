@@ -370,7 +370,6 @@ doc = {"transfers": transfers, "cpu_limit_zero_errors": 0, "tx_cpu_cap": cap,
        "included_after_seconds": included_after,
        "submitted": ledger.get("submitted"),
        "admitted": ledger.get("admitted"),
-       "execution_failed": ledger.get("execution_failed", 0),
        "expired": ledger.get("expired"),
        "payer_cpu_limit": account["cpu_limit"]}
 pathlib.Path(output).write_text(json.dumps(doc, indent=2) + "\n")

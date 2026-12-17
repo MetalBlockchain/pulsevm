@@ -215,8 +215,16 @@ impl LeapError {
 
     /// The response body, in nodeos's `error_results` shape.
     pub fn body(&self, detail: &str) -> String {
+        self.body_with_http(self.http, detail)
+    }
+
+    /// The same body with a different HTTP status. nodeos answers a push whose
+    /// signature does not satisfy the authorization with HTTP 500 but keeps the
+    /// `unsatisfied_authorization` code (3090003); `get_required_keys` answers
+    /// 401 for the same condition (Paul, 2026-12-16).
+    pub fn body_with_http(&self, http: i32, detail: &str) -> String {
         json!({
-            "code": self.http,
+            "code": http,
             "message": self.message,
             "error": {
                 "code": self.code,

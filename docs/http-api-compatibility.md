@@ -188,7 +188,8 @@ failure and a body `code` equal to it:
 | `get_block`, `get_block_header`, `get_raw_block`: `block_num_or_id` that is a number past 2^32, a negative number (as Leap, which wraps it to a block number nobody has), or hex shorter than a block id | 400 | `unknown_block_exception` (3100002) |
 | `get_block`, `get_block_header`, `get_raw_block`: `block_num_or_id` that is empty, longer than 64 characters, or neither a number nor hex | 500 | `block_id_type_exception` (3010008) |
 | `get_block_info` with a `block_num` that is not a number (a block id, say) | 400 | `invalid_http_request` (3200006) |
-| Keys do not satisfy the declared authorization | 401 | `unsatisfied_authorization` (3090003) |
+| Keys do not satisfy the declared authorization (`get_required_keys`) | 401 | `unsatisfied_authorization` (3090003) |
+| Keys do not satisfy the declared authorization (a push route) | 500 | `unsatisfied_authorization` (3090003) |
 | Transaction expired (see the note on idle chains below) | 500 | `expired_tx_exception` (3040005) |
 | Expiration too far ahead | 500 | `tx_exp_too_far_exception` (3040006) |
 | Duplicate of an already included transaction | 409 | `tx_duplicate` (3040008) |
@@ -198,8 +199,9 @@ failure and a body `code` equal to it:
 | `get_required_keys` with no `transaction` | 500 | `transaction_type_exception` (3010006) |
 | `send_transaction2` with no `transaction` | 500 | `packed_transaction_type_exception` (3010010) |
 
-Submitting a transaction that is still waiting in the mempool is not an error:
-the route answers 200 with the same transaction id.
+Submitting a transaction that is still waiting in the mempool is a duplicate:
+the route answers 409 `tx_duplicate` (3040008), as nodeos does. A duplicate of
+an already included transaction answers the same.
 
 **Head time on an idle chain is up to `empty_block_interval_ms` old.** A client
 that sets expiration from a recent block's time (eosjs or `@proton/js` with

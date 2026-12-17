@@ -44,8 +44,8 @@ HEX64 = re.compile(r"\A[0-9a-f]{64}\Z")
 MSIG_PROPOSE_POINTS = {"60KB": 3_975_091, "200KB": 13_075_070}
 
 # C01 (Paul, 2026-12-13): the 200-transfer burst must finish including within
-# five consecutive blocks and a bounded latency, with no transfer ever read as
-# execution_failed. Five blocks is the observed worst case under gossip; the
+# five consecutive blocks and a bounded latency, with every transfer included
+# and none expired. Five blocks is the observed worst case under gossip; the
 # 60 s bound is two orders of magnitude above the observed 1-4 s, so it only
 # catches a burst that stalled.
 C01_MAX_BLOCKS = 5
@@ -166,13 +166,15 @@ def judge_cpu_burst(doc):
     _require(latency <= C01_MAX_LATENCY_SECONDS,
              f"burst took {latency}s to finish including, over the "
              f"{C01_MAX_LATENCY_SECONDS}s bound")
-    ledger_counts = {"submitted": 200, "admitted": 200,
-                     "execution_failed": 0, "expired": 0}
+    # A transfer that failed or was dropped shows up as `expired` or as a
+    # missing inclusion; `execution_failed` is no longer a status the node
+    # reports (Paul, 2026-12-16), so it is not checked here.
+    ledger_counts = {"submitted": 200, "admitted": 200, "expired": 0}
     for field, expected in ledger_counts.items():
         _require(doc.get(field) == expected,
                  f"post-cut burst ledger reports {field}={doc.get(field)!r}, "
-                 f"expected {expected}: a transfer failed, expired or never "
-                 "reached the chain")
+                 f"expected {expected}: a transfer expired or never reached "
+                 "the chain")
     limit = doc.get("payer_cpu_limit")
     _require(isinstance(limit, dict), "cpu burst evidence needs payer_cpu_limit")
     used = limit.get("used")
@@ -395,7 +397,7 @@ def self_test():
         "block_transfer_counts": [150, 50],
         "block_transfer_numbers": [11, 12],
         "included_after_seconds": 1.5,
-        "submitted": 200, "admitted": 200, "execution_failed": 0, "expired": 0,
+        "submitted": 200, "admitted": 200, "expired": 0,
         "payer_cpu_limit": {"used": 90_000, "max": 200_000},
     }
     check("200-transfer burst within caps passes", lambda: judge_cpu_burst(burst), True)
@@ -424,8 +426,9 @@ def self_test():
     check("a burst spanning nine heights fails", lambda: judge_cpu_burst(wide), False)
     slow = dict(burst, included_after_seconds=C01_MAX_LATENCY_SECONDS + 1)
     check("a burst over the latency bound fails", lambda: judge_cpu_burst(slow), False)
-    failed = dict(burst, execution_failed=1)
-    check("a transfer that failed and was dropped fails", lambda: judge_cpu_burst(failed), False)
+    dropped = dict(burst, admitted=199)
+    check("a transfer that never reached the chain fails",
+          lambda: judge_cpu_burst(dropped), False)
     expired = dict(burst, expired=1)
     check("a transfer that expired fails", lambda: judge_cpu_burst(expired), False)
     no_numbers = json.loads(json.dumps(burst))

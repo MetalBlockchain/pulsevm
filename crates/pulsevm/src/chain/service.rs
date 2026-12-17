@@ -1390,29 +1390,35 @@ impl RpcService {
             .admit_transaction(packed_trx.clone())
             .await
             .map_err(admission_error)?;
-        if newly_added {
-            // The transaction is in this node's pool, so the push has succeeded
-            // whatever happens to the relay. Answering 500 here told the sender
-            // their transaction had failed when it was admitted and would be
-            // built (Paul, 2026-12-16). A failed relay only costs propagation:
-            // the sender can re-push, and gossip from any other node still
-            // reaches the producers.
-            match Gossipable::new(GossipType::Transaction, packed_trx.clone()) {
-                Ok(gossipable_msg) => {
-                    if let Err(error) =
-                        NetworkManager::gossip(&self.network_manager, gossipable_msg).await
-                    {
-                        spdlog::warn!(
-                            "transaction {} was admitted but could not be relayed: {error}",
-                            packed_trx.id()
-                        );
-                    }
+        if !newly_added {
+            // The transaction is already in this node's pool (or in flight in a
+            // detached batch). nodeos answers a duplicate whose first copy is
+            // still pooled with 409 tx_duplicate, not 200 (Paul, 2026-12-16).
+            return Err(
+                TX_DUPLICATE.rpc_error(format!("duplicate transaction {}", packed_trx.id()))
+            );
+        }
+        // The transaction is in this node's pool, so the push has succeeded
+        // whatever happens to the relay. Answering 500 here told the sender
+        // their transaction had failed when it was admitted and would be
+        // built (Paul, 2026-12-16). A failed relay only costs propagation:
+        // the sender can re-push, and gossip from any other node still
+        // reaches the producers.
+        match Gossipable::new(GossipType::Transaction, packed_trx.clone()) {
+            Ok(gossipable_msg) => {
+                if let Err(error) =
+                    NetworkManager::gossip(&self.network_manager, gossipable_msg).await
+                {
+                    spdlog::warn!(
+                        "transaction {} was admitted but could not be relayed: {error}",
+                        packed_trx.id()
+                    );
                 }
-                Err(error) => spdlog::warn!(
-                    "transaction {} was admitted but could not be encoded for relay: {error}",
-                    packed_trx.id()
-                ),
             }
+            Err(error) => spdlog::warn!(
+                "transaction {} was admitted but could not be encoded for relay: {error}",
+                packed_trx.id()
+            ),
         }
 
         Ok(IssueTxResponse {
@@ -2657,10 +2663,6 @@ mod tests {
         assert_eq!(required_keys["required_keys"], serde_json::json!([]));
 
         let packed = newaccount_tx(&genesis_key, &genesis_key, "alice", &chain_id);
-        service
-            .admit_transaction(packed.clone())
-            .await
-            .expect("test transaction should be admitted before the HTTP request");
         let packed_json = serde_json::to_value(&packed).unwrap();
         let push_body = serde_json::json!({
             "signatures": packed_json["signatures"],
@@ -2676,8 +2678,9 @@ mod tests {
 
         let (code, duplicate) =
             nodeos_response(&service, "/v1/chain/send_transaction", &push_body).await;
-        assert_eq!(code, 200);
-        assert_eq!(duplicate["transaction_id"], pushed["transaction_id"]);
+        // nodeos answers a duplicate whose first copy is still pooled with 409
+        // tx_duplicate (Paul, 2026-12-16).
+        assert_typed(code, &duplicate, 409, 3_040_008, "tx_duplicate");
 
         let block = service.build_block().await.unwrap();
         service.note_accepted_block(&block);
@@ -3377,7 +3380,10 @@ mod tests {
             "{body}"
         );
 
-        // Signed by a key that cannot satisfy pulse@active.
+        // Signed by a key that cannot satisfy pulse@active. nodeos answers a
+        // push with HTTP 500 but keeps the unsatisfied_authorization code
+        // (3090003); get_required_keys answers 401 for the same condition
+        // (Paul, 2026-12-16).
         let wrong_key = action_tx(
             "pulse",
             TimePointSec::maximum(),
@@ -3385,7 +3391,7 @@ mod tests {
             &chain_id,
         );
         let (code, body) = push(push_body(&wrong_key)).await;
-        assert_typed(code, &body, 401, 3_090_003, "unsatisfied_authorization");
+        assert_typed(code, &body, 500, 3_090_003, "unsatisfied_authorization");
 
         // A malformed signature or packed body is a packed_transaction_type
         // exception, not a request-parse failure.

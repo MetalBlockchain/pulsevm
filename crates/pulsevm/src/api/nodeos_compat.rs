@@ -39,6 +39,7 @@ use crate::{
         TRANSACTION_EXCEPTION,
         TRANSACTION_TYPE,
         UNKNOWN_ENDPOINT,
+        UNSATISFIED_AUTHORIZATION,
     },
     chain::RpcService,
 };
@@ -389,6 +390,14 @@ fn rpc_failure(e: &ErrorObjectOwned) -> (i32, String) {
 /// is still a `transaction_exception` as far as a broadcaster is concerned.
 fn transaction_failure(e: &ErrorObjectOwned) -> (i32, String) {
     match LeapError::from_rpc(e) {
+        // nodeos answers a push whose signature does not satisfy the declared
+        // authorization with HTTP 500, keeping the unsatisfied_authorization
+        // code (3090003). `get_required_keys` answers 401 for the same
+        // condition, so the status is overridden here rather than in the
+        // shared type (Paul, 2026-12-16).
+        Some(typed) if typed.code == UNSATISFIED_AUTHORIZATION.code => {
+            (500, typed.body_with_http(500, e.message()))
+        }
         Some(typed) => (typed.http, typed.body(e.message())),
         None => (
             TRANSACTION_EXCEPTION.http,
