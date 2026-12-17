@@ -12711,6 +12711,226 @@ mod tests {
         Ok(())
     }
 
+    /// Deploy the Validator Manager contract and initialize it. Returns the
+    /// controller, the signing key, the chain id, and the contract account.
+    async fn deploy_validator_manager()
+    -> Result<(Controller, PrivateKey, Id, Name, TempDir), ChainError> {
+        let (mut controller, private_key, chain_id, temp) = init_test_controller()?;
+        controller.configure_warp(
+            1,
+            [0xAA; 32],
+            None,
+            Arc::new(crate::chain::warp::StaticValidatorSource::new()),
+        );
+        let account = Name::from_str("valmanager")?;
+        let mut mempool = Mempool::new();
+
+        mempool.add_transaction(create_account(&private_key, account, chain_id)?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let wasm = fs::read(root.join(
+            "contracts/validator_manager/target/wasm32-unknown-unknown/release/pulsevm_validator_manager.wasm",
+        ))
+        .expect("build the validator manager contract first");
+        mempool.add_transaction(set_code(&private_key, account, wasm, chain_id)?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        let mut init_data = vec![0x11u8; 32];
+        init_data.extend_from_slice(&[0x22u8; 32]);
+        mempool.add_transaction(call_contract_raw(
+            &private_key,
+            account,
+            Name::from_str("init")?,
+            init_data,
+            chain_id,
+        )?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        Ok((controller, private_key, chain_id, account, temp))
+    }
+
+    /// Register a validator and return its validation ID.
+    async fn register_validator(
+        controller: &mut Controller,
+        private_key: &PrivateKey,
+        chain_id: Id,
+        account: Name,
+        node_id: [u8; 20],
+        weight: u64,
+    ) -> Result<[u8; 32], ChainError> {
+        let mut mempool = Mempool::new();
+        let mut data = node_id.to_vec();
+        data.extend_from_slice(&[0x44u8; 48]);
+        data.extend_from_slice(&1_700_000_000u64.to_be_bytes());
+        data.extend_from_slice(&weight.to_be_bytes());
+        mempool.add_transaction(call_contract_raw(
+            private_key,
+            account,
+            Name::from_str("register")?,
+            data,
+            chain_id,
+        )?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        let messages = controller.warp_messages(None, usize::MAX);
+        let (_, bytes) = messages.last().expect("register emitted no message");
+        let unsigned = crate::chain::warp::UnsignedMessage::from_bytes(bytes)
+            .map_err(|e| ChainError::WarpError(e.to_string()))?;
+        let call = crate::chain::warp::AddressedCall::from_bytes(&unsigned.payload)
+            .map_err(|e| ChainError::WarpError(e.to_string()))?;
+        let mut id = [0u8; 32];
+        id.copy_from_slice(&call.payload[6..38]);
+        // The validation ID is sha256(payload), not the subnet id; recompute it.
+        let mut hasher = sha2::Sha256::new();
+        use sha2::Digest;
+        hasher.update(&call.payload);
+        let digest = hasher.finalize();
+        id.copy_from_slice(&digest);
+        Ok(id)
+    }
+
+    // A stale nonce must be rejected: the P-Chain requires nonce >= MinNonce.
+    #[tokio::test]
+    async fn validator_manager_rejects_stale_nonce() -> Result<(), ChainError> {
+        let (mut controller, private_key, chain_id, account, _temp) =
+            deploy_validator_manager().await?;
+        let validation_id = register_validator(
+            &mut controller,
+            &private_key,
+            chain_id,
+            account,
+            [0x33u8; 20],
+            100,
+        )
+        .await?;
+
+        // Apply a weight update at nonce 5, which sets MinNonce to 6.
+        let mut data = validation_id.to_vec();
+        data.extend_from_slice(&5u64.to_be_bytes());
+        data.extend_from_slice(&200u64.to_be_bytes());
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(call_contract_raw(
+            &private_key,
+            account,
+            Name::from_str("applyweight")?,
+            data,
+            chain_id,
+        )?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        // A nonce below MinNonce must fail.
+        let mut stale = validation_id.to_vec();
+        stale.extend_from_slice(&3u64.to_be_bytes());
+        stale.extend_from_slice(&300u64.to_be_bytes());
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(call_contract_raw(
+            &private_key,
+            account,
+            Name::from_str("applyweight")?,
+            stale,
+            chain_id,
+        )?);
+        let before = controller.warp_messages(None, usize::MAX).len();
+        let _ = controller.build_block(&mut mempool).await;
+        assert_eq!(
+            controller.warp_messages(None, usize::MAX).len(),
+            before,
+            "a stale nonce must not emit a warp message"
+        );
+        Ok(())
+    }
+
+    // Removing the last validator must be rejected.
+    #[tokio::test]
+    async fn validator_manager_rejects_removing_last_validator() -> Result<(), ChainError> {
+        let (mut controller, private_key, chain_id, account, _temp) =
+            deploy_validator_manager().await?;
+        let validation_id = register_validator(
+            &mut controller,
+            &private_key,
+            chain_id,
+            account,
+            [0x33u8; 20],
+            100,
+        )
+        .await?;
+
+        // Mark it active so removal is considered.
+        let mut confirm = validation_id.to_vec();
+        confirm.push(1);
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(call_contract_raw(
+            &private_key,
+            account,
+            Name::from_str("confirm")?,
+            confirm,
+            chain_id,
+        )?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        // Removing the only validator must fail.
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(call_contract_raw(
+            &private_key,
+            account,
+            Name::from_str("remove")?,
+            validation_id.to_vec(),
+            chain_id,
+        )?);
+        let before = controller.warp_messages(None, usize::MAX).len();
+        let _ = controller.build_block(&mut mempool).await;
+        assert_eq!(
+            controller.warp_messages(None, usize::MAX).len(),
+            before,
+            "removing the last validator must not emit a warp message"
+        );
+        Ok(())
+    }
+
+    // An unknown validator must be rejected.
+    #[tokio::test]
+    async fn validator_manager_rejects_unknown_validator() -> Result<(), ChainError> {
+        let (mut controller, private_key, chain_id, account, _temp) =
+            deploy_validator_manager().await?;
+
+        let mut data = [0x99u8; 32].to_vec();
+        data.extend_from_slice(&0u64.to_be_bytes());
+        data.extend_from_slice(&100u64.to_be_bytes());
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(call_contract_raw(
+            &private_key,
+            account,
+            Name::from_str("setweight")?,
+            data,
+            chain_id,
+        )?);
+        let before = controller.warp_messages(None, usize::MAX).len();
+        let _ = controller.build_block(&mut mempool).await;
+        assert_eq!(
+            controller.warp_messages(None, usize::MAX).len(),
+            before,
+            "an unknown validator must not emit a warp message"
+        );
+        Ok(())
+    }
+
     // The outbox must survive a restart: a relayer that fetched a message id
     // before the node restarted must still be able to fetch the message after.
     #[tokio::test]
