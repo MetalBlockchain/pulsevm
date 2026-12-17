@@ -635,9 +635,14 @@ if case_name == "normal":
                 continue
             error = body.get("error") if isinstance(body, dict) else None
             detail = push_error_detail(body)
-            if status != 500 or not isinstance(error, dict) or error.get("name") != "transaction_exception":
+            # A contract assert is nodeos's eosio_assert_message_exception
+            # (3050003); a refusal raised before execution stays the generic
+            # transaction_exception. Either is a refusal, not a node fault.
+            refusal_names = ("eosio_assert_message_exception", "transaction_exception")
+            if status != 500 or not isinstance(error, dict) or error.get("name") not in refusal_names:
                 fail(f"C13: {action} push at {node} did not answer 500 "
-                     f"transaction_exception: HTTP {status} {body}")
+                     f"eosio_assert_message_exception/transaction_exception: "
+                     f"HTTP {status} {body}")
             if not any(reason in detail for reason in expected_rejections[action]):
                 fail(f"C13: {action} refused for an unexpected reason: "
                      f"{detail or 'no push error detail'}")

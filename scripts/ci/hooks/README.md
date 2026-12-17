@@ -86,10 +86,12 @@ are therefore uploaded without changing that step.
 
 For XPR invalid-transaction probes, `40-clients.sh` pushes each probe to every
 discovered successor `/v1` endpoint and requires each push to be refused at
-submission with `500 transaction_exception` and the exact expected message (the
-#75 reasons, overdrawn balance, or the linked-authority message). The response
-evidence records the per-endpoint push responses; this five-node rehearsal does
-not include a separate API-only node.
+submission with the exact expected message (the #75 reasons, overdrawn balance,
+or the linked-authority message). A contract assert is nodeos's
+`eosio_assert_message_exception` (3050003); a refusal raised before execution
+stays `transaction_exception` (3040000). The response evidence records the
+per-endpoint push responses; this five-node rehearsal does not include a
+separate API-only node.
 
 ## Rules
 
