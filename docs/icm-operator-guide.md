@@ -233,6 +233,77 @@ methods on the PulseVM chain.
 
 ---
 
+## 4a. Registering an L1 validator (ACP-77)
+
+An ACP-77 L1 is a subnet converted to an L1 whose validator set is managed by a
+contract on a PulseVM chain. The Validator Manager contract
+(`contracts/validator_manager/`) is that contract: it stores the validator set
+and emits the warp messages the P-Chain accepts.
+
+The flow, mirroring `tests/e2e/l1_test.go`:
+
+1. **Convert the subnet.** Issue `ConvertSubnetToL1Tx` on the P-Chain naming the
+   PulseVM chain as `ChainID` and the Validator Manager contract account as
+   `Address`. The P-Chain records the conversion and emits a
+   `SubnetToL1Conversion` attestation.
+
+2. **Deploy and initialize the manager.** Deploy the contract, then call `init`
+   with the conversion ID, the subnet ID, the admin account, and the signed
+   `SubnetToL1Conversion` attestation. The contract verifies the attestation
+   against the primary network's validator set before storing anything.
+
+3. **Register a validator.** The admin calls `register` with the node ID, BLS
+   public key, expiry, weight, the two P-Chain owners, and the validator's
+   manager account. The contract emits a `RegisterL1Validator` warp message.
+
+4. **Aggregate and submit.** Fetch the message with `pulsevm.getWarpMessages`,
+   aggregate a quorum signature with `pulsevm.aggregateWarpMessage`, and issue
+   `RegisterL1ValidatorTx` on the P-Chain with the signed message and the
+   validator's proof of possession.
+
+5. **Confirm.** Fetch the P-Chain's `L1ValidatorRegistration` attestation and
+   relay it to the contract's `confirm` action. `confirm` is permissionless: the
+   P-Chain's signature is the authority. Until it runs, the contract treats the
+   validator as pending and refuses weight updates.
+
+6. **Update weight.** The validator's manager (or the admin) calls `setweight`
+   with the validation ID, the next nonce, and the new weight. The contract
+   emits an `L1ValidatorWeight` message; aggregate it and issue
+   `SetL1ValidatorWeightTx`. The P-Chain requires `nonce >= MinNonce` and sets
+   `MinNonce = nonce + 1` after each update.
+
+7. **Remove.** `remove` emits an `L1ValidatorWeight` with `nonce = MaxUint64`
+   and `weight = 0`. The contract refuses to remove the last validator, because
+   the P-Chain rejects that too.
+
+### Permissions
+
+The contract cannot enumerate which accounts authorized an action, so the admin
+is named in `init` and each validator's manager in `register`. `register`
+requires the admin; `setweight`, `remove`, `increasebalance`, and `disable`
+require the validator's manager or the admin; `confirm`, `applyweight`, and
+`verify` are permissionless.
+
+### What the relayer does
+
+The relayer (`tests/e2e/cmd/relayer/`) watches the outbox, aggregates a quorum
+signature for each emitted message, and submits the matching P-Chain
+transaction:
+
+```sh
+go run ./cmd/relayer \
+  --pulsevm-url http://127.0.0.1:9650/ext/bc/<chain-id>/rpc \
+  --p-chain-url http://127.0.0.1:9650 \
+  --key <hex private key> \
+  --subnet-id <id>
+```
+
+It relays `L1ValidatorWeight` messages (weight updates and removals).
+`RegisterL1Validator` is left to the operator because the P-Chain transaction
+needs the validator's proof of possession, which only the operator has.
+
+---
+
 ## 5. Operational notes
 
 ### The outbox is a cache, not an archive

@@ -64,7 +64,23 @@ func fetchConversionAttestation(
 	if err != nil {
 		return nil, err
 	}
-	addressedCall, err := payload2.NewAddressedCall(nil, payload.Bytes())
+	return fetchPChainAttestation(t, network, networkID, subnetID, payload.Bytes())
+}
+
+// fetchPChainAttestation asks the primary network's validators to sign a warp
+// message whose AddressedCall payload is [payload], and returns the signed
+// message. The contract verifies these against the primary network's validator
+// set, so the signature must meet quorum (67% of stake).
+func fetchPChainAttestation(
+	t *testing.T,
+	network *tmpnet.Network,
+	networkID uint32,
+	subnetID ids.ID,
+	payload []byte,
+) ([]byte, error) {
+	t.Helper()
+
+	addressedCall, err := payload2.NewAddressedCall(nil, payload)
 	if err != nil {
 		return nil, err
 	}
@@ -406,7 +422,11 @@ func TestL1ValidatorLifecycle(t *testing.T) {
 			{
 				NodeID:  genesisNode.NodeID.Bytes(),
 				Weight:  100,
-				Balance: 0,
+				// Fund the genesis validator so it is active. An inactive
+				// validator contributes its weight to the subnet's total stake
+				// but has no BLS key in the warp validator set, which makes
+				// quorum unreachable for messages the contract emits.
+				Balance: units.Avax,
 				Signer:  *genesisPoP,
 			},
 		},
@@ -447,7 +467,7 @@ func TestL1ValidatorLifecycle(t *testing.T) {
 		"--node-id", hex.EncodeToString(registerNode.NodeID.Bytes()),
 		"--bls-public-key", hex.EncodeToString(registerPoP.PublicKey[:]),
 		"--expiry", fmt.Sprintf("%d", time.Now().Add(5*time.Minute).Unix()),
-		"--weight", "100",
+		"--weight", "10",
 		"--wasm", validatorManagerWasmPath(t),
 		"--attestation", hex.EncodeToString(attestation),
 	)
@@ -520,8 +540,12 @@ func TestL1ValidatorLifecycle(t *testing.T) {
 	// the validator's proof of possession.
 	signedMessage, err := hex.DecodeString(agg.SignedMessage)
 	require.NoError(err)
+	// Register with a non-zero balance so the validator is active. An inactive
+	// validator still contributes its weight to the subnet's total stake but
+	// has no public key in the warp validator set, which makes quorum
+	// unreachable for any message the contract emits afterwards.
 	registerTx, err := pWallet.IssueRegisterL1ValidatorTx(
-		0, // balance: the validator is registered inactive
+		units.Avax,
 		registerPoP.ProofOfPossession,
 		signedMessage,
 	)
@@ -547,11 +571,138 @@ func TestL1ValidatorLifecycle(t *testing.T) {
 	}
 	require.NotNil(registered, "registered validator not found on the P-Chain")
 	require.NotNil(registered.ValidationID)
-	require.Equal(uint64(100), registered.Weight)
+	require.Equal(uint64(10), registered.Weight)
 	t.Logf("registered validator %s with weight %d", *registered.ValidationID, registered.Weight)
 
 	// The BLS public key must be a valid BLS key.
 	_, err = bls.PublicKeyFromCompressedBytes(registerPoP.PublicKey[:])
 	require.NoError(err)
+
+	// The contract only accepts weight updates for a validator it has confirmed
+	// as registered, so relay the P-Chain's L1ValidatorRegistration attestation
+	// first. `confirm` is permissionless: the P-Chain's signature is the
+	// authority.
+	validationID := *registered.ValidationID
+	registrationPayload, err := warpmessage.NewL1ValidatorRegistration(validationID, true)
+	require.NoError(err)
+	registrationAttestation, err := fetchPChainAttestation(
+		t,
+		network,
+		network.GetNetworkID(),
+		l1SubnetID,
+		registrationPayload.Bytes(),
+	)
+	require.NoError(err)
+
+	// Drive a weight update through the contract and the P-Chain. The contract
+	// emits an L1ValidatorWeight message; the relayer aggregates it; the
+	// operator submits SetL1ValidatorWeightTx.
+	weightCtx, weightCancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer weightCancel()
+	weightCmd := exec.CommandContext(weightCtx, l1,
+		"--url", uri,
+		"--private-key", key,
+		"--skip-setup",
+		"--validation-id", hex.EncodeToString(validationID[:]),
+		"--confirm-attestation", hex.EncodeToString(registrationAttestation),
+		"--set-weight", "20",
+	)
+	var weightStderr []byte
+	weightStdout, err := weightCmd.Output()
+	if exitErr, ok := err.(*exec.ExitError); ok {
+		weightStderr = exitErr.Stderr
+	}
+	require.NoError(err, "setweight sequence failed:\n%s", weightStderr)
+
+	var weightReport l1Report
+	require.NoError(json.Unmarshal(weightStdout, &weightReport), "unparseable setweight report: %s", weightStdout)
+	weightSteps := map[string]l1Step{}
+	for _, step := range weightReport.Steps {
+		weightSteps[step.Step] = step
+		t.Logf("setweight %-12s tx=%s", step.Step, step.Tx)
+	}
+	_, ok := weightSteps["setweight"]
+	require.True(ok, "setweight sequence did not report a setweight step")
+
+	// The contract emitted an L1ValidatorWeight message; the fixture reports its
+	// id so the test does not have to guess which outbox entry it is.
+	weightMessageID := weightSteps["setweight"].MessageID
+	require.NotEmpty(weightMessageID, "setweight reported no message id")
+	var weightSignedHex string
+	require.NoError(RPCCall(context.Background(), uri, "pulsevm.aggregateWarpMessage",
+		map[string]any{"message_id": weightMessageID}, &weightSignedHex))
+	weightSigned, err := hex.DecodeString(weightSignedHex)
+	require.NoError(err, "aggregating the weight message")
+
+	weightTx, err := pWallet.IssueSetL1ValidatorWeightTx(weightSigned)
+	require.NoError(err)
+	t.Logf("SetL1ValidatorWeightTx: %s", weightTx.ID())
+	require.Eventually(func() bool {
+		_, err := pClient.GetTx(context.Background(), weightTx.ID())
+		return err == nil
+	}, 30*time.Second, 500*time.Millisecond, "weight tx not accepted")
+
+	// The P-Chain now reports the new weight.
+	require.Eventually(func() bool {
+		validators, err := pClient.GetCurrentValidators(context.Background(), l1SubnetID, nil)
+		if err != nil {
+			return false
+		}
+		for i := range validators {
+			if validators[i].NodeID == registerNode.NodeID {
+				return validators[i].Weight == 20
+			}
+		}
+		return false
+	}, 30*time.Second, 500*time.Millisecond, "weight was not updated on the P-Chain")
+	t.Logf("validator weight updated to 20")
+
+	// The registered validator is the only one the contract knows about, so
+	// `remove` must refuse: removing it would leave the L1 with no validators.
+	// The successful removal path is covered by
+	// `validator_manager_removes_a_validator` in the controller tests.
+	var beforeRemove []string
+	require.NoError(RPCCall(context.Background(), uri, "pulsevm.getWarpMessages",
+		map[string]any{"limit": 100}, &beforeRemove))
+
+	removeCtx, removeCancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer removeCancel()
+	removeCmd := exec.CommandContext(removeCtx, l1,
+		"--url", uri,
+		"--private-key", key,
+		"--skip-setup",
+		"--validation-id", hex.EncodeToString(validationID[:]),
+		"--remove",
+	)
+	var removeStderr []byte
+	_, err = removeCmd.Output()
+	if exitErr, ok := err.(*exec.ExitError); ok {
+		removeStderr = exitErr.Stderr
+	}
+	require.Error(err, "removing the last validator must fail")
+	require.Contains(string(removeStderr), "cannot remove the last validator",
+		"remove failed for the wrong reason:\n%s", removeStderr)
+	t.Logf("removing the last validator was rejected as expected")
+
+	// The guard's observable effect is that no removal message reaches the
+	// outbox, so the P-Chain still reports the validator. The assertion message
+	// itself is covered by `validator_manager_rejects_removing_last_validator`.
+	var afterRemove []string
+	require.NoError(RPCCall(context.Background(), uri, "pulsevm.getWarpMessages",
+		map[string]any{"limit": 100}, &afterRemove))
+	require.Len(afterRemove, len(beforeRemove),
+		"a rejected removal must not emit a warp message")
+
+	validators, err = pClient.GetCurrentValidators(context.Background(), l1SubnetID, nil)
+	require.NoError(err)
+	found := false
+	for i := range validators {
+		if validators[i].NodeID == registerNode.NodeID {
+			found = true
+			break
+		}
+	}
+	require.True(found, "the last validator must remain registered")
+
 	_ = tmpnet.NodeURI{}
 }

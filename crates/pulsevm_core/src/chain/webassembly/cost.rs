@@ -106,24 +106,25 @@ pub fn mod_exp(base_len: u64, exp_len: u64, mod_len: u64) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// PROVISIONAL (hand-scaled, pending measurement)
+// MEASURED (estimate_intrinsic_costs, 3x safety)
 // ---------------------------------------------------------------------------
 
 /// Emit a cross-chain ICM/warp message (`pulse_send_warp_message`): build the
-/// `AddressedCall`/`UnsignedMessage`, hash its id, and record it. Cheap native
-/// work plus a per-byte term for the payload. PROVISIONAL — not yet benchmarked.
+/// `AddressedCall`/`UnsignedMessage`, hash its id, and record it. Measured at
+/// ~19k points base plus ~45 points per payload byte.
 #[inline]
 pub fn warp_send(len: u64) -> u64 {
-    20_000 + 35 * len
+    20_000 + 45 * len
 }
 
 /// Verify an aggregated BLS warp signature (`pulse_verify_warp_message`): a
 /// BLS12-381 pairing plus public-key aggregation — heavier than secp256k1
-/// recovery — with a per-byte term for parsing the message. PROVISIONAL —
-/// priced conservatively above `RECOVER_KEY` pending measurement.
+/// recovery — with a per-byte term for parsing the message. Measured at ~55M
+/// points base plus ~105 points per byte; the base dominates because the
+/// pairing is fixed-cost.
 #[inline]
 pub fn warp_verify(len: u64) -> u64 {
-    3_000_000 + 35 * len
+    55_000_000 + 105 * len
 }
 
 /// Crossing the host boundary plus the fixed bookkeeping every intrinsic does.
@@ -245,5 +246,9 @@ mod tests {
         assert_eq!(alt_bn128_pair(u64::MAX), u64::MAX);
         assert_eq!((BASE, AUTH), (5, 40));
         assert_eq!(per_byte(100), 100);
+
+        // MEASURED warp intrinsics.
+        assert_eq!((warp_send(0), warp_send(1)), (20_000, 20_045));
+        assert_eq!((warp_verify(0), warp_verify(1)), (55_000_000, 55_000_105));
     }
 }

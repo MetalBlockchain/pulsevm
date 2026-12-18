@@ -3141,6 +3141,86 @@ mod tests {
         });
         let recover_pts = (recover_ns / ns_per_point * SAFETY).ceil();
         println!("\nrecover_key: {recover_ns:.0} ns -> {recover_pts:.0} pts (shipped 2000)");
+
+        // --- warp: emit and verify ---
+        //
+        // `pulse_send_warp_message` builds an AddressedCall/UnsignedMessage and
+        // hashes its id; `pulse_verify_warp_message` parses a signed message and
+        // runs a BLS12-381 pairing over the aggregate signature. Both are priced
+        // by a base plus a per-byte term, so sweep the payload size.
+        {
+            use crate::chain::warp::{
+                AddressedCall,
+                BitSetSignature,
+                CanonicalValidatorSet,
+                Message,
+                SignerBitset,
+                UnsignedMessage,
+                Validator,
+                verify_message,
+            };
+            use pulsevm_crypto::bls::{
+                SIGNATURE_LEN,
+                SecretKey as BlsSecretKey,
+            };
+
+            let manager_network_id = 1u32;
+            let source_chain_id = [7u8; 32];
+
+            report_sized(
+                "warp_send",
+                20_000,
+                Box::new(move |b| {
+                    let call = AddressedCall::new(vec![1u8; 8], b.to_vec());
+                    let unsigned =
+                        UnsignedMessage::new(manager_network_id, source_chain_id, call.to_bytes());
+                    black_box(unsigned.id());
+                }),
+            );
+
+            // A real signed message: one BLS key signs, and verification runs the
+            // pairing over the aggregate signature.
+            let bls_key = BlsSecretKey::from_ikm(&[9u8; 32]).unwrap();
+            let validators = CanonicalValidatorSet::new(vec![Validator {
+                public_key: bls_key.public_key(),
+                weight: 100,
+            }]);
+            let signed_for = |payload: &[u8]| {
+                let call = AddressedCall::new(vec![1u8; 8], payload.to_vec());
+                let unsigned =
+                    UnsignedMessage::new(manager_network_id, source_chain_id, call.to_bytes());
+                let signature = bls_key.sign(&unsigned.to_bytes());
+                let mut sig_bytes = [0u8; SIGNATURE_LEN];
+                sig_bytes.copy_from_slice(&signature.to_bytes());
+                Message::new(
+                    unsigned,
+                    BitSetSignature {
+                        signers: SignerBitset::from_indices(&[0]).as_bytes().to_vec(),
+                        signature: sig_bytes,
+                    },
+                )
+            };
+            // Signing is not part of verification, so build every message up
+            // front and time only the parse-and-pairing path.
+            let signed: std::collections::HashMap<usize, Message> = sizes
+                .iter()
+                .map(|&s| (s, signed_for(&vec![0xa5u8; s])))
+                .collect();
+            report_sized(
+                "warp_verify",
+                3_000_000,
+                Box::new(move |b| {
+                    let message = &signed[&b.len()];
+                    let result = verify_message(message, &validators);
+                    assert!(
+                        result.is_ok(),
+                        "warp_verify benchmark message must verify: {result:?}"
+                    );
+                    black_box(result.is_ok());
+                }),
+            );
+        }
+
         println!("=====================================================\n");
     }
 

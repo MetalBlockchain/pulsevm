@@ -35,6 +35,7 @@ extern "C" {
     fn read_action_data(ptr: *mut u8, len: u32) -> i32;
     fn current_receiver() -> u64;
     fn require_auth(account: u64);
+    fn has_auth(account: u64) -> i32;
     fn sha256(msg_ptr: *const u8, msg_size: u32, out_ptr: *mut u8);
     fn db_find_i64(code: u64, scope: u64, table: u64, id: u64) -> i32;
     fn db_store_i64(
@@ -115,6 +116,31 @@ fn assert(condition: bool, message: &str) {
 
 fn receiver() -> u64 {
     unsafe { current_receiver() }
+}
+
+/// Whether the action was authorized by `account`.
+fn is_authorized(account: u64) -> bool {
+    unsafe { has_auth(account) != 0 }
+}
+
+/// Require that the action was authorized by the admin or by the contract
+/// account itself.
+fn require_admin(config: &Config) {
+    assert(
+        is_authorized(config.admin) || is_authorized(receiver()),
+        "missing admin authority",
+    );
+}
+
+/// Require that the action was authorized by the validator's manager, the
+/// admin, or the contract account itself.
+fn require_validator_auth(config: &Config, validator: &Validator) {
+    assert(
+        is_authorized(validator.manager)
+            || is_authorized(config.admin)
+            || is_authorized(receiver()),
+        "missing validator authority",
+    );
 }
 
 /// Read the action's data into a `Vec`.
@@ -312,10 +338,12 @@ fn verify_p_chain_message(message: &[u8]) -> Vec<u8> {
 // Storage
 // ---------------------------------------------------------------------------
 
-/// The conversion ID and subnet ID, stored in the config table.
+/// The conversion ID, subnet ID, and admin account, stored in the config table.
 struct Config {
     conversion_id: [u8; 32],
     subnet_id: [u8; 32],
+    /// The account allowed to register validators. Set to the `init` caller.
+    admin: u64,
 }
 
 fn load_config() -> Option<Config> {
@@ -324,26 +352,29 @@ fn load_config() -> Option<Config> {
     if itr < 0 {
         return None;
     }
-    let mut buf = [0u8; 64];
+    let mut buf = [0u8; 72];
     let len = unsafe { db_get_i64(itr, buf.as_mut_ptr(), buf.len() as u32) };
-    if len != 64 {
+    if len != 72 {
         return None;
     }
     let mut conversion_id = [0u8; 32];
     let mut subnet_id = [0u8; 32];
     conversion_id.copy_from_slice(&buf[..32]);
-    subnet_id.copy_from_slice(&buf[32..]);
+    subnet_id.copy_from_slice(&buf[32..64]);
+    let admin = u64::from_be_bytes(buf[64..72].try_into().unwrap());
     Some(Config {
         conversion_id,
         subnet_id,
+        admin,
     })
 }
 
 fn store_config(config: &Config) {
     let code = receiver();
-    let mut buf = [0u8; 64];
+    let mut buf = [0u8; 72];
     buf[..32].copy_from_slice(&config.conversion_id);
-    buf[32..].copy_from_slice(&config.subnet_id);
+    buf[32..64].copy_from_slice(&config.subnet_id);
+    buf[64..72].copy_from_slice(&config.admin.to_be_bytes());
     let itr = unsafe { db_find_i64(code, code, TABLE_CONFIG, CONFIG_KEY) };
     if itr >= 0 {
         unsafe { db_update_i64(itr, code, buf.as_ptr(), buf.len() as u32) };
@@ -369,6 +400,10 @@ struct Validator {
     weight: u64,
     min_nonce: u64,
     active: bool,
+    /// The account allowed to change this validator's weight or remove it.
+    manager: u64,
+    remaining_balance_owner: PChainOwner,
+    disable_owner: PChainOwner,
 }
 
 /// The primary key for a validation ID: its first 8 bytes, big-endian.
@@ -383,9 +418,15 @@ fn load_validator(validation_id: &[u8; 32]) -> Option<Validator> {
     if itr < 0 {
         return None;
     }
-    let mut buf = [0u8; 32 + NODE_ID_LEN + BLS_PUBLIC_KEY_LEN + 8 + 8 + 1];
+    // The row is variable length because the owners carry address lists. Ask
+    // for the size first, then read the whole row.
+    let size = unsafe { db_get_i64(itr, core::ptr::null_mut(), 0) };
+    if size < 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
     let len = unsafe { db_get_i64(itr, buf.as_mut_ptr(), buf.len() as u32) };
-    if len != buf.len() as i32 {
+    if len != size {
         return None;
     }
     let mut pos = 0;
@@ -403,6 +444,11 @@ fn load_validator(validation_id: &[u8; 32]) -> Option<Validator> {
     let min_nonce = u64::from_be_bytes(buf[pos..pos + 8].try_into().unwrap());
     pos += 8;
     let active = buf[pos] != 0;
+    pos += 1;
+    let manager = u64::from_be_bytes(buf[pos..pos + 8].try_into().unwrap());
+    pos += 8;
+    let remaining_balance_owner = PChainOwner::decode(&buf, &mut pos);
+    let disable_owner = PChainOwner::decode(&buf, &mut pos);
     Some(Validator {
         validation_id: stored_id,
         node_id,
@@ -410,19 +456,25 @@ fn load_validator(validation_id: &[u8; 32]) -> Option<Validator> {
         weight,
         min_nonce,
         active,
+        manager,
+        remaining_balance_owner,
+        disable_owner,
     })
 }
 
 fn store_validator(v: &Validator) {
     let code = receiver();
     let key = validator_key(&v.validation_id);
-    let mut buf = Vec::with_capacity(32 + NODE_ID_LEN + BLS_PUBLIC_KEY_LEN + 8 + 8 + 1);
+    let mut buf = Vec::with_capacity(32 + NODE_ID_LEN + BLS_PUBLIC_KEY_LEN + 8 + 8 + 1 + 8 + 64);
     buf.extend_from_slice(&v.validation_id);
     buf.extend_from_slice(&v.node_id);
     buf.extend_from_slice(&v.bls_public_key);
     buf.extend_from_slice(&v.weight.to_be_bytes());
     buf.extend_from_slice(&v.min_nonce.to_be_bytes());
     buf.push(v.active as u8);
+    buf.extend_from_slice(&v.manager.to_be_bytes());
+    v.remaining_balance_owner.encode(&mut buf);
+    v.disable_owner.encode(&mut buf);
     let itr = unsafe { db_find_i64(code, code, TABLE_VALIDATORS, key) };
     if itr >= 0 {
         unsafe { db_update_i64(itr, code, buf.as_ptr(), buf.len() as u32) };
@@ -465,12 +517,16 @@ fn validator_count() -> u32 {
 /// contract to the conversion the P-Chain actually performed.
 fn action_init(data: &[u8]) {
     unsafe { require_auth(receiver()) };
-    assert(data.len() > 64, "init expects conversion id, subnet id, and attestation");
+    assert(
+        data.len() > 72,
+        "init expects conversion id, subnet id, admin, and attestation",
+    );
     let mut conversion_id = [0u8; 32];
     let mut subnet_id = [0u8; 32];
     conversion_id.copy_from_slice(&data[..32]);
     subnet_id.copy_from_slice(&data[32..64]);
-    let attestation = &data[64..];
+    let admin = u64::from_be_bytes(data[64..72].try_into().unwrap());
+    let attestation = &data[72..];
 
     // The attestation must be a P-Chain `SubnetToL1Conversion` naming this
     // conversion.
@@ -489,9 +545,14 @@ fn action_init(data: &[u8]) {
         "attestation conversion id does not match",
     );
 
+    // The admin is named explicitly: the contract cannot enumerate which
+    // accounts authorized the action, so it cannot infer the caller. The
+    // contract account itself is always authorized, so the admin can be handed
+    // to an operator without giving up the contract's own authority.
     store_config(&Config {
         conversion_id,
         subnet_id,
+        admin,
     });
 }
 
@@ -504,8 +565,8 @@ fn action_init(data: &[u8]) {
 /// `AddressedCall` whose source address is this contract. A relayer aggregates
 /// a quorum signature and submits `RegisterL1ValidatorTx` on the P-Chain.
 fn action_register(data: &[u8]) {
-    unsafe { require_auth(receiver()) };
     let config = load_config().expect("contract not initialized");
+    require_admin(&config);
 
     let mut pos = 0;
     let node_id_bytes = read_bytes(data, &mut pos, NODE_ID_LEN);
@@ -514,6 +575,7 @@ fn action_register(data: &[u8]) {
     let weight = read_u64(data, &mut pos);
     let remaining_balance_owner = PChainOwner::decode(data, &mut pos);
     let disable_owner = PChainOwner::decode(data, &mut pos);
+    let manager = read_u64(data, &mut pos);
     assert(pos == data.len(), "trailing bytes in register");
     assert(weight != 0, "weight must be non-zero");
 
@@ -548,6 +610,9 @@ fn action_register(data: &[u8]) {
         weight,
         min_nonce: 0,
         active: false,
+        manager,
+        remaining_balance_owner,
+        disable_owner,
     });
 
     let mut id = [0u8; 32];
@@ -560,7 +625,7 @@ fn action_register(data: &[u8]) {
 /// The nonce must be at least the validator's `min_nonce` and is recorded as
 /// emitted, so the same nonce cannot be used twice.
 fn action_setweight(data: &[u8]) {
-    unsafe { require_auth(receiver()) };
+    let config = load_config().expect("contract not initialized");
     let mut pos = 0;
     let id_bytes = read_bytes(data, &mut pos, VALIDATION_ID_LEN);
     let nonce = read_u64(data, &mut pos);
@@ -571,6 +636,7 @@ fn action_setweight(data: &[u8]) {
     validation_id.copy_from_slice(&id_bytes);
 
     let mut validator = load_validator(&validation_id).expect("unknown validator");
+    require_validator_auth(&config, &validator);
     assert(validator.active, "validator is not active");
     assert(nonce >= validator.min_nonce, "stale nonce");
     assert(weight != 0, "use remove to set weight to zero");
@@ -587,12 +653,13 @@ fn action_setweight(data: &[u8]) {
 /// `remove(validation_id[32])` — emit an `L1ValidatorWeight` with
 /// `nonce = MaxUint64` and `weight = 0`.
 fn action_remove(data: &[u8]) {
-    unsafe { require_auth(receiver()) };
+    let config = load_config().expect("contract not initialized");
     assert(data.len() == VALIDATION_ID_LEN, "remove expects 32 bytes");
     let mut validation_id = [0u8; 32];
     validation_id.copy_from_slice(data);
 
     let validator = load_validator(&validation_id).expect("unknown validator");
+    require_validator_auth(&config, &validator);
     assert(validator.active, "validator is not active");
     assert(validator_count() > 1, "cannot remove the last validator");
 
@@ -608,7 +675,8 @@ fn action_remove(data: &[u8]) {
 /// an `L1ValidatorRegistration`. The contract trusts only the P-Chain's
 /// signature, never the caller's claim.
 fn action_confirm(data: &[u8]) {
-    unsafe { require_auth(receiver()) };
+    // The P-Chain's signature is the authority here: a valid attestation cannot
+    // be forged, so any caller may relay it.
     let payload = verify_p_chain_message(data);
     assert(payload.len() == 39, "malformed registration attestation");
     assert(
@@ -627,7 +695,8 @@ fn action_confirm(data: &[u8]) {
 /// `applyweight(attestation)` — verify a P-Chain `L1ValidatorWeight` and update
 /// the validator's weight and nonce.
 fn action_applyweight(data: &[u8]) {
-    unsafe { require_auth(receiver()) };
+    // The P-Chain's signature is the authority here: a valid attestation cannot
+    // be forged, so any caller may relay it.
     let payload = verify_p_chain_message(data);
     assert(payload.len() == 54, "malformed weight attestation");
     assert(
@@ -653,7 +722,8 @@ fn action_applyweight(data: &[u8]) {
 /// unless it is authentic. Exists so a relayer can prove the P-Chain's
 /// confirmation to the contract without changing state.
 fn action_verify(data: &[u8]) {
-    unsafe { require_auth(receiver()) };
+    // The P-Chain's signature is the authority here: a valid attestation cannot
+    // be forged, so any caller may relay it.
     let payload = verify_p_chain_message(data);
     assert(payload.len() == 39, "malformed registration attestation");
     assert(
@@ -668,7 +738,7 @@ fn action_verify(data: &[u8]) {
 /// The P-Chain's `IncreaseL1ValidatorBalanceTx` carries the balance directly,
 /// so the contract only needs to confirm the validator exists and is active.
 fn action_increasebalance(data: &[u8]) {
-    unsafe { require_auth(receiver()) };
+    let config = load_config().expect("contract not initialized");
     let mut pos = 0;
     let id_bytes = read_bytes(data, &mut pos, VALIDATION_ID_LEN);
     let balance = read_u64(data, &mut pos);
@@ -678,6 +748,7 @@ fn action_increasebalance(data: &[u8]) {
     let mut validation_id = [0u8; 32];
     validation_id.copy_from_slice(&id_bytes);
     let validator = load_validator(&validation_id).expect("unknown validator");
+    require_validator_auth(&config, &validator);
     assert(validator.active, "validator is not active");
 }
 
@@ -687,12 +758,13 @@ fn action_increasebalance(data: &[u8]) {
 /// `DeactivationOwner`, not by this contract, so the contract only records the
 /// resulting state.
 fn action_disable(data: &[u8]) {
-    unsafe { require_auth(receiver()) };
+    let config = load_config().expect("contract not initialized");
     assert(data.len() == VALIDATION_ID_LEN, "disable expects 32 bytes");
     let mut validation_id = [0u8; 32];
     validation_id.copy_from_slice(data);
 
     let mut validator = load_validator(&validation_id).expect("unknown validator");
+    require_validator_auth(&config, &validator);
     assert(validator.active, "validator is not active");
     validator.active = false;
     store_validator(&validator);

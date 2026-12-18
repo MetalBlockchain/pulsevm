@@ -926,12 +926,21 @@ impl RpcServer for RpcService {
             })?
         };
 
-        manager
-            .aggregate(&unsigned, Vec::new(), manager.subnet_id(), p_chain_height)
-            .map(Bytes::from)
-            .map_err(|e| {
-                ErrorObjectOwned::owned(500, "warp_aggregation_failed", Some(e.to_string()))
-            })
+        // Aggregation blocks on a peer-to-peer round trip. Running it on a
+        // runtime worker would starve the VM's own gRPC server, which is what
+        // answers the ACP-118 requests this aggregation depends on -- including
+        // the request this node sends to itself. Hand it to the blocking pool.
+        let subnet_id = manager.subnet_id();
+        tokio::task::spawn_blocking(move || {
+            manager
+                .aggregate(&unsigned, Vec::new(), subnet_id, p_chain_height)
+                .map(Bytes::from)
+                .map_err(|e| {
+                    ErrorObjectOwned::owned(500, "warp_aggregation_failed", Some(e.to_string()))
+                })
+        })
+        .await
+        .map_err(|e| ErrorObjectOwned::owned(500, "warp_aggregation_failed", Some(e.to_string())))?
     }
 
     async fn issue_tx(

@@ -1,8 +1,9 @@
-# ACP-77 L1 on PulseVM: what remains
+# ACP-77 L1 on PulseVM
 
-MetalGo already implements ACP-77 (the P-Chain side). PulseVM has the ICM
-plumbing ACP-77 needs. What is missing is the **Validator Manager contract** and
-the **registration flow** that drives it. This document scopes that work.
+MetalGo implements ACP-77 (the P-Chain side). PulseVM has the ICM plumbing
+ACP-77 needs, the **Validator Manager contract**, and an **L1 e2e test** that
+drives the full lifecycle against a real PulseVM chain. This document records
+what exists and what remains.
 
 ---
 
@@ -38,7 +39,7 @@ Activation is Etna (already active on mainnet and fuji).
 
 ---
 
-## 2. What is missing
+## 2. What was built
 
 ### 2.1 The Validator Manager contract
 
@@ -72,6 +73,9 @@ It must:
 
 This is a contract, not VM code. It needs no consensus change.
 
+**Status: implemented** in `contracts/validator_manager/`. See its README for
+the action table, wire format, and permissions model.
+
 ### 2.2 The registration flow
 
 The sequence a relayer or operator drives, mirroring `tests/e2e/p/l1.go`:
@@ -94,17 +98,26 @@ The sequence a relayer or operator drives, mirroring `tests/e2e/p/l1.go`:
    nonce; the relayer aggregates; the operator issues `SetL1ValidatorWeightTx`.
 6. **Remove.** Same with `nonce = MaxUint64`, `weight = 0`.
 
+**Status: implemented** in `crates/pulsevm_e2e_boot/src/l1.rs` (the fixture that
+drives the sequence) and `tests/e2e/l1_test.go` (the test that asserts it).
+
 ### 2.3 The relayer
 
 A process that watches the contract's emitted messages, calls
 `pulsevm.aggregateWarpMessage` to get a quorum signature, and submits the
-resulting P-Chain transaction. The pieces exist (outbox, aggregation RPC); what
-is missing is the orchestration.
+resulting P-Chain transaction.
+
+**Status: implemented** in `tests/e2e/cmd/relayer/`. It polls the outbox,
+aggregates a quorum signature for each `L1ValidatorWeight` message, and submits
+`SetL1ValidatorWeightTx`. `RegisterL1Validator` is left to the operator because
+the P-Chain transaction needs the validator's proof of possession, which only
+the operator has.
 
 ### 2.4 An L1 e2e test on PulseVM
 
-The MetalGo L1 e2e test uses its own test VM. There is no test that runs the
-ACP-77 lifecycle against a real PulseVM chain.
+**Status: implemented** in `tests/e2e/l1_test.go`. It converts a fresh subnet to
+an L1, deploys and initializes the Validator Manager, registers a validator,
+confirms it, updates its weight, and asserts the last-validator removal guard.
 
 ---
 
@@ -126,13 +139,12 @@ No new host functions are required.
 
 ## 4. Work breakdown
 
-| Item | Effort | Notes |
+| Item | Status | Notes |
 |---|---|---|
-| Validator Manager contract (state, permissions, message building) | 2–4 days | A PulseVM contract; no consensus change |
-| Registration flow orchestration (relayer) | 1–3 days | Watches the outbox, aggregates, submits P-Chain txs |
-| L1 e2e test on PulseVM | 2–3 days | Adapt `tests/e2e/p/l1.go` to drive a PulseVM chain |
-| Adversarial tests (replay, stale nonce, wrong owner, last validator) | 2–3 days | The MetalGo e2e already covers the P-Chain side |
-| **Total** | **~7–13 days** | |
+| Validator Manager contract (state, permissions, message building) | done | `contracts/validator_manager/` |
+| Registration flow orchestration (relayer) | done | `tests/e2e/cmd/relayer/` |
+| L1 e2e test on PulseVM | done | `tests/e2e/l1_test.go` |
+| Adversarial tests (replay, stale nonce, wrong owner, last validator) | done | `validator_manager_*` tests in `crates/pulsevm_core/src/chain/controller.rs` |
 
 ---
 
@@ -142,8 +154,8 @@ No new host functions are required.
   ACP.
 - **A formal security audit** — the contract handles validator membership and
   should be audited before mainnet.
-- **Cost calibration** — `warp_send` / `warp_verify` prices are still
-  provisional (see `docs/cross-chain-messaging.md` §8).
+- **Cost calibration** — done; `warp_send` / `warp_verify` are measured (see
+  `docs/intrinsic-cost-model.md`).
 
 ---
 

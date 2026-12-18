@@ -6204,6 +6204,19 @@ mod tests {
         action_data: Vec<u8>,
         chain_id: Id,
     ) -> Result<PackedTransaction, ChainError> {
+        call_contract_raw_as(private_key, account, account, action, action_data, chain_id)
+    }
+
+    /// Like [`call_contract_raw`], but authorizes the action with `authorizer`
+    /// instead of the contract account. Used to test the permissions model.
+    fn call_contract_raw_as(
+        private_key: &PrivateKey,
+        account: Name,
+        authorizer: Name,
+        action: Name,
+        action_data: Vec<u8>,
+        chain_id: Id,
+    ) -> Result<PackedTransaction, ChainError> {
         let trx = Transaction::new(
             TransactionHeader::new(TimePointSec::maximum(), 0, 0, 0u32.into(), 0, 0u32.into()),
             vec![],
@@ -6211,7 +6224,10 @@ mod tests {
                 account,
                 action,
                 action_data,
-                vec![PermissionLevel::new(account.as_u64(), ACTIVE_NAME.as_u64())],
+                vec![PermissionLevel::new(
+                    authorizer.as_u64(),
+                    ACTIVE_NAME.as_u64(),
+                )],
             )],
         )
         .sign(&private_key, &chain_id)?;
@@ -12661,13 +12677,14 @@ mod tests {
         controller.accept_block(&block.id()?, &mut mempool)?;
         controller.set_preferred_id(block.id()?);
 
-        // init(conversion_id[32], subnet_id[32], attestation)
+        // init(conversion_id[32], subnet_id[32], admin u64, attestation)
         let conversion_id = [0x11u8; 32];
         let subnet_id = [0x22u8; 32];
         let attestation =
             signed_p_chain_message(&signer, &encode_subnet_to_l1_conversion(&conversion_id));
         let mut init_data = conversion_id.to_vec();
         init_data.extend_from_slice(&subnet_id);
+        init_data.extend_from_slice(&account.as_u64().to_be_bytes());
         init_data.extend_from_slice(&attestation);
         mempool.add_transaction(call_contract_raw(
             &private_key,
@@ -12681,7 +12698,7 @@ mod tests {
         controller.set_preferred_id(block.id()?);
 
         // register(node_id[20], bls_public_key[48], expiry u64, weight u64,
-        //          remaining_balance_owner, disable_owner)
+        //          remaining_balance_owner, disable_owner, manager u64)
         let mut register_data = vec![0x33u8; 20];
         register_data.extend_from_slice(&[0x44u8; 48]);
         register_data.extend_from_slice(&1_700_000_000u64.to_be_bytes());
@@ -12690,6 +12707,7 @@ mod tests {
         register_data.extend_from_slice(&0u32.to_be_bytes()); // address count
         register_data.extend_from_slice(&0u32.to_be_bytes()); // threshold
         register_data.extend_from_slice(&0u32.to_be_bytes()); // address count
+        register_data.extend_from_slice(&account.as_u64().to_be_bytes()); // manager
         mempool.add_transaction(call_contract_raw(
             &private_key,
             account,
@@ -12828,6 +12846,9 @@ mod tests {
             signed_p_chain_message(&signer, &encode_subnet_to_l1_conversion(&conversion_id));
         let mut init_data = conversion_id.to_vec();
         init_data.extend_from_slice(&[0x22u8; 32]);
+        // The admin account. The contract account is always authorized, so the
+        // tests use it as the admin too.
+        init_data.extend_from_slice(&account.as_u64().to_be_bytes());
         init_data.extend_from_slice(&attestation);
         mempool.add_transaction(call_contract_raw(
             &private_key,
@@ -12861,6 +12882,8 @@ mod tests {
         data.extend_from_slice(&0u32.to_be_bytes());
         data.extend_from_slice(&0u32.to_be_bytes());
         data.extend_from_slice(&0u32.to_be_bytes());
+        // The validator's manager account.
+        data.extend_from_slice(&account.as_u64().to_be_bytes());
         mempool.add_transaction(call_contract_raw(
             private_key,
             account,
@@ -13023,6 +13046,102 @@ mod tests {
         Ok(())
     }
 
+    // Removing a validator that is not the last one emits a removal message.
+    #[tokio::test]
+    async fn validator_manager_removes_a_validator() -> Result<(), ChainError> {
+        let (mut controller, private_key, chain_id, account, _temp) =
+            deploy_validator_manager().await?;
+        let (signer, _) = test_warp_signer();
+
+        // Two validators, so removing one leaves the set non-empty.
+        let first = register_validator(
+            &mut controller,
+            &private_key,
+            chain_id,
+            account,
+            [0x33u8; 20],
+            100,
+        )
+        .await?;
+        confirm_validator(
+            &mut controller,
+            &private_key,
+            chain_id,
+            account,
+            &signer,
+            first,
+        )
+        .await?;
+        let second = register_validator(
+            &mut controller,
+            &private_key,
+            chain_id,
+            account,
+            [0x34u8; 20],
+            100,
+        )
+        .await?;
+        confirm_validator(
+            &mut controller,
+            &private_key,
+            chain_id,
+            account,
+            &signer,
+            second,
+        )
+        .await?;
+
+        let before: Vec<[u8; 32]> = controller
+            .warp_messages(None, usize::MAX)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(call_contract_raw(
+            &private_key,
+            account,
+            Name::from_str("remove")?,
+            second.to_vec(),
+            chain_id,
+        )?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        // The outbox is ordered by message id, not by emission time, so the
+        // removal message is the one that was not there before.
+        let messages = controller.warp_messages(None, usize::MAX);
+        let added: Vec<&Vec<u8>> = messages
+            .iter()
+            .filter(|(id, _)| !before.contains(id))
+            .map(|(_, bytes)| bytes)
+            .collect();
+        assert_eq!(added.len(), 1, "remove must emit exactly one message");
+        let bytes = added[0];
+        let unsigned = crate::chain::warp::UnsignedMessage::from_bytes(bytes)
+            .map_err(|e| ChainError::WarpError(e.to_string()))?;
+        let call = crate::chain::warp::AddressedCall::from_bytes(&unsigned.payload)
+            .map_err(|e| ChainError::WarpError(e.to_string()))?;
+        // L1ValidatorWeight: codec version, type id, validation id, nonce, weight.
+        assert_eq!(
+            &call.payload[2..6],
+            &3u32.to_be_bytes(),
+            "wrong payload type"
+        );
+        assert_eq!(&call.payload[6..38], &second, "wrong validation id");
+        assert_eq!(
+            u64::from_be_bytes(call.payload[38..46].try_into().unwrap()),
+            u64::MAX,
+            "removal must use the removal nonce"
+        );
+        assert_eq!(
+            u64::from_be_bytes(call.payload[46..54].try_into().unwrap()),
+            0,
+            "removal must set weight to zero"
+        );
+        Ok(())
+    }
+
     // An unknown validator must be rejected.
     #[tokio::test]
     async fn validator_manager_rejects_unknown_validator() -> Result<(), ChainError> {
@@ -13108,6 +13227,7 @@ mod tests {
 
         let mut init_data = conversion_id.to_vec();
         init_data.extend_from_slice(&[0x22u8; 32]);
+        init_data.extend_from_slice(&account.as_u64().to_be_bytes());
         init_data.extend_from_slice(&forged);
         mempool.add_transaction(call_contract_raw(
             &private_key,
@@ -13126,6 +13246,7 @@ mod tests {
         register_data.extend_from_slice(&0u32.to_be_bytes());
         register_data.extend_from_slice(&0u32.to_be_bytes());
         register_data.extend_from_slice(&0u32.to_be_bytes());
+        register_data.extend_from_slice(&account.as_u64().to_be_bytes());
         let before = controller.warp_messages(None, usize::MAX).len();
         let mut mempool = Mempool::new();
         mempool.add_transaction(call_contract_raw(
@@ -13140,6 +13261,119 @@ mod tests {
             controller.warp_messages(None, usize::MAX).len(),
             before,
             "a forged attestation must not initialize the contract"
+        );
+        Ok(())
+    }
+
+    // Only the admin may register a validator, and only the validator's manager
+    // (or the admin) may change its weight. An unrelated account must be
+    // rejected.
+    #[tokio::test]
+    async fn validator_manager_enforces_permissions() -> Result<(), ChainError> {
+        let (mut controller, private_key, chain_id, account, _temp) =
+            deploy_validator_manager().await?;
+        let (signer, _) = test_warp_signer();
+
+        // An unrelated account, created by the system account.
+        let outsider = Name::from_str("outsider")?;
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(create_account_from_system(
+            &private_key,
+            Name::from_str("pulse")?,
+            outsider,
+            chain_id,
+        )?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        // The outsider cannot register a validator.
+        let mut register_data = vec![0x33u8; 20];
+        register_data.extend_from_slice(&[0x44u8; 48]);
+        register_data.extend_from_slice(&1_700_000_000u64.to_be_bytes());
+        register_data.extend_from_slice(&100u64.to_be_bytes());
+        register_data.extend_from_slice(&0u32.to_be_bytes());
+        register_data.extend_from_slice(&0u32.to_be_bytes());
+        register_data.extend_from_slice(&0u32.to_be_bytes());
+        register_data.extend_from_slice(&0u32.to_be_bytes());
+        register_data.extend_from_slice(&account.as_u64().to_be_bytes());
+        let before = controller.warp_messages(None, usize::MAX).len();
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(call_contract_raw_as(
+            &private_key,
+            account,
+            outsider,
+            Name::from_str("register")?,
+            register_data,
+            chain_id,
+        )?);
+        let _ = controller.build_block(&mut mempool).await;
+        assert_eq!(
+            controller.warp_messages(None, usize::MAX).len(),
+            before,
+            "an unauthorized account must not register a validator"
+        );
+
+        // The admin registers a validator whose manager is the admin.
+        let validation_id = register_validator(
+            &mut controller,
+            &private_key,
+            chain_id,
+            account,
+            [0x33u8; 20],
+            100,
+        )
+        .await?;
+        confirm_validator(
+            &mut controller,
+            &private_key,
+            chain_id,
+            account,
+            &signer,
+            validation_id,
+        )
+        .await?;
+
+        // The outsider cannot change the validator's weight.
+        let mut data = validation_id.to_vec();
+        data.extend_from_slice(&1u64.to_be_bytes());
+        data.extend_from_slice(&200u64.to_be_bytes());
+        let before = controller.warp_messages(None, usize::MAX).len();
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(call_contract_raw_as(
+            &private_key,
+            account,
+            outsider,
+            Name::from_str("setweight")?,
+            data,
+            chain_id,
+        )?);
+        let _ = controller.build_block(&mut mempool).await;
+        assert_eq!(
+            controller.warp_messages(None, usize::MAX).len(),
+            before,
+            "an unauthorized account must not change a validator's weight"
+        );
+
+        // The admin can.
+        let mut data = validation_id.to_vec();
+        data.extend_from_slice(&1u64.to_be_bytes());
+        data.extend_from_slice(&200u64.to_be_bytes());
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(call_contract_raw(
+            &private_key,
+            account,
+            Name::from_str("setweight")?,
+            data,
+            chain_id,
+        )?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+        assert_eq!(
+            controller.warp_messages(None, usize::MAX).len(),
+            before + 1,
+            "the admin must be able to change a validator's weight"
         );
         Ok(())
     }

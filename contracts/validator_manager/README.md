@@ -17,17 +17,39 @@ requires.
 
 ## Actions
 
-| Action | Data | Effect |
-|---|---|---|
-| `init` | `conversion_id[32] \|\| subnet_id[32]` | Record the conversion |
-| `register` | `node_id[20] \|\| bls_public_key[48] \|\| expiry u64 \|\| weight u64` | Emit `RegisterL1Validator` |
-| `setweight` | `validation_id[32] \|\| nonce u64 \|\| weight u64` | Emit `L1ValidatorWeight` |
-| `remove` | `validation_id[32]` | Emit `L1ValidatorWeight` with `nonce = MaxUint64`, `weight = 0` |
-| `confirm` | `validation_id[32] \|\| registered u8` | Update the record from a P-Chain confirmation |
-| `applyweight` | `validation_id[32] \|\| nonce u64 \|\| weight u64` | Update the record from a P-Chain weight message |
-| `verify` | `validation_id[32] \|\| registered u8` | Verify an inbound `L1ValidatorRegistration` |
+| Action | Data | Authority | Effect |
+|---|---|---|---|
+| `init` | `conversion_id[32] \|\| subnet_id[32] \|\| admin u64 \|\| attestation` | contract account | Record the conversion and the admin |
+| `register` | `node_id[20] \|\| bls_public_key[48] \|\| expiry u64 \|\| weight u64 \|\| remaining_balance_owner \|\| disable_owner \|\| manager u64` | admin | Emit `RegisterL1Validator` |
+| `setweight` | `validation_id[32] \|\| nonce u64 \|\| weight u64` | validator manager or admin | Emit `L1ValidatorWeight` |
+| `remove` | `validation_id[32]` | validator manager or admin | Emit `L1ValidatorWeight` with `nonce = MaxUint64`, `weight = 0` |
+| `confirm` | `attestation` | permissionless | Verify a P-Chain `L1ValidatorRegistration` and set the active flag |
+| `applyweight` | `attestation` | permissionless | Verify a P-Chain `L1ValidatorWeight` and update weight and nonce |
+| `verify` | `attestation` | permissionless | Verify an inbound `L1ValidatorRegistration` |
 
 All integers are big-endian, matching MetalGo's warp codec.
+
+## Permissions
+
+The contract cannot enumerate which accounts authorized an action, so the admin
+is named explicitly in `init` and each validator's manager is named in
+`register`. `has_auth` checks whether a given account authorized the current
+action.
+
+- `register` requires the admin.
+- `setweight`, `remove`, `increasebalance`, and `disable` require the
+  validator's manager or the admin.
+- `confirm`, `applyweight`, and `verify` are permissionless: the P-Chain's
+  signature is the authority, so any account may relay the attestation.
+
+The contract account itself is always authorized, so the admin can be handed to
+an operator without giving up the contract's own authority.
+
+## Owners
+
+`remaining_balance_owner` and `disable_owner` are encoded as
+`threshold u32 || count u32 || addresses[20]*`, matching MetalGo's
+`message.PChainOwner`.
 
 ## Wire format
 
