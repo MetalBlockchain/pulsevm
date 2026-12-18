@@ -72,6 +72,14 @@ jobs:
             ~/.cargo/git
           key: ${{ runner.os }}-${{ runner.arch }}-coverage-cargo-${{ hashFiles('**/Cargo.lock') }}
 
+      # The Validator Manager contract is a separate Cargo workspace, so
+      # `cargo llvm-cov --workspace` does not build it. The controller tests
+      # read its wasm from disk, so it has to exist before they run.
+      - name: Build the Validator Manager contract
+        run: |
+          rustup target add wasm32-unknown-unknown
+          ./contracts/validator_manager/build.sh
+
       - name: Run workspace tests with coverage
         run: |
           mkdir -p target/coverage

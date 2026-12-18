@@ -7,8 +7,10 @@ tmpnet/
 /metalgo
 
 # Added by cargo
-
-/target
+#
+# `target` is unanchored so it also covers the contract's own build directory
+# (contracts/validator_manager/target), which is a separate Cargo workspace.
+target/
 .cache
 CMakeCache.txt
 CMakeFiles

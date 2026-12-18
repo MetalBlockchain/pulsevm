@@ -64,6 +64,13 @@ jobs:
           LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
         run: cargo build -p pulsevm -p pulsevm_e2e_boot --locked
 
+      # The Validator Manager contract is a separate Cargo workspace, so the
+      # build above does not produce it. The L1 e2e test deploys its wasm.
+      - name: Build the Validator Manager contract
+        run: |
+          rustup target add wasm32-unknown-unknown
+          ./contracts/validator_manager/build.sh
+
       - name: Install plugin under its VM ID
         run: |
           mkdir -p build

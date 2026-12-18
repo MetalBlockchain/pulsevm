@@ -6,10 +6,16 @@ L1's validator set and builds the warp messages the P-Chain accepts.
 ## Build
 
 ```sh
+rustup target add wasm32-unknown-unknown
 ./build.sh
 ```
 
 Produces `target/wasm32-unknown-unknown/release/pulsevm_validator_manager.wasm`.
+
+This is a separate Cargo workspace, so `cargo build` at the repository root does
+not build it. The controller tests and the L1 e2e test read the wasm from that
+path, so it must be built before they run; CI does this explicitly. The `target`
+directory is gitignored.
 
 The linker is told to place data segments in the first 64 KiB
 (`--global-base=1024 --no-stack-first`), which PulseVM's WASM validator

@@ -7,14 +7,16 @@ set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
-# Homebrew's rustc shadows rustup's; use the rustup toolchain explicitly so the
-# wasm32-unknown-unknown std is found.
-RUSTUP_BIN="${RUSTUP_BIN:-$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin}"
-if [[ -x "$RUSTUP_BIN/rustc" ]]; then
-  export RUSTC="$RUSTUP_BIN/rustc"
-  CARGO="$RUSTUP_BIN/cargo"
-else
-  CARGO=cargo
+# Homebrew's rustc can shadow rustup's on macOS, which loses the
+# wasm32-unknown-unknown std. Prefer rustup's toolchain when it is present, and
+# fall back to whatever `cargo` is on PATH (CI installs rustup's).
+CARGO=cargo
+if command -v rustup >/dev/null 2>&1; then
+  RUSTUP_BIN="$(rustup which --toolchain stable cargo 2>/dev/null || true)"
+  if [[ -n "$RUSTUP_BIN" ]]; then
+    CARGO="$RUSTUP_BIN"
+    export RUSTC="$(dirname "$RUSTUP_BIN")/rustc"
+  fi
 fi
 
 RUSTFLAGS="-C link-arg=--no-stack-first -C link-arg=--global-base=1024 -C link-arg=-zstack-size=16384" \
