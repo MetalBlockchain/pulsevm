@@ -80,6 +80,7 @@ use crate::chain::{
         ProtocolVersion,
     },
     transaction::Action,
+    warp::WarpManager,
     wasm_bulk_metering::BulkMemoryMetering,
     wasm_tunables::deterministic_tunables,
     webassembly::{
@@ -235,6 +236,8 @@ use crate::chain::{
         pulse_assert_code,
         pulse_assert_message,
         pulse_exit,
+        pulse_send_warp_message,
+        pulse_verify_warp_message,
         read_action_data,
         read_transaction,
         recover_key,
@@ -747,6 +750,10 @@ pub struct WasmContext {
     // every host intrinsic. They are installed only after instantiation.
     metering: Option<MeteringGlobals>,
     return_value: Option<Bytes>,
+    // Cross-chain messaging entry point, present when the node was configured with
+    // its Avalanche network context. `None` on chains without ICM configured — the
+    // warp host functions then trap with a clear error.
+    warp_manager: Option<Arc<WarpManager>>,
 }
 
 #[cfg(test)]
@@ -760,6 +767,7 @@ impl WasmContext {
         pending_block_timestamp: BlockTimestamp,
         context: ApplyContext,
         db: Database,
+        warp_manager: Option<Arc<WarpManager>>,
     ) -> Self {
         WasmContext {
             receiver: receiver.as_u64(),
@@ -770,7 +778,13 @@ impl WasmContext {
             memory: None,
             metering: None,
             return_value: None,
+            warp_manager,
         }
+    }
+
+    /// The cross-chain messaging manager, if ICM is configured on this node.
+    pub fn warp_manager(&self) -> Option<&Arc<WarpManager>> {
+        self.warp_manager.as_ref()
     }
 
     /// Deduct `amount` metering points for a host intrinsic's own work, so an
@@ -1287,6 +1301,10 @@ pub struct WasmRuntime {
     inner: Arc<RwLock<InnerWasmRuntime>>,
     precompile_tx: Option<SyncSender<PrecompileJob>>,
     artifact_cache_dir: Option<PathBuf>,
+    // Cross-chain messaging manager, wired by the controller once the Avalanche
+    // network context is known. `None` until configured; propagated into every
+    // `WasmContext` so the warp host functions can reach it.
+    warp_manager: Option<Arc<WarpManager>>,
 }
 
 struct PrecompileJob {
@@ -1391,7 +1409,20 @@ impl WasmRuntime {
             inner,
             precompile_tx,
             artifact_cache_dir,
+            warp_manager: None,
         })
+    }
+
+    /// Attach the cross-chain messaging manager. Called by the controller after
+    /// it has the Avalanche network context (network id, blockchain id, signer,
+    /// validator source). Until set, the warp host functions trap.
+    pub fn set_warp_manager(&mut self, manager: Arc<WarpManager>) {
+        self.warp_manager = Some(manager);
+    }
+
+    /// The configured cross-chain messaging manager, if any.
+    pub fn warp_manager(&self) -> Option<&Arc<WarpManager>> {
+        self.warp_manager.as_ref()
     }
 
     fn start_precompile_workers(
@@ -1680,6 +1711,7 @@ impl WasmRuntime {
                 apply_context.pending_block_timestamp().clone(),
                 apply_context.clone(),
                 db.clone(),
+                self.warp_manager.clone(),
             );
             warm
         } else {
@@ -1692,6 +1724,7 @@ impl WasmRuntime {
                     apply_context.pending_block_timestamp().clone(),
                     apply_context.clone(),
                     db.clone(),
+                    self.warp_manager.clone(),
                 ),
             );
             let imports = imports! {
@@ -1831,6 +1864,9 @@ impl WasmRuntime {
                 "eosio_assert_code" => Function::new_typed_with_env(&mut store, &env, pulse_assert_code),
                 "pulse_exit" => Function::new_typed_with_env(&mut store, &env, pulse_exit),
                 "eosio_exit" => Function::new_typed_with_env(&mut store, &env, pulse_exit),
+                // Cross-chain messaging (Avalanche ICM / warp).
+                "pulse_send_warp_message" => Function::new_typed_with_env(&mut store, &env, pulse_send_warp_message),
+                "pulse_verify_warp_message" => Function::new_typed_with_env(&mut store, &env, pulse_verify_warp_message),
                 "abort" => Function::new_typed_with_env(&mut store, &env, abort),
                 "current_time" => Function::new_typed_with_env(&mut store, &env, current_time),
                 "publication_time" => Function::new_typed_with_env(&mut store, &env, publication_time),
@@ -3105,6 +3141,86 @@ mod tests {
         });
         let recover_pts = (recover_ns / ns_per_point * SAFETY).ceil();
         println!("\nrecover_key: {recover_ns:.0} ns -> {recover_pts:.0} pts (shipped 2000)");
+
+        // --- warp: emit and verify ---
+        //
+        // `pulse_send_warp_message` builds an AddressedCall/UnsignedMessage and
+        // hashes its id; `pulse_verify_warp_message` parses a signed message and
+        // runs a BLS12-381 pairing over the aggregate signature. Both are priced
+        // by a base plus a per-byte term, so sweep the payload size.
+        {
+            use crate::chain::warp::{
+                AddressedCall,
+                BitSetSignature,
+                CanonicalValidatorSet,
+                Message,
+                SignerBitset,
+                UnsignedMessage,
+                Validator,
+                verify_message,
+            };
+            use pulsevm_crypto::bls::{
+                SIGNATURE_LEN,
+                SecretKey as BlsSecretKey,
+            };
+
+            let manager_network_id = 1u32;
+            let source_chain_id = [7u8; 32];
+
+            report_sized(
+                "warp_send",
+                20_000,
+                Box::new(move |b| {
+                    let call = AddressedCall::new(vec![1u8; 8], b.to_vec());
+                    let unsigned =
+                        UnsignedMessage::new(manager_network_id, source_chain_id, call.to_bytes());
+                    black_box(unsigned.id());
+                }),
+            );
+
+            // A real signed message: one BLS key signs, and verification runs the
+            // pairing over the aggregate signature.
+            let bls_key = BlsSecretKey::from_ikm(&[9u8; 32]).unwrap();
+            let validators = CanonicalValidatorSet::new(vec![Validator {
+                public_key: bls_key.public_key(),
+                weight: 100,
+            }]);
+            let signed_for = |payload: &[u8]| {
+                let call = AddressedCall::new(vec![1u8; 8], payload.to_vec());
+                let unsigned =
+                    UnsignedMessage::new(manager_network_id, source_chain_id, call.to_bytes());
+                let signature = bls_key.sign(&unsigned.to_bytes());
+                let mut sig_bytes = [0u8; SIGNATURE_LEN];
+                sig_bytes.copy_from_slice(&signature.to_bytes());
+                Message::new(
+                    unsigned,
+                    BitSetSignature {
+                        signers: SignerBitset::from_indices(&[0]).as_bytes().to_vec(),
+                        signature: sig_bytes,
+                    },
+                )
+            };
+            // Signing is not part of verification, so build every message up
+            // front and time only the parse-and-pairing path.
+            let signed: std::collections::HashMap<usize, Message> = sizes
+                .iter()
+                .map(|&s| (s, signed_for(&vec![0xa5u8; s])))
+                .collect();
+            report_sized(
+                "warp_verify",
+                3_000_000,
+                Box::new(move |b| {
+                    let message = &signed[&b.len()];
+                    let result = verify_message(message, &validators);
+                    assert!(
+                        result.is_ok(),
+                        "warp_verify benchmark message must verify: {result:?}"
+                    );
+                    black_box(result.is_ok());
+                }),
+            );
+        }
+
         println!("=====================================================\n");
     }
 

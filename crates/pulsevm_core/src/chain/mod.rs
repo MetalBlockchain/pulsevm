@@ -22,6 +22,7 @@ mod subjective_billing;
 pub mod transaction;
 pub mod transaction_context;
 pub mod utils;
+pub mod warp;
 pub mod wasm_bulk_metering;
 pub mod wasm_runtime;
 pub mod wasm_tunables;

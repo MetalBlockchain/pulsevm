@@ -57,6 +57,14 @@ jobs:
             target
           key: ${{ runner.os }}-${{ matrix.arch }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
+      # The Validator Manager contract is a separate Cargo workspace, so
+      # `cargo test --workspace` does not build it. The controller tests read
+      # its wasm from disk, so it has to exist before they run.
+      - name: Build the Validator Manager contract
+        run: |
+          rustup target add wasm32-unknown-unknown
+          ./contracts/validator_manager/build.sh
+
       - name: Run workspace tests
         run: cargo test --workspace --locked
 

@@ -2,6 +2,7 @@ use core::fmt;
 use std::{
     borrow::Cow,
     collections::{
+        BTreeMap,
         BTreeSet,
         HashMap,
         HashSet,
@@ -14,7 +15,10 @@ use std::{
     },
     path::Path,
     str::FromStr,
-    sync::LazyLock,
+    sync::{
+        Arc,
+        LazyLock,
+    },
     time::{
         Duration,
         Instant,
@@ -99,6 +103,11 @@ use crate::{
             TransactionResult,
         },
         utils::make_ratio,
+        warp::{
+            ValidatorSetSource,
+            WarpManager,
+            WarpSigner,
+        },
         wasm_runtime::WasmRuntime,
     },
     config::NodeConfig,
@@ -627,6 +636,10 @@ pub struct Controller {
     verified_blocks: HashMap<Id, SignedBlock>,
     // The chain ID supplied by MetalGo. It is retained as the transaction
     // signing ID for compatibility with existing deployments.
+    // The P-chain height each verified block was executed against. The accept
+    // fallback re-executes a block, and must use the same height it was verified
+    // at or warp verification would resolve a different validator set.
+    verified_p_chain_heights: HashMap<Id, u64>,
     chain_id: Id,
     // The MetalGo-assigned platform blockchain ID. Kept separately so APIs and
     // diagnostics can identify the host ID without conflating it with the
@@ -680,6 +693,12 @@ pub struct Controller {
     // returned by get_active_producers, but Leap bases the next proposed version
     // and equality check on it when present.
     block_pending_schedule: Option<ProducerSchedule>,
+
+    // Unsigned warp messages emitted by contracts in accepted blocks, keyed by
+    // message id. A relayer fetches these by id and asks the subnet's validators
+    // to sign them. Populated at accept time so a rejected or forked block never
+    // contributes a message.
+    warp_outbox: BTreeMap<[u8; 32], Vec<u8>>,
 
     // The chain of blocks that have been executed (during build or verify) but
     // not yet accepted, ordered oldest first. Their state is materialized on the
@@ -894,6 +913,10 @@ struct PendingBlock {
     // Transaction traces produced during execution, needed by `store_traces` at
     // accept time. Retaining them avoids recomputing via a second execution.
     traces: Vec<TransactionTrace>,
+    // Unsigned warp messages emitted by contracts in this block. Published to the
+    // outbox when the block is accepted, so a rejected/forked block never
+    // contributes a message.
+    emitted_warp_messages: Vec<Vec<u8>>,
 }
 
 impl Drop for Controller {
@@ -933,6 +956,13 @@ pub struct StateSummary {
 /// The producer schedule in force at a synced snapshot, persisted beside the
 /// logs so a restart-after-sync can recover it (see `apply_state_snapshot`).
 const SYNCED_SCHEDULE_FILE: &str = "synced_schedule.bin";
+const WARP_OUTBOX_FILE: &str = "warp_outbox.bin";
+/// Maximum number of emitted warp messages retained for relayers. The outbox is
+/// a convenience for fetching recent messages, not an archive: a relayer that
+/// misses a message can re-derive it from the block. Bounding it keeps the
+/// persisted file and the in-memory map from growing without limit.
+const WARP_OUTBOX_CAPACITY: usize = 4096;
+const WARP_OUTBOX_MAGIC: &[u8; 8] = b"PVMWRP01";
 const SYNCED_SCHEDULE_MAGIC: &[u8; 8] = b"PVMSCH01";
 
 /// Authenticated header state at the durable Arena revision. Bulk migration
@@ -1139,6 +1169,7 @@ impl Controller {
             preferred_id: Id::default(),
             db: Database::default(),
             verified_blocks: HashMap::new(),
+            verified_p_chain_heights: HashMap::new(),
             chain_id: Id::default(),
             platform_chain_id: Id::default(),
             genesis_chain_id: Id::default(),
@@ -1150,6 +1181,7 @@ impl Controller {
             node_config: None,
             protocol_upgrade_schedule: ProtocolUpgradeSchedule::default(),
             db_path: None,
+            warp_outbox: BTreeMap::new(),
             snapshot_cache: None,
             active_schedule: ProducerSchedule::default(),
             pending_schedule: None,
@@ -1825,6 +1857,8 @@ impl Controller {
         }
 
         self.validate_accepted_protocol_state()?;
+        self.warp_outbox = Self::load_warp_outbox(db_path)?;
+
         self.ensure_protocol_version_supported(self.last_accepted_block.block_num())?;
         let ram_usage_monitor_max_series = self
             .node_config
@@ -1918,6 +1952,7 @@ impl Controller {
         let mut transaction_traces: Vec<TransactionTrace> = Vec::new();
         let mut action_receipt_digests: VecDeque<Digest> = VecDeque::new();
         let mut failed_transactions = Vec::new();
+        let mut emitted_warp_messages: Vec<Vec<u8>> = Vec::new();
         let block_height = BlockHeader::num_from_id(&self.preferred_id) + 1;
         let protocol_context = self.ensure_protocol_version_supported(block_height)?;
         self.validate_accepted_protocol_state()?;
@@ -2247,6 +2282,7 @@ impl Controller {
                     let receipt = TransactionReceipt::new(result.trace.receipt, transaction);
                     transaction_receipts.push_back(receipt);
                     action_receipt_digests.extend(result.action_receipt_digests);
+                    emitted_warp_messages.extend(result.emitted_warp_messages);
                 }
                 Err(e) => {
                     rejected_input_transaction = true;
@@ -2332,10 +2368,13 @@ impl Controller {
         // chain unwinds past it.
         self.finalize_block_resources(block.block_num())?;
         self.verified_blocks.insert(block_id, block.clone());
+        self.verified_p_chain_heights
+            .insert(block_id, self.warp_p_chain_height());
         self.pending_chain.push(PendingBlock {
             id: block_id,
             parent: self.preferred_id,
             traces: transaction_traces,
+            emitted_warp_messages,
         });
 
         Ok(BlockBuildOutcome {
@@ -2655,14 +2694,19 @@ impl Controller {
             resource_mode,
         );
         self.db.set_historical_replay_compatibility(false);
-        let (transaction_traces, transaction_mroot, action_mroot, _proposed_schedule) =
-            match execution {
-                Ok(v) => v,
-                Err(e) => {
-                    self.db.arena_undo();
-                    return Err(e);
-                }
-            };
+        let (
+            transaction_traces,
+            transaction_mroot,
+            action_mroot,
+            _proposed_schedule,
+            emitted_warp_messages,
+        ) = match execution {
+            Ok(v) => v,
+            Err(e) => {
+                self.db.arena_undo();
+                return Err(e);
+            }
+        };
 
         let semantic_validation = if validate_semantic_roots {
             block.validate_semantically(transaction_mroot, action_mroot)
@@ -2676,6 +2720,8 @@ impl Controller {
 
         let block_id = block.id()?;
         self.verified_blocks.insert(block_id, block.clone());
+        self.verified_p_chain_heights
+            .insert(block_id, self.warp_p_chain_height());
 
         // Retain the executed block on the pending chain so `accept_block` can
         // commit it without re-executing. The arena session stays open in lockstep.
@@ -2683,6 +2729,7 @@ impl Controller {
             id: block_id,
             parent: parent_block_id,
             traces: transaction_traces,
+            emitted_warp_messages,
         });
 
         Ok(())
@@ -2799,7 +2846,7 @@ impl Controller {
         if front_matches {
             self.unwind_pending_to(1)?;
         }
-        let transaction_traces = if front_matches {
+        let (transaction_traces, emitted_warp_messages) = if front_matches {
             let front = self.pending_chain.remove(0);
             // `execute_block` removes accepted transactions from the mempool as it
             // runs; the retained pass did not (build pops them while assembling,
@@ -2809,7 +2856,7 @@ impl Controller {
                     mempool.remove_transaction(transaction.id());
                 }
             }
-            front.traces
+            (front.traces, front.emitted_warp_messages)
         } else {
             // Fallback: the block is not the retained front (e.g. a fork sibling
             // won, or nothing is pending). Discard the pending chain and execute
@@ -2826,6 +2873,12 @@ impl Controller {
             // Fallback accept re-executes from scratch. This is a rare path (a
             // fork sibling won, or nothing was pending) and it is not guaranteed
             // that this block came through `verify_block` here, so check.
+            //
+            // Re-execute at the height this block was verified at, so warp
+            // verification resolves the same validator set it did then.
+            if let Some(height) = self.verified_p_chain_heights.get(block_id).copied() {
+                self.set_warp_p_chain_height(height);
+            }
             match self.execute_block(
                 &block,
                 &block_status,
@@ -2833,7 +2886,9 @@ impl Controller {
                 AuthorizationCheck::Required,
                 BlockResourceMode::ValidateReceipts,
             ) {
-                Ok((transaction_traces, _, _, _)) => transaction_traces,
+                Ok((transaction_traces, _, _, _, emitted_warp_messages)) => {
+                    (transaction_traces, emitted_warp_messages)
+                }
                 Err(e) => {
                     self.db.arena_undo();
                     return Err(ChainError::DatabaseError(format!(
@@ -2897,10 +2952,26 @@ impl Controller {
             )));
         }
         self.verified_blocks.remove(block_id);
+        self.verified_p_chain_heights.remove(block_id);
         self.last_accepted_block = block.clone();
         self.last_accepted_block_id = accepted_block_id;
         self.header_signing_state = accepted_signing_state;
         self.db.commit(block.block_num() as i64)?;
+
+        // Publish the block's emitted warp messages to the outbox now that the
+        // block is durably accepted. A relayer fetches them by id and asks the
+        // subnet's validators to sign them.
+        let mut outbox_changed = false;
+        for message_bytes in emitted_warp_messages {
+            if let Ok(unsigned) = crate::chain::warp::UnsignedMessage::from_bytes(&message_bytes) {
+                self.warp_outbox.insert(unsigned.id(), message_bytes);
+                outbox_changed = true;
+            }
+        }
+        if outbox_changed {
+            self.prune_warp_outbox();
+            self.persist_warp_outbox()?;
+        }
         for upgrade in self
             .protocol_upgrade_schedule
             .activated_upgrades(block.block_num())
@@ -3250,6 +3321,7 @@ impl Controller {
             Digest,
             Digest,
             Option<Vec<ProducerKey>>,
+            Vec<Vec<u8>>,
         ),
         ChainError,
     > {
@@ -3269,6 +3341,7 @@ impl Controller {
         let mut xpr_bot_oracle_cache = super::xpr_native_replay::DirectBotOracleCache::default();
         let mut dependency_reports = Vec::<TransactionDependencies>::new();
         let mut untracked_transactions = 0usize;
+        let mut emitted_warp_messages: Vec<Vec<u8>> = Vec::new();
         self.validate_accepted_protocol_state()?;
         self.blocks_executed += 1;
 
@@ -3514,6 +3587,7 @@ impl Controller {
                             action_receipt_digests: VecDeque::new(),
                             proposed_schedule: None,
                             dependencies: None,
+                            emitted_warp_messages: Vec::new(),
                         }
                     }
                     crate::chain::transaction::TransactionStatus::Executed => {
@@ -3597,6 +3671,7 @@ impl Controller {
                             action_receipt_digests: VecDeque::new(),
                             proposed_schedule: None,
                             dependencies: None,
+                            emitted_warp_messages: Vec::new(),
                         }
                     }
                     crate::chain::transaction::TransactionStatus::Delayed => {
@@ -3672,6 +3747,7 @@ impl Controller {
             }
             transaction_receipts.push_back(reproduced_receipt);
             action_receipt_digests.extend(result.action_receipt_digests);
+            emitted_warp_messages.extend(result.emitted_warp_messages);
             if result.proposed_schedule.is_some() {
                 proposed_schedule = result.proposed_schedule;
             }
@@ -3739,6 +3815,7 @@ impl Controller {
             transaction_mroot,
             action_mroot,
             proposed_schedule,
+            emitted_warp_messages,
         ))
     }
 
@@ -4656,6 +4733,7 @@ impl Controller {
         self.last_accepted_block_id = block_id;
         self.preferred_id = block_id;
         self.verified_blocks.clear();
+        self.verified_p_chain_heights.clear();
         // The cache commits to the pre-sync tip; drop it.
         self.snapshot_cache = None;
         self.clear_state_sync_install_marker()?;
@@ -4864,6 +4942,105 @@ impl Controller {
         Ok(Some(state))
     }
 
+    /// Drop the oldest outbox entries once the map exceeds its capacity. The
+    /// map is ordered by message id, not by emission order, so this evicts an
+    /// arbitrary-but-deterministic subset; the outbox is a convenience cache,
+    /// not a consensus structure.
+    fn prune_warp_outbox(&mut self) {
+        while self.warp_outbox.len() > WARP_OUTBOX_CAPACITY {
+            let Some(oldest) = self.warp_outbox.keys().next().copied() else {
+                break;
+            };
+            self.warp_outbox.remove(&oldest);
+        }
+    }
+
+    /// Persist the warp outbox beside the chain logs so emitted messages survive
+    /// a restart. The file is rewritten atomically on each accept that emits a
+    /// message.
+    fn persist_warp_outbox(&self) -> Result<(), ChainError> {
+        let Some(db_path) = self.db_path.as_deref() else {
+            return Ok(());
+        };
+        let dir = Path::new(db_path);
+        let target = dir.join(WARP_OUTBOX_FILE);
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(WARP_OUTBOX_MAGIC);
+        bytes.extend_from_slice(&(self.warp_outbox.len() as u32).to_le_bytes());
+        for (id, message) in &self.warp_outbox {
+            bytes.extend_from_slice(id);
+            bytes.extend_from_slice(&(message.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(message);
+        }
+
+        let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|error| {
+            ChainError::InternalError(format!("warp outbox: create temp file: {error}"))
+        })?;
+        temp.write_all(&bytes).map_err(|error| {
+            ChainError::InternalError(format!("warp outbox: write temp file: {error}"))
+        })?;
+        temp.as_file().sync_all().map_err(|error| {
+            ChainError::InternalError(format!("warp outbox: sync temp file: {error}"))
+        })?;
+        temp.persist(&target).map_err(|error| {
+            ChainError::InternalError(format!(
+                "warp outbox: install at {}: {}",
+                target.display(),
+                error.error
+            ))
+        })?;
+        sync_directory(dir).map_err(|error| {
+            ChainError::InternalError(format!("warp outbox: sync directory: {error}"))
+        })
+    }
+
+    /// Load the persisted warp outbox, if present.
+    fn load_warp_outbox(db_path: &str) -> Result<BTreeMap<[u8; 32], Vec<u8>>, ChainError> {
+        let path = Path::new(db_path).join(WARP_OUTBOX_FILE);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(error) => {
+                return Err(ChainError::DatabaseError(format!(
+                    "failed to read warp outbox {}: {error}",
+                    path.display()
+                )));
+            }
+        };
+        if bytes.len() < 12 || &bytes[..8] != WARP_OUTBOX_MAGIC {
+            return Err(ChainError::DatabaseError(format!(
+                "warp outbox {} has an invalid header",
+                path.display()
+            )));
+        }
+        let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let mut pos = 12;
+        let mut outbox = BTreeMap::new();
+        for _ in 0..count {
+            if pos + 32 + 4 > bytes.len() {
+                return Err(ChainError::DatabaseError(format!(
+                    "warp outbox {} is truncated",
+                    path.display()
+                )));
+            }
+            let mut id = [0u8; 32];
+            id.copy_from_slice(&bytes[pos..pos + 32]);
+            pos += 32;
+            let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if pos + len > bytes.len() {
+                return Err(ChainError::DatabaseError(format!(
+                    "warp outbox {} is truncated",
+                    path.display()
+                )));
+            }
+            outbox.insert(id, bytes[pos..pos + len].to_vec());
+            pos += len;
+        }
+        Ok(outbox)
+    }
+
     fn load_synced_schedule(db_path: &str) -> Result<Option<ProducerSchedule>, ChainError> {
         let path = Path::new(db_path).join(SYNCED_SCHEDULE_FILE);
         let bytes = match fs::read(&path) {
@@ -4921,6 +5098,71 @@ impl Controller {
         }
     }
 
+    /// Fetch an unsigned warp message emitted by an accepted block, by message
+    /// id. A relayer uses this to obtain the message it will ask the subnet's
+    /// validators to sign.
+    pub fn get_warp_message(&self, id: &[u8; 32]) -> Option<Vec<u8>> {
+        self.warp_outbox.get(id).cloned()
+    }
+
+    /// Unsigned warp messages emitted by accepted blocks, in id order, starting
+    /// after `after` (exclusive) and returning at most `limit`.
+    pub fn warp_messages(&self, after: Option<[u8; 32]>, limit: usize) -> Vec<([u8; 32], Vec<u8>)> {
+        let iter: Box<dyn Iterator<Item = (&[u8; 32], &Vec<u8>)>> = match after {
+            Some(after) => Box::new(
+                self.warp_outbox
+                    .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded)),
+            ),
+            None => Box::new(self.warp_outbox.iter()),
+        };
+        iter.take(limit)
+            .map(|(id, bytes)| (*id, bytes.clone()))
+            .collect()
+    }
+
+    /// Answer an ACP-118 signature request with this node's BLS signature over
+    /// the requested unsigned message.
+    pub fn answer_signature_request(&self, request_body: &[u8]) -> Result<Vec<u8>, ChainError> {
+        let manager = self.wasm_runtime.warp_manager().ok_or_else(|| {
+            ChainError::WarpError("cross-chain messaging is not configured".into())
+        })?;
+        let signer = manager
+            .signer()
+            .ok_or_else(|| ChainError::WarpError("node has no warp signing key".into()))?;
+        crate::chain::warp::answer_signature_request(
+            signer.as_ref(),
+            manager.network_id(),
+            manager.source_chain_id(),
+            request_body,
+        )
+        .map_err(|e| ChainError::WarpError(e.to_string()))
+    }
+
+    /// Resolve everything needed to aggregate a signature over an emitted
+    /// message: the warp manager and the parsed unsigned message.
+    ///
+    /// Aggregation itself is a peer-to-peer round trip, so the caller must drop
+    /// the controller lock before performing it. This method exists so the
+    /// lookup happens under the lock and the network call does not.
+    pub fn warp_aggregation_context(
+        &self,
+        message_id: &[u8; 32],
+    ) -> Result<(Arc<WarpManager>, crate::chain::warp::UnsignedMessage), ChainError> {
+        let message_bytes = self.warp_outbox.get(message_id).ok_or_else(|| {
+            ChainError::WarpError(format!(
+                "warp message {} not found",
+                hex::encode(message_id)
+            ))
+        })?;
+        let unsigned = crate::chain::warp::UnsignedMessage::from_bytes(message_bytes)
+            .map_err(|e| ChainError::WarpError(format!("malformed warp message: {e}")))?;
+
+        let manager = self.wasm_runtime.warp_manager().ok_or_else(|| {
+            ChainError::WarpError("cross-chain messaging is not configured".into())
+        })?;
+        Ok((manager.clone(), unsigned))
+    }
+
     pub fn get_block(&self, id: Id) -> Result<Option<SignedBlock>, ChainError> {
         if self.verified_blocks.contains_key(&id) {
             return Ok(self.verified_blocks.get(&id).cloned());
@@ -4956,6 +5198,79 @@ impl Controller {
 
     pub fn get_wasm_runtime(&self) -> &WasmRuntime {
         &self.wasm_runtime
+    }
+
+    /// Enable Avalanche Interchain Messaging (ICM / warp) on this chain.
+    ///
+    /// After this call, contracts can use the `pulse_send_warp_message` and
+    /// `pulse_verify_warp_message` host functions. The source chain id is this
+    /// chain's blockchain id (`chain_id`); `network_id` is the Avalanche network
+    /// id delivered at VM initialization.
+    ///
+    /// * `signer` — the validator's BLS key when it is available in-process (local/dev clusters).
+    ///   Pass `None` where MetalGo holds the key and signs remotely; outbound messages are still
+    ///   recorded for the node to sign.
+    /// * `validator_source` — supplies source subnets' validator sets for inbound verification. In
+    ///   production this is backed by MetalGo's validator-state service; a
+    ///   [`StaticValidatorSource`](crate::chain::warp::StaticValidatorSource) serves local clusters
+    ///   and tests.
+    ///
+    /// Must be called during initialization, before any block executes, so every
+    /// per-action `WasmRuntime` clone carries the manager.
+    pub fn configure_warp(
+        &mut self,
+        network_id: u32,
+        subnet_id: [u8; 32],
+        signer: Option<Arc<dyn WarpSigner>>,
+        validator_source: Arc<dyn ValidatorSetSource>,
+    ) {
+        let source_chain_id = self.chain_id.0.0;
+        let manager = Arc::new(
+            WarpManager::new(network_id, source_chain_id, signer, validator_source)
+                .with_subnet_id(subnet_id),
+        );
+        self.wasm_runtime.set_warp_manager(manager);
+    }
+
+    /// Attach the MetalGo-backed signature aggregator to the configured warp
+    /// manager. Must be called after [`Controller::configure_warp`].
+    pub fn configure_warp_aggregator(
+        &mut self,
+        aggregator: Arc<dyn crate::chain::warp::WarpAggregator>,
+    ) -> Result<(), ChainError> {
+        let manager = self.wasm_runtime.warp_manager().cloned().ok_or_else(|| {
+            ChainError::WarpError(
+                "configure_warp must be called before configure_warp_aggregator".into(),
+            )
+        })?;
+        let updated = Arc::new((*manager).clone().with_aggregator(aggregator));
+        self.wasm_runtime.set_warp_manager(updated);
+        Ok(())
+    }
+
+    /// Set the P-chain height the next block executes against. Validator sets
+    /// are fetched at this height, so block validity is a function of the block
+    /// context alone rather than the node's current P-chain tip.
+    ///
+    /// Must be called before executing a block (build, verify, or accept) with
+    /// the height MetalGo supplied for that block.
+    /// The P-chain height the warp manager is currently configured with.
+    pub fn warp_p_chain_height(&self) -> u64 {
+        self.wasm_runtime
+            .warp_manager()
+            .map(|manager| manager.p_chain_height())
+            .unwrap_or(0)
+    }
+
+    pub fn set_warp_p_chain_height(&mut self, p_chain_height: u64) {
+        let Some(manager) = self.wasm_runtime.warp_manager().cloned() else {
+            return;
+        };
+        if manager.p_chain_height() == p_chain_height {
+            return;
+        }
+        let updated = Arc::new((*manager).clone().with_p_chain_height(p_chain_height));
+        self.wasm_runtime.set_warp_manager(updated);
     }
 
     pub fn database(&self) -> Database {
@@ -5218,14 +5533,19 @@ impl Controller {
             // so it already passed `verify_block` — including its authority
             // check — on this node. This is the one genuine light-validation
             // case, and it is the hot path (replay runs on every verify).
-            let (traces, _transaction_mroot, _action_mroot, _proposed_schedule) = match self
-                .execute_block(
-                    block,
-                    block_status,
-                    mempool,
-                    AuthorizationCheck::AlreadyValidated,
-                    BlockResourceMode::ReplayValidatedReceipts,
-                ) {
+            let (
+                traces,
+                _transaction_mroot,
+                _action_mroot,
+                _proposed_schedule,
+                emitted_warp_messages,
+            ) = match self.execute_block(
+                block,
+                block_status,
+                mempool,
+                AuthorizationCheck::AlreadyValidated,
+                BlockResourceMode::ReplayValidatedReceipts,
+            ) {
                 Ok(v) => v,
                 Err(e) => {
                     self.db.arena_undo(); // undo the session on the error
@@ -5236,6 +5556,7 @@ impl Controller {
                 id: block.id()?,
                 parent: block.previous_id().clone(),
                 traces,
+                emitted_warp_messages,
             });
         }
 
@@ -5871,6 +6192,47 @@ mod tests {
             generate_action_digest(&action, Some(b"")),
         );
         Ok(())
+    }
+
+    /// Build a transaction whose action data is the raw bytes, with no
+    /// serialization length prefix. Used by contracts that parse their own
+    /// action data (the ACP-77 Validator Manager).
+    fn call_contract_raw(
+        private_key: &PrivateKey,
+        account: Name,
+        action: Name,
+        action_data: Vec<u8>,
+        chain_id: Id,
+    ) -> Result<PackedTransaction, ChainError> {
+        call_contract_raw_as(private_key, account, account, action, action_data, chain_id)
+    }
+
+    /// Like [`call_contract_raw`], but authorizes the action with `authorizer`
+    /// instead of the contract account. Used to test the permissions model.
+    fn call_contract_raw_as(
+        private_key: &PrivateKey,
+        account: Name,
+        authorizer: Name,
+        action: Name,
+        action_data: Vec<u8>,
+        chain_id: Id,
+    ) -> Result<PackedTransaction, ChainError> {
+        let trx = Transaction::new(
+            TransactionHeader::new(TimePointSec::maximum(), 0, 0, 0u32.into(), 0, 0u32.into()),
+            vec![],
+            vec![Action::new(
+                account,
+                action,
+                action_data,
+                vec![PermissionLevel::new(
+                    authorizer.as_u64(),
+                    ACTIVE_NAME.as_u64(),
+                )],
+            )],
+        )
+        .sign(&private_key, &chain_id)?;
+        let packed_trx = PackedTransaction::from_signed_transaction(trx)?;
+        Ok(packed_trx)
     }
 
     fn call_contract<T: Write>(
@@ -12199,5 +12561,1035 @@ mod tests {
             .validate_transaction_for_mempool(&trx, &ts)
             .expect("a funded payer is admitted");
         Ok(())
+    }
+
+    // A contract that emits a warp message via `pulse_send_warp_message`. The
+    // payload is the action data, so the test controls the message contents.
+    const SEND_WARP_WAT: &str = r#"
+        (module
+          (import "env" "action_data_size" (func $ads (result i32)))
+          (import "env" "read_action_data" (func $read (param i32 i32) (result i32)))
+          (import "env" "pulse_send_warp_message" (func $send (param i32 i32 i32)))
+          (memory 1)
+          (export "memory" (memory 0))
+          (func (export "apply") (param i64 i64 i64)
+            (local $len i32)
+            (local.set $len (call $ads))
+            (drop (call $read (i32.const 0) (local.get $len)))
+            (call $send (i32.const 0) (local.get $len) (i32.const 1024))))
+    "#;
+
+    // A message emitted by a contract is published to the outbox only when its
+    // block is accepted: a built-but-unaccepted block must not expose it.
+    #[tokio::test]
+    async fn emitted_warp_message_is_published_on_accept() -> Result<(), ChainError> {
+        let (mut controller, private_key, chain_id, _temp) = init_test_controller()?;
+        controller.configure_warp(
+            1,
+            [0xAA; 32],
+            None,
+            Arc::new(crate::chain::warp::StaticValidatorSource::new()),
+        );
+        let account = Name::from_str("warpemit")?;
+        let mut mempool = Mempool::new();
+
+        mempool.add_transaction(create_account(&private_key, account, chain_id)?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        mempool.add_transaction(set_code(
+            &private_key,
+            account,
+            crate::wat2wasm(SEND_WARP_WAT).expect("valid WAT"),
+            chain_id,
+        )?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        // Emit a message in a block, but do not accept it yet.
+        let payload = b"hello warp".to_vec();
+        mempool.add_transaction(call_contract(
+            &private_key,
+            account,
+            Name::from_str("emit")?,
+            &payload,
+            chain_id,
+        )?);
+        let block = controller.build_block(&mut mempool).await?;
+        assert!(
+            controller.warp_messages(None, usize::MAX).is_empty(),
+            "a built-but-unaccepted block must not publish warp messages"
+        );
+
+        controller.accept_block(&block.id()?, &mut mempool)?;
+
+        let messages = controller.warp_messages(None, usize::MAX);
+        assert_eq!(messages.len(), 1, "accept must publish the emitted message");
+        let (id, bytes) = &messages[0];
+        let unsigned = crate::chain::warp::UnsignedMessage::from_bytes(bytes)
+            .map_err(|e| ChainError::WarpError(e.to_string()))?;
+        assert_eq!(unsigned.id(), *id);
+        assert_eq!(unsigned.network_id, 1);
+        assert_eq!(unsigned.source_chain_id, chain_id.0.0);
+        assert_eq!(controller.get_warp_message(id), Some(bytes.clone()));
+
+        Ok(())
+    }
+
+    // The ACP-77 Validator Manager contract: deploy it, initialize it with a
+    // conversion, register a validator, and check the emitted warp message is
+    // the exact RegisterL1Validator payload the P-Chain expects.
+    //
+    // `init` verifies a P-Chain `SubnetToL1Conversion` attestation, so the test
+    // configures a static validator source and signs the attestation with a
+    // local key.
+    #[tokio::test]
+    async fn validator_manager_contract_emits_register_message() -> Result<(), ChainError> {
+        let (mut controller, private_key, chain_id, _temp) = init_test_controller()?;
+        let (signer, validator_set) = test_warp_signer();
+        controller.configure_warp(
+            1,
+            [0xAA; 32],
+            Some(signer.clone()),
+            Arc::new(test_validator_source(validator_set)),
+        );
+        let account = Name::from_str("valmanager")?;
+        let mut mempool = Mempool::new();
+
+        mempool.add_transaction(create_account(&private_key, account, chain_id)?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let wasm = fs::read(root.join(
+            "contracts/validator_manager/target/wasm32-unknown-unknown/release/pulsevm_validator_manager.wasm",
+        ))
+        .expect("build the validator manager contract first");
+        mempool.add_transaction(set_code(&private_key, account, wasm, chain_id)?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        // init(conversion_id[32], subnet_id[32], admin u64, attestation)
+        let conversion_id = [0x11u8; 32];
+        let subnet_id = [0x22u8; 32];
+        let attestation =
+            signed_p_chain_message(&signer, &encode_subnet_to_l1_conversion(&conversion_id));
+        let mut init_data = conversion_id.to_vec();
+        init_data.extend_from_slice(&subnet_id);
+        init_data.extend_from_slice(&account.as_u64().to_be_bytes());
+        init_data.extend_from_slice(&attestation);
+        mempool.add_transaction(call_contract_raw(
+            &private_key,
+            account,
+            Name::from_str("init")?,
+            init_data,
+            chain_id,
+        )?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        // register(node_id[20], bls_public_key[48], expiry u64, weight u64,
+        //          remaining_balance_owner, disable_owner, manager u64)
+        let mut register_data = vec![0x33u8; 20];
+        register_data.extend_from_slice(&[0x44u8; 48]);
+        register_data.extend_from_slice(&1_700_000_000u64.to_be_bytes());
+        register_data.extend_from_slice(&100u64.to_be_bytes());
+        register_data.extend_from_slice(&0u32.to_be_bytes()); // threshold
+        register_data.extend_from_slice(&0u32.to_be_bytes()); // address count
+        register_data.extend_from_slice(&0u32.to_be_bytes()); // threshold
+        register_data.extend_from_slice(&0u32.to_be_bytes()); // address count
+        register_data.extend_from_slice(&account.as_u64().to_be_bytes()); // manager
+        mempool.add_transaction(call_contract_raw(
+            &private_key,
+            account,
+            Name::from_str("register")?,
+            register_data,
+            chain_id,
+        )?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+
+        let messages = controller.warp_messages(None, usize::MAX);
+        assert_eq!(messages.len(), 1, "register must emit one warp message");
+        let (_, bytes) = &messages[0];
+        let unsigned = crate::chain::warp::UnsignedMessage::from_bytes(bytes)
+            .map_err(|e| ChainError::WarpError(e.to_string()))?;
+        let call = crate::chain::warp::AddressedCall::from_bytes(&unsigned.payload)
+            .map_err(|e| ChainError::WarpError(e.to_string()))?;
+        let payload = &call.payload;
+        assert_eq!(&payload[0..2], &[0, 0], "codec version");
+        assert_eq!(&payload[2..6], &[0, 0, 0, 1], "RegisterL1Validator type id");
+        assert_eq!(&payload[6..38], &subnet_id, "subnet id");
+        assert_eq!(&payload[38..42], &20u32.to_be_bytes(), "node id length");
+        assert_eq!(&payload[42..62], &[0x33u8; 20], "node id");
+        assert_eq!(&payload[62..110], &[0x44u8; 48], "bls public key");
+        assert_eq!(
+            &payload[110..118],
+            &1_700_000_000u64.to_be_bytes(),
+            "expiry"
+        );
+        assert_eq!(&payload[134..142], &100u64.to_be_bytes(), "weight");
+
+        Ok(())
+    }
+
+    /// The P-Chain's blockchain id, as the contract sees it. The P-Chain's id
+    /// is the empty id (all zeros).
+    const P_CHAIN_ID: [u8; 32] = [0u8; 32];
+
+    /// A local BLS signer and the canonical validator set it belongs to, for
+    /// tests that need to produce or verify warp messages.
+    fn test_warp_signer() -> (
+        Arc<crate::chain::warp::LocalBlsSigner>,
+        crate::chain::warp::CanonicalValidatorSet,
+    ) {
+        let signer = Arc::new(crate::chain::warp::LocalBlsSigner::from_ikm(&[7u8; 32]).unwrap());
+        let set =
+            crate::chain::warp::CanonicalValidatorSet::new(vec![crate::chain::warp::Validator {
+                public_key: signer.public_key(),
+                weight: 1,
+            }]);
+        (signer, set)
+    }
+
+    fn test_validator_source(
+        set: crate::chain::warp::CanonicalValidatorSet,
+    ) -> crate::chain::warp::StaticValidatorSource {
+        let mut source = crate::chain::warp::StaticValidatorSource::new();
+        source.insert(P_CHAIN_ID, set);
+        source
+    }
+
+    /// Encode a `SubnetToL1Conversion` payload.
+    fn encode_subnet_to_l1_conversion(conversion_id: &[u8; 32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(38);
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(conversion_id);
+        out
+    }
+
+    /// Sign a P-Chain payload into a serialized warp `Message`.
+    fn signed_p_chain_message(
+        signer: &crate::chain::warp::LocalBlsSigner,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        use crate::chain::warp::{
+            AddressedCall,
+            BitSetSignature,
+            Message,
+            SignerBitset,
+            UnsignedMessage,
+            WarpSigner,
+        };
+        // The P-Chain wraps its payloads in an AddressedCall with an empty
+        // source address; the VM unwraps it before handing the payload to the
+        // contract.
+        let addressed = AddressedCall::new(Vec::new(), payload.to_vec()).to_bytes();
+        let unsigned = UnsignedMessage::new(1, P_CHAIN_ID, addressed);
+        let signature = signer.sign(&unsigned).unwrap();
+        Message::new(
+            unsigned,
+            BitSetSignature {
+                signers: SignerBitset::from_indices(&[0]).as_bytes().to_vec(),
+                signature: signature.to_bytes(),
+            },
+        )
+        .to_bytes()
+    }
+
+    /// Deploy the Validator Manager contract and initialize it with a verified
+    /// conversion attestation.
+    async fn deploy_validator_manager()
+    -> Result<(Controller, PrivateKey, Id, Name, TempDir), ChainError> {
+        let (mut controller, private_key, chain_id, temp) = init_test_controller()?;
+        let (signer, validator_set) = test_warp_signer();
+        controller.configure_warp(
+            1,
+            [0xAA; 32],
+            Some(signer.clone()),
+            Arc::new(test_validator_source(validator_set)),
+        );
+        let account = Name::from_str("valmanager")?;
+        let mut mempool = Mempool::new();
+
+        mempool.add_transaction(create_account(&private_key, account, chain_id)?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let wasm = fs::read(root.join(
+            "contracts/validator_manager/target/wasm32-unknown-unknown/release/pulsevm_validator_manager.wasm",
+        ))
+        .expect("build the validator manager contract first");
+        mempool.add_transaction(set_code(&private_key, account, wasm, chain_id)?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        let conversion_id = [0x11u8; 32];
+        let attestation =
+            signed_p_chain_message(&signer, &encode_subnet_to_l1_conversion(&conversion_id));
+        let mut init_data = conversion_id.to_vec();
+        init_data.extend_from_slice(&[0x22u8; 32]);
+        // The admin account. The contract account is always authorized, so the
+        // tests use it as the admin too.
+        init_data.extend_from_slice(&account.as_u64().to_be_bytes());
+        init_data.extend_from_slice(&attestation);
+        mempool.add_transaction(call_contract_raw(
+            &private_key,
+            account,
+            Name::from_str("init")?,
+            init_data,
+            chain_id,
+        )?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        Ok((controller, private_key, chain_id, account, temp))
+    }
+
+    /// Register a validator and return its validation ID.
+    async fn register_validator(
+        controller: &mut Controller,
+        private_key: &PrivateKey,
+        chain_id: Id,
+        account: Name,
+        node_id: [u8; 20],
+        weight: u64,
+    ) -> Result<[u8; 32], ChainError> {
+        let mut mempool = Mempool::new();
+        let mut data = node_id.to_vec();
+        data.extend_from_slice(&[0x44u8; 48]);
+        data.extend_from_slice(&1_700_000_000u64.to_be_bytes());
+        data.extend_from_slice(&weight.to_be_bytes());
+        data.extend_from_slice(&0u32.to_be_bytes());
+        data.extend_from_slice(&0u32.to_be_bytes());
+        data.extend_from_slice(&0u32.to_be_bytes());
+        data.extend_from_slice(&0u32.to_be_bytes());
+        // The validator's manager account.
+        data.extend_from_slice(&account.as_u64().to_be_bytes());
+        mempool.add_transaction(call_contract_raw(
+            private_key,
+            account,
+            Name::from_str("register")?,
+            data,
+            chain_id,
+        )?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        let messages = controller.warp_messages(None, usize::MAX);
+        let (_, bytes) = messages.last().expect("register emitted no message");
+        let unsigned = crate::chain::warp::UnsignedMessage::from_bytes(bytes)
+            .map_err(|e| ChainError::WarpError(e.to_string()))?;
+        let call = crate::chain::warp::AddressedCall::from_bytes(&unsigned.payload)
+            .map_err(|e| ChainError::WarpError(e.to_string()))?;
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(&call.payload);
+        let digest = hasher.finalize();
+        let mut id = [0u8; 32];
+        id.copy_from_slice(&digest);
+        Ok(id)
+    }
+
+    /// Mark a validator active by delivering a signed P-Chain registration
+    /// attestation.
+    async fn confirm_validator(
+        controller: &mut Controller,
+        private_key: &PrivateKey,
+        chain_id: Id,
+        account: Name,
+        signer: &crate::chain::warp::LocalBlsSigner,
+        validation_id: [u8; 32],
+    ) -> Result<(), ChainError> {
+        let mut payload = Vec::with_capacity(39);
+        payload.extend_from_slice(&0u16.to_be_bytes());
+        payload.extend_from_slice(&2u32.to_be_bytes());
+        payload.extend_from_slice(&validation_id);
+        payload.push(1);
+        let attestation = signed_p_chain_message(signer, &payload);
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(call_contract_raw(
+            private_key,
+            account,
+            Name::from_str("confirm")?,
+            attestation,
+            chain_id,
+        )?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+        Ok(())
+    }
+
+    // A stale nonce must be rejected: the P-Chain requires nonce >= MinNonce.
+    #[tokio::test]
+    async fn validator_manager_rejects_stale_nonce() -> Result<(), ChainError> {
+        let (mut controller, private_key, chain_id, account, _temp) =
+            deploy_validator_manager().await?;
+        let (signer, _) = test_warp_signer();
+        let validation_id = register_validator(
+            &mut controller,
+            &private_key,
+            chain_id,
+            account,
+            [0x33u8; 20],
+            100,
+        )
+        .await?;
+        confirm_validator(
+            &mut controller,
+            &private_key,
+            chain_id,
+            account,
+            &signer,
+            validation_id,
+        )
+        .await?;
+
+        // Emit a weight update at nonce 5, which sets MinNonce to 6.
+        let mut data = validation_id.to_vec();
+        data.extend_from_slice(&5u64.to_be_bytes());
+        data.extend_from_slice(&200u64.to_be_bytes());
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(call_contract_raw(
+            &private_key,
+            account,
+            Name::from_str("setweight")?,
+            data,
+            chain_id,
+        )?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        // A nonce below MinNonce must fail.
+        let mut stale = validation_id.to_vec();
+        stale.extend_from_slice(&3u64.to_be_bytes());
+        stale.extend_from_slice(&300u64.to_be_bytes());
+        let before = controller.warp_messages(None, usize::MAX).len();
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(call_contract_raw(
+            &private_key,
+            account,
+            Name::from_str("setweight")?,
+            stale,
+            chain_id,
+        )?);
+        let _ = controller.build_block(&mut mempool).await;
+        assert_eq!(
+            controller.warp_messages(None, usize::MAX).len(),
+            before,
+            "a stale nonce must not emit a warp message"
+        );
+        Ok(())
+    }
+
+    // Removing the last validator must be rejected.
+    #[tokio::test]
+    async fn validator_manager_rejects_removing_last_validator() -> Result<(), ChainError> {
+        let (mut controller, private_key, chain_id, account, _temp) =
+            deploy_validator_manager().await?;
+        let (signer, _) = test_warp_signer();
+        let validation_id = register_validator(
+            &mut controller,
+            &private_key,
+            chain_id,
+            account,
+            [0x33u8; 20],
+            100,
+        )
+        .await?;
+        confirm_validator(
+            &mut controller,
+            &private_key,
+            chain_id,
+            account,
+            &signer,
+            validation_id,
+        )
+        .await?;
+
+        let before = controller.warp_messages(None, usize::MAX).len();
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(call_contract_raw(
+            &private_key,
+            account,
+            Name::from_str("remove")?,
+            validation_id.to_vec(),
+            chain_id,
+        )?);
+        let _ = controller.build_block(&mut mempool).await;
+        assert_eq!(
+            controller.warp_messages(None, usize::MAX).len(),
+            before,
+            "removing the last validator must not emit a warp message"
+        );
+        Ok(())
+    }
+
+    // Removing a validator that is not the last one emits a removal message.
+    #[tokio::test]
+    async fn validator_manager_removes_a_validator() -> Result<(), ChainError> {
+        let (mut controller, private_key, chain_id, account, _temp) =
+            deploy_validator_manager().await?;
+        let (signer, _) = test_warp_signer();
+
+        // Two validators, so removing one leaves the set non-empty.
+        let first = register_validator(
+            &mut controller,
+            &private_key,
+            chain_id,
+            account,
+            [0x33u8; 20],
+            100,
+        )
+        .await?;
+        confirm_validator(
+            &mut controller,
+            &private_key,
+            chain_id,
+            account,
+            &signer,
+            first,
+        )
+        .await?;
+        let second = register_validator(
+            &mut controller,
+            &private_key,
+            chain_id,
+            account,
+            [0x34u8; 20],
+            100,
+        )
+        .await?;
+        confirm_validator(
+            &mut controller,
+            &private_key,
+            chain_id,
+            account,
+            &signer,
+            second,
+        )
+        .await?;
+
+        let before: Vec<[u8; 32]> = controller
+            .warp_messages(None, usize::MAX)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(call_contract_raw(
+            &private_key,
+            account,
+            Name::from_str("remove")?,
+            second.to_vec(),
+            chain_id,
+        )?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        // The outbox is ordered by message id, not by emission time, so the
+        // removal message is the one that was not there before.
+        let messages = controller.warp_messages(None, usize::MAX);
+        let added: Vec<&Vec<u8>> = messages
+            .iter()
+            .filter(|(id, _)| !before.contains(id))
+            .map(|(_, bytes)| bytes)
+            .collect();
+        assert_eq!(added.len(), 1, "remove must emit exactly one message");
+        let bytes = added[0];
+        let unsigned = crate::chain::warp::UnsignedMessage::from_bytes(bytes)
+            .map_err(|e| ChainError::WarpError(e.to_string()))?;
+        let call = crate::chain::warp::AddressedCall::from_bytes(&unsigned.payload)
+            .map_err(|e| ChainError::WarpError(e.to_string()))?;
+        // L1ValidatorWeight: codec version, type id, validation id, nonce, weight.
+        assert_eq!(
+            &call.payload[2..6],
+            &3u32.to_be_bytes(),
+            "wrong payload type"
+        );
+        assert_eq!(&call.payload[6..38], &second, "wrong validation id");
+        assert_eq!(
+            u64::from_be_bytes(call.payload[38..46].try_into().unwrap()),
+            u64::MAX,
+            "removal must use the removal nonce"
+        );
+        assert_eq!(
+            u64::from_be_bytes(call.payload[46..54].try_into().unwrap()),
+            0,
+            "removal must set weight to zero"
+        );
+        Ok(())
+    }
+
+    // An unknown validator must be rejected.
+    #[tokio::test]
+    async fn validator_manager_rejects_unknown_validator() -> Result<(), ChainError> {
+        let (mut controller, private_key, chain_id, account, _temp) =
+            deploy_validator_manager().await?;
+
+        let mut data = [0x99u8; 32].to_vec();
+        data.extend_from_slice(&0u64.to_be_bytes());
+        data.extend_from_slice(&100u64.to_be_bytes());
+        let before = controller.warp_messages(None, usize::MAX).len();
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(call_contract_raw(
+            &private_key,
+            account,
+            Name::from_str("setweight")?,
+            data,
+            chain_id,
+        )?);
+        let _ = controller.build_block(&mut mempool).await;
+        assert_eq!(
+            controller.warp_messages(None, usize::MAX).len(),
+            before,
+            "an unknown validator must not emit a warp message"
+        );
+        Ok(())
+    }
+
+    // `init` must reject an attestation that is not from the P-Chain.
+    #[tokio::test]
+    async fn validator_manager_rejects_forged_conversion_attestation() -> Result<(), ChainError> {
+        let (mut controller, private_key, chain_id, _temp) = init_test_controller()?;
+        let (signer, validator_set) = test_warp_signer();
+        controller.configure_warp(
+            1,
+            [0xAA; 32],
+            Some(signer.clone()),
+            Arc::new(test_validator_source(validator_set)),
+        );
+        let account = Name::from_str("valmanager")?;
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(create_account(&private_key, account, chain_id)?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let wasm = fs::read(root.join(
+            "contracts/validator_manager/target/wasm32-unknown-unknown/release/pulsevm_validator_manager.wasm",
+        ))
+        .expect("build the validator manager contract first");
+        mempool.add_transaction(set_code(&private_key, account, wasm, chain_id)?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        // An attestation signed for a different source chain must be rejected.
+        use crate::chain::warp::{
+            BitSetSignature,
+            Message,
+            SignerBitset,
+            UnsignedMessage,
+            WarpSigner,
+        };
+        let conversion_id = [0x11u8; 32];
+        let unsigned = UnsignedMessage::new(
+            1,
+            [0xBBu8; 32], // not the P-Chain
+            encode_subnet_to_l1_conversion(&conversion_id),
+        );
+        let signature = signer.sign(&unsigned).unwrap();
+        let forged = Message::new(
+            unsigned,
+            BitSetSignature {
+                signers: SignerBitset::from_indices(&[0]).as_bytes().to_vec(),
+                signature: signature.to_bytes(),
+            },
+        )
+        .to_bytes();
+
+        let mut init_data = conversion_id.to_vec();
+        init_data.extend_from_slice(&[0x22u8; 32]);
+        init_data.extend_from_slice(&account.as_u64().to_be_bytes());
+        init_data.extend_from_slice(&forged);
+        mempool.add_transaction(call_contract_raw(
+            &private_key,
+            account,
+            Name::from_str("init")?,
+            init_data,
+            chain_id,
+        )?);
+        let _ = controller.build_block(&mut mempool).await;
+        // The contract must not have stored the config: a later register fails.
+        let mut register_data = vec![0x33u8; 20];
+        register_data.extend_from_slice(&[0x44u8; 48]);
+        register_data.extend_from_slice(&1_700_000_000u64.to_be_bytes());
+        register_data.extend_from_slice(&100u64.to_be_bytes());
+        register_data.extend_from_slice(&0u32.to_be_bytes());
+        register_data.extend_from_slice(&0u32.to_be_bytes());
+        register_data.extend_from_slice(&0u32.to_be_bytes());
+        register_data.extend_from_slice(&0u32.to_be_bytes());
+        register_data.extend_from_slice(&account.as_u64().to_be_bytes());
+        let before = controller.warp_messages(None, usize::MAX).len();
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(call_contract_raw(
+            &private_key,
+            account,
+            Name::from_str("register")?,
+            register_data,
+            chain_id,
+        )?);
+        let _ = controller.build_block(&mut mempool).await;
+        assert_eq!(
+            controller.warp_messages(None, usize::MAX).len(),
+            before,
+            "a forged attestation must not initialize the contract"
+        );
+        Ok(())
+    }
+
+    // Only the admin may register a validator, and only the validator's manager
+    // (or the admin) may change its weight. An unrelated account must be
+    // rejected.
+    #[tokio::test]
+    async fn validator_manager_enforces_permissions() -> Result<(), ChainError> {
+        let (mut controller, private_key, chain_id, account, _temp) =
+            deploy_validator_manager().await?;
+        let (signer, _) = test_warp_signer();
+
+        // An unrelated account, created by the system account.
+        let outsider = Name::from_str("outsider")?;
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(create_account_from_system(
+            &private_key,
+            Name::from_str("pulse")?,
+            outsider,
+            chain_id,
+        )?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        // The outsider cannot register a validator.
+        let mut register_data = vec![0x33u8; 20];
+        register_data.extend_from_slice(&[0x44u8; 48]);
+        register_data.extend_from_slice(&1_700_000_000u64.to_be_bytes());
+        register_data.extend_from_slice(&100u64.to_be_bytes());
+        register_data.extend_from_slice(&0u32.to_be_bytes());
+        register_data.extend_from_slice(&0u32.to_be_bytes());
+        register_data.extend_from_slice(&0u32.to_be_bytes());
+        register_data.extend_from_slice(&0u32.to_be_bytes());
+        register_data.extend_from_slice(&account.as_u64().to_be_bytes());
+        let before = controller.warp_messages(None, usize::MAX).len();
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(call_contract_raw_as(
+            &private_key,
+            account,
+            outsider,
+            Name::from_str("register")?,
+            register_data,
+            chain_id,
+        )?);
+        let _ = controller.build_block(&mut mempool).await;
+        assert_eq!(
+            controller.warp_messages(None, usize::MAX).len(),
+            before,
+            "an unauthorized account must not register a validator"
+        );
+
+        // The admin registers a validator whose manager is the admin.
+        let validation_id = register_validator(
+            &mut controller,
+            &private_key,
+            chain_id,
+            account,
+            [0x33u8; 20],
+            100,
+        )
+        .await?;
+        confirm_validator(
+            &mut controller,
+            &private_key,
+            chain_id,
+            account,
+            &signer,
+            validation_id,
+        )
+        .await?;
+
+        // The outsider cannot change the validator's weight.
+        let mut data = validation_id.to_vec();
+        data.extend_from_slice(&1u64.to_be_bytes());
+        data.extend_from_slice(&200u64.to_be_bytes());
+        let before = controller.warp_messages(None, usize::MAX).len();
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(call_contract_raw_as(
+            &private_key,
+            account,
+            outsider,
+            Name::from_str("setweight")?,
+            data,
+            chain_id,
+        )?);
+        let _ = controller.build_block(&mut mempool).await;
+        assert_eq!(
+            controller.warp_messages(None, usize::MAX).len(),
+            before,
+            "an unauthorized account must not change a validator's weight"
+        );
+
+        // The admin can.
+        let mut data = validation_id.to_vec();
+        data.extend_from_slice(&1u64.to_be_bytes());
+        data.extend_from_slice(&200u64.to_be_bytes());
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(call_contract_raw(
+            &private_key,
+            account,
+            Name::from_str("setweight")?,
+            data,
+            chain_id,
+        )?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+        assert_eq!(
+            controller.warp_messages(None, usize::MAX).len(),
+            before + 1,
+            "the admin must be able to change a validator's weight"
+        );
+        Ok(())
+    }
+
+    // The outbox must survive a restart: a relayer that fetched a message id
+    // before the node restarted must still be able to fetch the message after.
+    #[tokio::test]
+    async fn warp_outbox_survives_restart() -> Result<(), ChainError> {
+        let (mut controller, private_key, chain_id, temp) = init_test_controller()?;
+        controller.configure_warp(
+            1,
+            [0xAA; 32],
+            None,
+            Arc::new(crate::chain::warp::StaticValidatorSource::new()),
+        );
+        let account = Name::from_str("warpemit")?;
+        let mut mempool = Mempool::new();
+
+        mempool.add_transaction(create_account(&private_key, account, chain_id)?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        mempool.add_transaction(set_code(
+            &private_key,
+            account,
+            crate::wat2wasm(SEND_WARP_WAT).expect("valid WAT"),
+            chain_id,
+        )?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+        controller.set_preferred_id(block.id()?);
+
+        mempool.add_transaction(call_contract(
+            &private_key,
+            account,
+            Name::from_str("emit")?,
+            &b"persisted".to_vec(),
+            chain_id,
+        )?);
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+
+        let before = controller.warp_messages(None, usize::MAX);
+        assert_eq!(before.len(), 1, "accept must publish the emitted message");
+        let (id, bytes) = before[0].clone();
+        controller.shutdown()?;
+
+        // Reopen the same data directory: the outbox must be reloaded.
+        let mut reopened = Controller::new();
+        let config_bytes = json!({
+            "producer_name": "pulse",
+            "producer_key": private_key.to_string(),
+        })
+        .to_string()
+        .into_bytes();
+        reopened.initialize(
+            &chain_id,
+            &config_bytes,
+            &generate_genesis(&private_key).to_vec(),
+            temp.path().to_str().unwrap(),
+        )?;
+
+        assert_eq!(reopened.get_warp_message(&id), Some(bytes));
+        Ok(())
+    }
+
+    // A node configured with a signing key must answer ACP-118 signature
+    // requests with a signature that verifies under its public key. This is what
+    // lets a subnet's validators contribute to an aggregate signature.
+    #[test]
+    fn answers_acp118_signature_requests() -> Result<(), ChainError> {
+        let (mut controller, _private_key, chain_id, _temp) = init_test_controller()?;
+        let sk = pulsevm_crypto::bls::SecretKey::from_ikm(&[11u8; 32]).unwrap();
+        let pk = sk.public_key();
+        controller.configure_warp(
+            1,
+            [0xAA; 32],
+            Some(Arc::new(crate::chain::warp::LocalBlsSigner::new(sk))),
+            Arc::new(crate::chain::warp::StaticValidatorSource::new()),
+        );
+
+        let unsigned =
+            crate::chain::warp::UnsignedMessage::new(1, chain_id.0.0, b"payload".to_vec());
+        let request = pulsevm_grpc::sdk::SignatureRequest {
+            message: unsigned.to_bytes(),
+            justification: Vec::new(),
+        };
+        let body = prost::Message::encode_to_vec(&request);
+
+        let response_bytes = controller.answer_signature_request(&body)?;
+        let response: pulsevm_grpc::sdk::SignatureResponse =
+            prost::Message::decode(response_bytes.as_slice()).unwrap();
+        let signature = pulsevm_crypto::bls::Signature::from_bytes(&response.signature).unwrap();
+        assert!(pulsevm_crypto::bls::verify(
+            &pk,
+            &signature,
+            &unsigned.to_bytes()
+        ));
+        Ok(())
+    }
+
+    // A node without a signing key must report that rather than returning an
+    // empty signature.
+    #[test]
+    fn acp118_requires_a_signing_key() -> Result<(), ChainError> {
+        let (mut controller, _private_key, chain_id, _temp) = init_test_controller()?;
+        controller.configure_warp(
+            1,
+            [0xAA; 32],
+            None,
+            Arc::new(crate::chain::warp::StaticValidatorSource::new()),
+        );
+
+        let unsigned =
+            crate::chain::warp::UnsignedMessage::new(1, chain_id.0.0, b"payload".to_vec());
+        let request = pulsevm_grpc::sdk::SignatureRequest {
+            message: unsigned.to_bytes(),
+            justification: Vec::new(),
+        };
+        let body = prost::Message::encode_to_vec(&request);
+        assert!(controller.answer_signature_request(&body).is_err());
+        Ok(())
+    }
+
+    // The outbox is bounded: once it exceeds capacity the oldest entries are
+    // evicted so the persisted file cannot grow without limit.
+    #[test]
+    fn warp_outbox_is_bounded() {
+        let mut controller = Controller::new();
+        for i in 0..(WARP_OUTBOX_CAPACITY + 10) {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            controller.warp_outbox.insert(id, vec![1, 2, 3]);
+        }
+        controller.prune_warp_outbox();
+        assert_eq!(controller.warp_outbox.len(), WARP_OUTBOX_CAPACITY);
+    }
+
+    // The list accessor paginates: a caller passes the last id it saw and gets
+    // the next page.
+    #[test]
+    fn warp_messages_paginates() {
+        let mut controller = Controller::new();
+        for i in 0..5u8 {
+            let mut id = [0u8; 32];
+            id[0] = i;
+            controller.warp_outbox.insert(id, vec![i]);
+        }
+
+        let first = controller.warp_messages(None, 2);
+        assert_eq!(first.len(), 2);
+        let second = controller.warp_messages(Some(first[1].0), 2);
+        assert_eq!(second.len(), 2);
+        assert!(second[0].0 > first[1].0);
+        let third = controller.warp_messages(Some(second[1].0), 2);
+        assert_eq!(third.len(), 1);
+    }
+
+    // The accept fallback re-executes a block that is not the retained front.
+    // It must run at the P-chain height the block was verified at, not whatever
+    // height the node was last configured with.
+    #[tokio::test]
+    async fn accept_fallback_uses_verified_p_chain_height() -> Result<(), ChainError> {
+        let (mut controller, private_key, chain_id, _temp) = init_test_controller()?;
+        controller.configure_warp(
+            1,
+            [0xAA; 32],
+            None,
+            Arc::new(crate::chain::warp::StaticValidatorSource::new()),
+        );
+
+        let expiration = TimePointSec::new(TimePointSec::now().sec_since_epoch() + 60);
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(create_account_with_expiration(
+            &private_key,
+            Name::from_str("glenn")?,
+            chain_id,
+            expiration,
+        )?);
+
+        controller.set_warp_p_chain_height(7);
+        let block = controller.build_block(&mut mempool).await?;
+        let block_id = block.id()?;
+        assert_eq!(controller.verified_p_chain_heights.get(&block_id), Some(&7));
+
+        // Simulate the fallback: drop the retained pending state and change the
+        // configured height, then accept the block.
+        controller.clear_pending()?;
+        controller.set_warp_p_chain_height(99);
+        controller.accept_block(&block_id, &mut mempool)?;
+
+        assert_eq!(
+            controller.warp_p_chain_height(),
+            7,
+            "accept fallback must re-execute at the height the block was verified at"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn warp_outbox_starts_empty_and_round_trips() {
+        let mut controller = Controller::new();
+        assert!(controller.warp_messages(None, usize::MAX).is_empty());
+        assert!(controller.get_warp_message(&[0u8; 32]).is_none());
+
+        // Simulate an accepted block publishing a message.
+        let unsigned = crate::chain::warp::UnsignedMessage::new(1, [7u8; 32], b"payload".to_vec());
+        let id = unsigned.id();
+        let bytes = unsigned.to_bytes();
+        controller.warp_outbox.insert(id, bytes.clone());
+
+        assert_eq!(controller.get_warp_message(&id), Some(bytes));
+        assert_eq!(
+            controller.warp_messages(None, usize::MAX),
+            vec![(id, unsigned.to_bytes())]
+        );
     }
 }

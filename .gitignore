@@ -1,9 +1,16 @@
 build/
 tmpnet/
 
-# Added by cargo
+# The e2e module replaces MetalGo's graft submodules with relative paths so it
+# builds against the same checkout the nodes run. CI checks MetalGo out here;
+# locally, symlink a MetalGo worktree to this path.
+/metalgo
 
-/target
+# Added by cargo
+#
+# `target` is unanchored so it also covers the contract's own build directory
+# (contracts/validator_manager/target), which is a separate Cargo workspace.
+target/
 .cache
 CMakeCache.txt
 CMakeFiles

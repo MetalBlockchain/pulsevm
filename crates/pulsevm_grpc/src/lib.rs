@@ -23,3 +23,15 @@ pub mod appsender {
 pub mod http {
     tonic::include_proto!("http");
 }
+
+pub mod warp {
+    tonic::include_proto!("warp");
+}
+
+pub mod validatorstate {
+    tonic::include_proto!("validatorstate");
+}
+
+pub mod sdk {
+    tonic::include_proto!("sdk");
+}

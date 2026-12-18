@@ -76,6 +76,28 @@ use crate::{
     },
 };
 
+/// Default page size for `pulsevm.getWarpMessages`.
+const DEFAULT_WARP_MESSAGE_PAGE: u32 = 100;
+
+/// Parse a warp message id from a hex string (with or without a `0x` prefix).
+fn parse_warp_message_id(message_id: &str) -> Result<[u8; 32], ErrorObjectOwned> {
+    let hex_str = message_id.strip_prefix("0x").unwrap_or(message_id);
+    let bytes = hex::decode(hex_str).map_err(|_| {
+        ErrorObjectOwned::owned(
+            400,
+            "invalid_warp_message_id",
+            Some("warp message id must be 32 hex-encoded bytes".to_string()),
+        )
+    })?;
+    bytes.try_into().map_err(|_| {
+        ErrorObjectOwned::owned(
+            400,
+            "invalid_warp_message_id",
+            Some("warp message id must be 32 bytes".to_string()),
+        )
+    })
+}
+
 #[rpc(server)]
 pub trait Rpc {
     #[method(name = "pulsevm.getTransactionStatus")]
@@ -139,6 +161,23 @@ pub trait Rpc {
     #[method(name = "pulsevm.getRawBlock")]
     async fn get_raw_block(&self, block_num_or_id: String)
     -> Result<SignedBlock, ErrorObjectOwned>;
+
+    #[method(name = "pulsevm.getWarpMessage")]
+    async fn get_warp_message(&self, message_id: String) -> Result<Bytes, ErrorObjectOwned>;
+
+    #[method(name = "pulsevm.getWarpMessages")]
+    async fn get_warp_messages(
+        &self,
+        after: Option<String>,
+        limit: Option<u32>,
+    ) -> Result<Vec<Bytes>, ErrorObjectOwned>;
+
+    #[method(name = "pulsevm.aggregateWarpMessage")]
+    async fn aggregate_warp_message(
+        &self,
+        message_id: String,
+        p_chain_height: Option<u64>,
+    ) -> Result<Bytes, ErrorObjectOwned>;
 
     #[method(name = "pulsevm.getRequiredKeys")]
     async fn get_required_keys(
@@ -508,13 +547,14 @@ impl RpcService {
     /// beside admission makes the lock boundary explicit: controller execution is
     /// exclusive, but the live pool is available again before that execution
     /// starts.
-    pub async fn build_block(&self) -> Result<SignedBlock, ChainError> {
+    pub async fn build_block(&self, p_chain_height: u64) -> Result<SignedBlock, ChainError> {
         let mut batch = {
             let mut mempool = self.mempool.write().await;
             mempool.take_all()
         };
         let result = {
             let mut controller = self.controller.write().await;
+            controller.set_warp_p_chain_height(p_chain_height);
             controller
                 .build_block_with_outcomes(batch.transactions_mut())
                 .await
@@ -539,13 +579,18 @@ impl RpcService {
     /// Verify a candidate using the same detached-batch policy as production.
     /// Transactions that arrived while verification ran remain in the live pool;
     /// deferred older entries are restored when the batch finishes.
-    pub async fn verify_block(&self, block: &SignedBlock) -> Result<(), ChainError> {
+    pub async fn verify_block(
+        &self,
+        block: &SignedBlock,
+        p_chain_height: u64,
+    ) -> Result<(), ChainError> {
         let mut batch = {
             let mut mempool = self.mempool.write().await;
             mempool.take_all()
         };
         let result = {
             let mut controller = self.controller.write().await;
+            controller.set_warp_p_chain_height(p_chain_height);
             controller
                 .verify_block(block, batch.transactions_mut())
                 .await
@@ -831,6 +876,71 @@ impl RpcServer for RpcService {
             "invalid_block_identifier",
             Some("block number or ID is invalid".to_string()),
         ));
+    }
+
+    async fn get_warp_message(&self, message_id: String) -> Result<Bytes, ErrorObjectOwned> {
+        let id = parse_warp_message_id(&message_id)?;
+        let controller = self.controller.read().await;
+        controller
+            .get_warp_message(&id)
+            .map(Bytes::from)
+            .ok_or_else(|| {
+                ErrorObjectOwned::owned(
+                    404,
+                    "warp_message_not_found",
+                    Some(format!("warp message {} not found", message_id)),
+                )
+            })
+    }
+
+    async fn get_warp_messages(
+        &self,
+        after: Option<String>,
+        limit: Option<u32>,
+    ) -> Result<Vec<Bytes>, ErrorObjectOwned> {
+        let after = after.as_deref().map(parse_warp_message_id).transpose()?;
+        let limit = limit.unwrap_or(DEFAULT_WARP_MESSAGE_PAGE) as usize;
+        let controller = self.controller.read().await;
+        Ok(controller
+            .warp_messages(after, limit)
+            .into_iter()
+            .map(|(_, bytes)| Bytes::from(bytes))
+            .collect())
+    }
+
+    async fn aggregate_warp_message(
+        &self,
+        message_id: String,
+        p_chain_height: Option<u64>,
+    ) -> Result<Bytes, ErrorObjectOwned> {
+        let id = parse_warp_message_id(&message_id)?;
+
+        // Resolve the message and manager under the lock, then drop it: the
+        // aggregation below is a peer-to-peer round trip that can take seconds,
+        // and holding the controller lock across it would stall block
+        // production and verification.
+        let (manager, unsigned) = {
+            let controller = self.controller.read().await;
+            controller.warp_aggregation_context(&id).map_err(|e| {
+                ErrorObjectOwned::owned(500, "warp_aggregation_failed", Some(e.to_string()))
+            })?
+        };
+
+        // Aggregation blocks on a peer-to-peer round trip. Running it on a
+        // runtime worker would starve the VM's own gRPC server, which is what
+        // answers the ACP-118 requests this aggregation depends on -- including
+        // the request this node sends to itself. Hand it to the blocking pool.
+        let subnet_id = manager.subnet_id();
+        tokio::task::spawn_blocking(move || {
+            manager
+                .aggregate(&unsigned, Vec::new(), subnet_id, p_chain_height)
+                .map(Bytes::from)
+                .map_err(|e| {
+                    ErrorObjectOwned::owned(500, "warp_aggregation_failed", Some(e.to_string()))
+                })
+        })
+        .await
+        .map_err(|e| ErrorObjectOwned::owned(500, "warp_aggregation_failed", Some(e.to_string())))?
     }
 
     async fn issue_tx(
@@ -1393,7 +1503,7 @@ mod tests {
         assert_eq!(admitted_status.status, TransactionStatus::Admitted);
 
         let rejected_batch_block = service
-            .build_block()
+            .build_block(0)
             .await
             .expect("a batch of rejected transactions should still complete block production");
         assert_eq!(rejected_batch_block.block_num(), 2);
@@ -1450,7 +1560,7 @@ mod tests {
         let executable = newaccount_tx(&genesis_key, &genesis_key, "alice", &chain_id);
         assert!(service.admit_transaction(executable.clone()).await.unwrap());
         let block = service
-            .build_block()
+            .build_block(0)
             .await
             .expect("a later executable transaction must build immediately");
         assert_eq!(block.block_num(), 2);
@@ -1501,7 +1611,7 @@ mod tests {
             }
 
             let block = service
-                .build_block()
+                .build_block(0)
                 .await
                 .expect("a valid batch must make progress past a rejected transaction");
             let included_this_block: BTreeSet<_> = block
@@ -1543,7 +1653,7 @@ mod tests {
         let creator = Name::from_str("test").unwrap();
         let bootstrap = newaccount_tx(&genesis_key, &genesis_key, "test", &chain_id);
         assert!(service.admit_transaction(bootstrap.clone()).await.unwrap());
-        let bootstrap_block = service.build_block().await.unwrap();
+        let bootstrap_block = service.build_block(0).await.unwrap();
         assert_eq!(bootstrap_block.transactions.len(), 1);
         let bootstrap_id = bootstrap_block.id().unwrap();
         {
@@ -1567,7 +1677,7 @@ mod tests {
                 .await
                 .unwrap()
         );
-        let block = service.build_block().await.unwrap();
+        let block = service.build_block(0).await.unwrap();
         assert_eq!(block.transactions.len(), 1);
         assert_eq!(
             block.transactions[0].transaction_id(),
@@ -1666,7 +1776,7 @@ mod tests {
 
         let controller_guard = service.controller.write().await;
         let producer = service.clone();
-        let build = tokio::spawn(async move { producer.build_block().await });
+        let build = tokio::spawn(async move { producer.build_block(0).await });
         wait_for_batch_detach(&mempool).await;
 
         let late_transactions: Vec<_> = ["b1", "b2", "b3", "b4", "b5"]
@@ -1726,7 +1836,7 @@ mod tests {
             service_with_genesis();
         let included = newaccount_tx(&producer_key, &producer_key, "alice", &producer_chain_id);
         assert!(producer.admit_transaction(included).await.unwrap());
-        let block = producer.build_block().await.unwrap();
+        let block = producer.build_block(0).await.unwrap();
 
         let (verifier, verifier_pool, verifier_key, verifier_chain_id, _verifier_temp) =
             service_with_genesis();
@@ -1737,7 +1847,7 @@ mod tests {
         let verifying_service = verifier.clone();
         let verifying_block = block.clone();
         let verify =
-            tokio::spawn(async move { verifying_service.verify_block(&verifying_block).await });
+            tokio::spawn(async move { verifying_service.verify_block(&verifying_block, 0).await });
         wait_for_batch_detach(&verifier_pool).await;
 
         let late = newaccount_tx(&verifier_key, &verifier_key, "carol", &verifier_chain_id);
@@ -1766,7 +1876,7 @@ mod tests {
 
         let controller_guard = service.controller.write().await;
         let producer = service.clone();
-        let build = tokio::spawn(async move { producer.build_block().await });
+        let build = tokio::spawn(async move { producer.build_block(0).await });
         wait_for_batch_detach(&mempool).await;
 
         let duplicate = newaccount_tx(&genesis_key, &genesis_key, "bob", &chain_id);
@@ -1915,7 +2025,7 @@ mod tests {
         assert_eq!(code, 200);
         assert_eq!(duplicate["transaction_id"], pushed["transaction_id"]);
 
-        let block = service.build_block().await.unwrap();
+        let block = service.build_block(0).await.unwrap();
         service.note_accepted_block(&block);
         let (code, status) = nodeos_response(
             &service,

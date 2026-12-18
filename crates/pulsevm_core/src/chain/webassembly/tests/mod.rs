@@ -179,7 +179,8 @@ impl Host {
         .unwrap();
         let instance = Instance::new(&mut store, &module, &imports! {}).unwrap();
         let memory = instance.exports.get_memory("memory").unwrap().clone();
-        let mut context = WasmContext::new(PULSE_NAME, current_action, time, apply, db.clone());
+        let mut context =
+            WasmContext::new(PULSE_NAME, current_action, time, apply, db.clone(), None);
         context.memory = Some(memory.clone());
         context.metering = Some(super::MeteringGlobals::from_instance(&instance).unwrap());
         let env = FunctionEnv::new(&mut store, context);

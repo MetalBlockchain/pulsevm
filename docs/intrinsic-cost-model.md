@@ -171,6 +171,29 @@ large but finite ~1 s ceiling (`POINTS_PER_US * 1e6`, ~38x a full transaction), 
 a system action can't trap where a user transaction wouldn't, while a runaway loop
 still stops (there's no native-code checktime deadline yet).
 
+## Warp intrinsics (measured)
+
+`estimate_intrinsic_costs` also sweeps the two ICM host functions. Both are
+priced as a base plus a per-byte term, and both are now measured rather than
+hand-scaled:
+
+| intrinsic     | base (pts) | per-byte (pts) | shipped base / per-byte |
+|---------------|-----------:|---------------:|------------------------:|
+| `warp_send`   |      ~19k  |            ~45 |              20,000 / 45 |
+| `warp_verify` |      ~55M  |           ~105 |          55,000,000 / 105 |
+
+`warp_send` builds an `AddressedCall`/`UnsignedMessage` and hashes its id, so it
+is cheap native work plus the payload copy. `warp_verify` runs a BLS12-381
+pairing over the aggregate signature; the pairing is fixed-cost, which is why
+the base dominates and the per-byte slope is small. The base is ~30x
+`RECOVER_KEY`, consistent with a pairing being far heavier than secp256k1
+recovery.
+
+The measurement is hardware-specific and noisy (the anchor itself varies by
+~2x run to run on a shared machine), so the shipped numbers are rounded up from
+the observed range and the 3x safety multiplier is applied on top. Re-run the
+estimator on a wasmer or BLS-library bump.
+
 ## Caveats / not yet measured
 
 - Anchoring to the current operator table inherits that table's own lack of

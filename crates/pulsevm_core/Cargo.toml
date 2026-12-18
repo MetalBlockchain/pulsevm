@@ -16,6 +16,7 @@ hex = "0.4"
 lru = "0.18.4"
 jsonrpsee = { version = "0.26", features = ["server"] }
 reqwest = { version = "0.13", features = ["json"] }
+prost = "0.14"
 ripemd = "0.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -29,6 +30,7 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal
 tokio-util = { version = "0.7.16" }
 tokio-tungstenite = "0.21"
 tungstenite = { version = "0.21" }
+tonic = "0.14.6"
 wasmer = { version = "7.4.0", features = ["llvm"] }
 wasmer-compiler-llvm = "7.4.0"
 wasmer-middlewares = "7.4.0"
@@ -59,6 +61,7 @@ arena-shadow = []
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports", "async_tokio"] }
 proptest = "1"
+tokio-stream = { version = "0.1", features = ["net"] }
 wat = "1"
 # Signing the same digest twice with different nonce data, to build a
 # transaction whose signatures are distinct but recover the same key.
