@@ -68,6 +68,8 @@ def epoch(line):
     return datetime.strptime(text, fmt).timestamp()
 pending, pairs = [], []
 for line in sys.stdin:
+    if start_text not in line and end_text not in line:
+        continue
     at = epoch(line)
     if at is None:
         continue
@@ -181,6 +183,7 @@ d27_run() {
     plugin="$(node_plugin_pid 3)"
     [[ -n "$plugin" ]] || fail "node3 plugin process was not found"
     before="$(node_log_count 3 'keepalive ping failed to receive ACK')"
+    tx_load_start 1 0.5
     head_sampler_start "$WORK/d27-heads.txt" 1 2 4 5
     started="$SECONDS"
     kill -STOP "$plugin"
@@ -197,6 +200,7 @@ d27_run() {
     kill -CONT "$plugin" 2>/dev/null || true
     sleep 5
     head_sampler_stop "$WORK/d27-heads.txt"
+    tx_load_stop
     local survivor_gap=-1
     survivor_gap="$(record_heads_max_gap "$WORK/d27-heads.txt")" || survivor_gap=-1
     say "survivors' worst no-block window while node3 was stopped: ${survivor_gap}s (reported, not gated)"
@@ -228,9 +232,11 @@ history_node_run() {
     # enabled can look healthy before its first scheduled build attempt.
     sleep 12
     info="$(rpc "$(node_url 5)" pulsevm.getInfo)" || fail "history node's getInfo stopped answering"
+    jq -e '(.result.block_production_enabled | type == "boolean") and (.result.state_sync_enabled | type == "boolean")' <<<"$info" >/dev/null \
+        || fail "history node's getInfo omitted block_production_enabled or state_sync_enabled"
     head="$(jq -er '.result.head_block_num' <<<"$info")"
-    production="$(jq -er '.result.block_production_enabled' <<<"$info")"
-    state_sync="$(jq -er '.result.state_sync_enabled' <<<"$info")"
+    production="$(jq -r '.result.block_production_enabled' <<<"$info")"
+    state_sync="$(jq -r '.result.state_sync_enabled' <<<"$info")"
     attempts="$(node_log_count 5 'build_block called, building block...')"
     node_config="$(find "$NETDIR/node5/configs/chains/$CHAIN_BC_ID" -name config.json -type f -print -quit 2>/dev/null)"
     [[ -s "$node_config" ]] || fail "history node's chain config was not found"
@@ -417,19 +423,26 @@ print(len(values), values[max(0, math.ceil(0.99 * len(values)) - 1)])' "$duratio
 # C18: every transaction is re-submitted to a different node 200 ms later.
 # None of them may fail block verification as a duplicate (#10 halted the
 # chain at block 260163 that way) and no head may stop for over 10 s.
-c18_worker() { # worker-id stop-file count-file
-    local seq=0 info chain head head_id ref_num ref_prefix tx first second
-    while [[ ! -f "$2" ]]; do
+c18_worker() { # worker-id stop-file count-file urls...
+    local wid="$1" stop_file="$2" count_file="$3"
+    shift 3
+    local -a urls=("$@")
+    local seq=0 info chain head head_id ref_num ref_prefix tx first second prefix
+    # Workers 1..25 map to valid EOSIO name prefixes ga..gy (digits 6..9, 0 are invalid).
+    printf -v prefix 'g%c' "$((96 + wid))"
+    while [[ ! -f "$stop_file" ]]; do
         seq=$((seq + 1))
-        info="$(rpc "$(node_url 1)" pulsevm.getInfo 2>/dev/null)" || continue
-        read -r chain head head_id <<<"$(jq -r '.result | "\(.chain_id) \(.head_block_num) \(.head_block_id)"' <<<"$info" 2>/dev/null)" || continue
-        read -r ref_num ref_prefix <<<"$(judge tapos "$head" "$head_id" 2>/dev/null)" || continue
-        tx="$("$PROBE_BIN" newaccount "$chain" "$PRODUCER_WIF" "$ref_num" "$ref_prefix" "$(($(date +%s) + 1800))" "$(random_name "g$1")" 2>/dev/null)" || continue
-        first=$((seq % 5 + 1)); second=$((first % 5 + 1))
-        curl --silent --max-time 10 -X POST "$(node_url "$first")" -H 'Content-Type: application/json' -d "$tx" >/dev/null 2>&1 || true
-        echo x >>"$3"
+        if ((seq % 20 == 1)) || [[ -z "${chain:-}" ]]; then
+            info="$(rpc "${urls[0]}" pulsevm.getInfo 2>/dev/null)" || continue
+            read -r chain head head_id <<<"$(jq -r '.result | "\(.chain_id) \(.head_block_num) \(.head_block_id)"' <<<"$info" 2>/dev/null)" || continue
+            read -r ref_num ref_prefix <<<"$(judge tapos "$head" "$head_id" 2>/dev/null)" || continue
+        fi
+        tx="$("$PROBE_BIN" newaccount "$chain" "$PRODUCER_WIF" "$ref_num" "$ref_prefix" "$(($(date +%s) + 1800))" "$(random_name "$prefix")" 2>/dev/null)" || continue
+        first=$((seq % 5)); second=$(((first + 1) % 5))
+        curl --silent --max-time 10 -X POST "${urls[$first]}" -H 'Content-Type: application/json' -d "$tx" >/dev/null 2>&1 || true
+        echo x >>"$count_file"
         sleep 0.2
-        curl --silent --max-time 10 -X POST "$(node_url "$second")" -H 'Content-Type: application/json' -d "$tx" >/dev/null 2>&1 || true
+        curl --silent --max-time 10 -X POST "${urls[$second]}" -H 'Content-Type: application/json' -d "$tx" >/dev/null 2>&1 || true
     done
 }
 c18_run() {
@@ -437,13 +450,14 @@ c18_run() {
     trap cluster_teardown EXIT
     cluster_boot "$PLUGIN_BIN"
     local seconds_run="${FLEET_C18_SECONDS:-120}" workers=25 w
-    local -a pids=()
+    local -a pids=() urls=()
+    for w in 1 2 3 4 5; do urls+=("$(node_url "$w")"); done
     rm -f "$WORK/c18.stop"
     head_sampler_start "$WORK/c18-heads.txt" 1 2 3 4 5
     local started="$SECONDS"
     for w in $(seq 1 "$workers"); do
         : >"$WORK/c18-count-$w"
-        c18_worker "$w" "$WORK/c18.stop" "$WORK/c18-count-$w" &
+        c18_worker "$w" "$WORK/c18.stop" "$WORK/c18-count-$w" "${urls[@]}" &
         pids+=("$!")
     done
     sleep "$seconds_run"

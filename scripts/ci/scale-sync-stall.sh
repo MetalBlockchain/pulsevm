@@ -286,7 +286,7 @@ trap 'stop_rewriter' EXIT
 CATCHER_RPC=""
 CATCHER_DIR=""
 newest_summary_height() { # node dir
-  find "$1" -name '*.summary' 2>/dev/null | sed -E 's#.*/([0-9]+)\.summary$#\1#' | grep -E '^[0-9]+$' | sort -n | tail -1
+  { find "$1" -name '*.summary' 2>/dev/null | sed -E 's#.*/([0-9]+)\.summary$#\1#' | grep -E '^[0-9]+$' || true; } | sort -n | tail -1
 }
 newest_snapshot_bytes() { # node dir
   local f
@@ -322,10 +322,11 @@ prepare_validator_catchup() {
     sleep 5  # the summary's minimum age, in blocks, at the heartbeat
   else
     target=$((behind_from + REPLAY_BLOCKS))
+    local produce_timeout="${SCALE_PRODUCE_TIMEOUT_SECS:-7200}"
     log "peers produce $REPLAY_BLOCKS heavy blocks while $VICTIM is down (to $target)"
     start_rewriter
-    for _ in $(seq 1 2400); do [[ "$(best_peer_head)" -ge "$target" ]] && break; sleep 1; done
-    [[ "$(best_peer_head)" -ge "$target" ]] || die "the peers did not reach $target within 40 minutes"
+    for _ in $(seq 1 "$produce_timeout"); do [[ "$(best_peer_head)" -ge "$target" ]] && break; sleep 1; done
+    [[ "$(best_peer_head)" -ge "$target" ]] || die "the peers did not reach $target within $((produce_timeout / 60)) minutes"
   fi
   log "peers at $(best_peer_head); $VICTIM is $(( $(best_peer_head) - behind_from )) blocks behind"
 }

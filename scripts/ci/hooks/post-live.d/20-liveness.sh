@@ -798,10 +798,11 @@ if case_name == "normal":
             signer = fixture_key(spec["signer_role"], spec["executer"]) or eosio_key
             data = struct.pack("<QQQ", name(spec["proposer"]),
                                name(spec["proposal_name"]), name(spec["executer"]))
-            status, _b, _t, _e = push("eosio.msig", "exec", spec["executer"],
+            status, _b, precut_txid, _e = push("eosio.msig", "exec", spec["executer"],
                                       data, signer)
             if status != 200:
                 fail(f"C21: pre-cut msig exec returned HTTP {status}")
+            wait_included(precut_txid, "C21 pre-cut msig exec")
             print("post-cut liveness: C21 pre-cut msig executed after LIVE")
         else:
             print("post-cut liveness: BLOCKED C21 pre-cut msig: fixture "

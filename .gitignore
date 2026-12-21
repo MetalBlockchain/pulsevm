@@ -58,3 +58,6 @@ plugins/build/
 
 # Python bytecode from CI judge scripts
 __pycache__/
+
+# JS CI client dependencies
+scripts/ci/clients/**/node_modules/

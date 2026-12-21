@@ -19,20 +19,42 @@
 #[cfg(feature = "ci-fault-hooks")]
 use std::{
     ffi::OsString,
+    path::PathBuf,
+    sync::OnceLock,
     time::Duration,
 };
 
 #[cfg(feature = "ci-fault-hooks")]
 const DELAY_FILE_ENV: &str = "PULSEVM_FAULT_BUILD_DELAY_FILE";
 
+#[cfg(feature = "ci-fault-hooks")]
+static CONFIGURED_DELAY_FILE: OnceLock<PathBuf> = OnceLock::new();
+
 /// A delay past this is a broken test, not a fault worth waiting for.
 #[cfg(feature = "ci-fault-hooks")]
 const MAX_DELAY: Duration = Duration::from_secs(300);
 
 #[inline(always)]
+pub(crate) fn configure_from_chain_config(_config_bytes: &[u8]) {
+    #[cfg(feature = "ci-fault-hooks")]
+    if let Ok(config) = serde_json::from_slice::<serde_json::Value>(_config_bytes)
+        && let Some(path) = config
+            .get("fault_build_delay_file")
+            .and_then(|v| v.as_str())
+        && !path.is_empty()
+    {
+        let _ = CONFIGURED_DELAY_FILE.set(PathBuf::from(path));
+    }
+}
+
+#[inline(always)]
 pub(crate) fn build_delay() {
     #[cfg(feature = "ci-fault-hooks")]
-    delay_from(std::env::var_os(DELAY_FILE_ENV));
+    delay_from(std::env::var_os(DELAY_FILE_ENV).or_else(|| {
+        CONFIGURED_DELAY_FILE
+            .get()
+            .map(|p| p.as_os_str().to_owned())
+    }));
 }
 
 #[cfg(feature = "ci-fault-hooks")]
@@ -115,5 +137,20 @@ mod tests {
         assert!(!still_armed, "the delay file was not consumed");
         assert!(elapsed_ms >= 300, "build_delay slept only {elapsed_ms} ms");
         assert!(super::delay_from(None).is_none());
+    }
+
+    #[cfg(feature = "ci-fault-hooks")]
+    #[test]
+    fn configure_from_chain_config_arms_build_delay() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("delay-ms");
+        std::fs::write(&file, "50").unwrap();
+        let cfg = serde_json::json!({ "fault_build_delay_file": file });
+        super::configure_from_chain_config(&serde_json::to_vec(&cfg).unwrap());
+        super::build_delay();
+        assert!(
+            !file.exists(),
+            "chain-config armed delay file was not consumed"
+        );
     }
 }

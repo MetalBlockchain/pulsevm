@@ -1019,6 +1019,7 @@ impl Vm for VirtualMachine {
         // an operator wants arrives in the chain config, not as a variable.
         let node_config = NodeConfig::from_bytes(&config_bytes)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        chain::fault_hooks::configure_from_chain_config(&config_bytes);
         spdlog::default_logger().set_level_filter(resolve_log_level(
             configured_log_level(&node_config),
             std::env::var("PULSEVM_LOG_LEVEL").ok().as_deref(),
@@ -1703,11 +1704,12 @@ impl Vm for VirtualMachine {
                     // gossip is untrusted, so run it through the same admission
                     // check rather than trusting the bytes into the mempool.
                     match self.rpc_service.admit_transaction(tx.clone()).await {
+                        // Already known in mempool or already accepted in a block:
+                        // don't relay again, or gossip would loop.
+                        Err(ChainError::DuplicateTransaction(_)) | Ok(false) => {}
                         Err(e) => {
                             warn!("rejecting gossiped transaction: {}", e);
                         }
-                        // Already known: don't relay again, or gossip would loop.
-                        Ok(false) => {}
                         // New and valid: relay onward so it reaches beyond one hop.
                         Ok(true) => match Gossipable::new(GossipType::Transaction, tx) {
                             Ok(msg) => {

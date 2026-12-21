@@ -224,9 +224,13 @@ jobs:
           grep -q "live replay passed" "$RUNNER_TEMP/boot.log" || { echo "21-node cluster never converged"; cat "$RUNNER_TEMP/boot.log"; exit 1; }
           echo "$BOOT_PID" > "$RUNNER_TEMP/boot.pid"
 
+      - name: Build probe transaction helper
+        run: cargo build --locked --release -p pulsevm_core --example make_probe_tx
+
       - name: Fail validators per scenario and judge the others per window
         env:
           METAL_NETWORK_RUNNER_PATH: ${{ github.workspace }}/metal-network-runner/bin/metal-network-runner
+          PULSEVM_PROBE_BIN: ${{ github.workspace }}/target/release/examples/make_probe_tx
         run: |
           set -o pipefail
           echo "scenarios: $PULSEVM_BENCHING_SCENARIOS"

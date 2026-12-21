@@ -661,7 +661,7 @@ scenario_heavy() {
 }
 
 scenario_plugin() {
-  local pid plugin dir before t0 now seen="" logs
+  local pid plugin dir before t0 now seen="" logs probe_bin tx_pid=""
   set_victims "$PLUGIN_VICTIM"
   pid="$(pid_of_node "$PLUGIN_VICTIM")"
   [[ -n "$pid" ]] || { echo "error: $PLUGIN_VICTIM is not running" >&2; exit 1; }
@@ -671,12 +671,51 @@ scenario_plugin() {
   [[ -d "$dir/logs" ]] || { echo "error: no log directory for $PLUGIN_VICTIM ($dir/logs)" >&2; exit 1; }
   logs="$dir/logs"
   before="$(grep -rh -- "$PLUGIN_FATAL" "$logs" 2>/dev/null | wc -l | tr -d ' ')"
+  probe_bin="${PULSEVM_PROBE_BIN:-$REPO_ROOT/target/release/examples/make_probe_tx}"
   echo "==> [plugin] SIGSTOP the plugin (pid $plugin) of $PLUGIN_VICTIM; expecting MetalGo to shut the chain down in ${PLUGIN_FATAL_WINDOW}s"
   rm -f "${TMPDIR:-/tmp}/benching-plugin-fatal-secs"
   kill -STOP "$plugin"
   t0=$SECONDS
+  # Send light transactions on a survivor so AppGossip reaches the victim and
+  # trips handler.StopWithError once MetalGo's 30+10 s keepalive fails
+  # (BlockVerify swallows gRPC errors in snowman/engine.go).
+  if [[ -x "$probe_bin" && "${#SURVIVOR_RPCS[@]}" -gt 0 ]]; then
+    local judge_py="$REPO_ROOT/scripts/ci/lib/compat_judge.py"
+    local tx_rpc="${SURVIVOR_RPCS[0]}"
+    local tx_key="${PULSEVM_PRODUCER_KEY:-$(sed -nE 's/^PRODUCER_KEY="\$\{PULSEVM_PRODUCER_KEY:-([^}]+)\}"$/\1/p' "$REPO_ROOT/scripts/run-local.sh")}"
+    local sys_acct="${PULSEVM_SYSTEM_ACCOUNT:-pulse}"
+    local acct_hex
+    acct_hex="$(python3 -I -c '
+import sys
+s = sys.argv[1]
+val = 0
+for i in range(12):
+    val <<= 5
+    if i < len(s):
+        c = s[i]
+        val |= (ord(c) - ord("a") + 6) if "a" <= c <= "z" else (ord(c) - ord("1") + 1 if "1" <= c <= "5" else 0)
+val <<= 4
+print(val.to_bytes(8, "little").hex() + "00")' "$sys_acct")"
+    (
+      seq=0
+      while true; do
+        seq=$((seq + 1))
+        info="$(scale_rpc "$tx_rpc" '{"jsonrpc":"2.0","id":1,"method":"pulsevm.getInfo","params":{}}' 2>/dev/null || true)"
+        read -r chain head head_id <<<"$(jq -r '.result | "\(.chain_id) \(.head_block_num) \(.head_block_id)"' <<<"$info" 2>/dev/null || true)"
+        if [[ -n "${chain:-}" && "$chain" != null && -n "${tx_key:-}" ]]; then
+          read -r ref_num ref_prefix <<<"$(python3 -I "$judge_py" tapos "$head" "$head_id" 2>/dev/null || true)"
+          if [[ -n "${ref_num:-}" && -n "${ref_prefix:-}" ]]; then
+            tx="$("$probe_bin" raw "$chain" "$tx_key" "$ref_num" "$ref_prefix" "$(($(date +%s) + 1800 + seq))" "$sys_acct" setabi "$sys_acct" "$acct_hex" 2>/dev/null || true)"
+            [[ -n "$tx" ]] && curl --silent --max-time 5 -X POST "$tx_rpc" -H 'content-type: application/json' -d "$tx" >/dev/null 2>&1 || true
+          fi
+        fi
+        sleep 1
+      done
+    ) >/dev/null 2>&1 &
+    tx_pid=$!
+  fi
   # shellcheck disable=SC2064
-  trap "kill -CONT $plugin 2>/dev/null || true" EXIT
+  trap "kill ${tx_pid:-} 2>/dev/null || true; kill -CONT $plugin 2>/dev/null || true" EXIT
   require_survivors_answering
   # The FATAL line is watched in the background while the survivors are judged.
   (
@@ -690,6 +729,7 @@ scenario_plugin() {
   measure_windows plugin "$MEASURE_SECS"
   [[ "$WINDOWS_JUDGED" -ge 1 ]] || { echo "error: [plugin] no window was judged" >&2; exit 1; }
   wait "$watcher" || true
+  if [[ -n "$tx_pid" ]]; then kill "$tx_pid" 2>/dev/null || true; wait "$tx_pid" 2>/dev/null || true; fi
   seen="$(cat "${TMPDIR:-/tmp}/benching-plugin-fatal-secs" 2>/dev/null || true)"
   kill -CONT "$plugin" 2>/dev/null || true
   trap - EXIT

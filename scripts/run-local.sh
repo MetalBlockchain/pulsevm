@@ -92,8 +92,20 @@ fi
 # index should never be lower than the inner height index"). pebbledb syncs each
 # write, and proposervm persists its own index before the VM accepts, so the host
 # can never fall behind. See docs/xpr-cutover-operations.md, "Power loss".
+NODE_COUNT="${PULSEVM_NODE_COUNT:-5}"
 NODE_DB_TYPE="${PULSEVM_NODE_DB_TYPE:-pebbledb}"
-RUNNER_START_ARGS+=(--global-node-config "{\"db-type\":\"${NODE_DB_TYPE}\"}")
+if [[ "$NODE_COUNT" -gt 5 ]]; then
+  # MetalGo's default peer-list gossip sends 15 validator IPs per round with a
+  # 60 s bloom-filter reset and a 10 s per-IP inbound upgrade cooldown on
+  # loopback. On a 21-node local cluster with unequal weights, peers that miss
+  # the high-weight node in the first 15-IP batch cannot reach the 75%
+  # bootstrap weight within metal-network-runner's start timeout.
+  GLOBAL_NODE_CONFIG="$(jq -cn --arg db "$NODE_DB_TYPE" --argjson ips "$((NODE_COUNT + 4))" \
+    '{"db-type":$db,"network-peer-list-num-validator-ips":$ips,"network-peer-list-bloom-reset-frequency":"5s","network-inbound-connection-throttling-cooldown":"0s"}')"
+else
+  GLOBAL_NODE_CONFIG="{\"db-type\":\"${NODE_DB_TYPE}\"}"
+fi
+RUNNER_START_ARGS+=(--global-node-config "$GLOBAL_NODE_CONFIG")
 # Space-separated extra flags appended to `control start` (e.g.
 # "--dynamic-ports" for shared hosts). Empty by default; no behavior change.
 if [[ -n "${PULSEVM_RUNNER_START_EXTRA_ARGS:-}" ]]; then
@@ -247,7 +259,6 @@ ANR_PID=$!
 trap 'rm -f -- "$MIGRATION_GENESIS"; kill $ANR_PID 2>/dev/null || true' EXIT
 sleep 3
 
-NODE_COUNT="${PULSEVM_NODE_COUNT:-5}"
 echo "==> Launching a $NODE_COUNT-node cluster running PulseVM"
 "$NETWORK_RUNNER" control start --log-level info \
   --endpoint="$RUNNER_ENDPOINT" \

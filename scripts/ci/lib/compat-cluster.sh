@@ -124,6 +124,12 @@ cluster_boot() { # $1=plugin binary
     if [[ -n "${PULSEVM_LOG_LEVEL:-}" ]]; then
         chain_config="$(jq -c --arg l "$PULSEVM_LOG_LEVEL" '. + {log_level: $l}' <<<"$chain_config")"
     fi
+    if [[ -n "${PULSEVM_STATE_ROOT_LOG_EVERY:-}" ]]; then
+        chain_config="$(jq -c --argjson n "$PULSEVM_STATE_ROOT_LOG_EVERY" '. + {state_root_log_every: $n}' <<<"$chain_config")"
+    fi
+    if [[ -n "${PULSEVM_FAULT_BUILD_DELAY_FILE:-}" ]]; then
+        chain_config="$(jq -c --arg f "$PULSEVM_FAULT_BUILD_DELAY_FILE" '. + {fault_build_delay_file: $f}' <<<"$chain_config")"
+    fi
     if [[ "${COMPAT_MIXED_HEARTBEAT:-0}" == 1 || "${COMPAT_HISTORY_NODE:-0}" == 1 ]]; then
         # metal-network-runner expects per-node VM config objects keyed by its
         # stable node names. The mixed heartbeat profile makes node1 fast; the
@@ -226,10 +232,20 @@ collect_evidence() {
 }
 
 cluster_teardown() {
-    local n pid
+    local n pid sampler_pid
     collect_evidence
     [[ "${COMPAT_KEEP_NETWORK:-0}" == 1 ]] && { say "COMPAT_KEEP_NETWORK=1: leaving the network up"; return 0; }
     [[ -f "$WORK/load.stop" ]] || touch "$WORK/load.stop" 2>/dev/null || true
+    if [[ -f "$WORK/samplers.list" ]]; then
+        while IFS= read -r sfile; do
+            [[ -n "$sfile" ]] || continue
+            touch "$sfile.stop" 2>/dev/null || true
+            if [[ -f "$sfile.pid" ]]; then
+                sampler_pid="$(cat "$sfile.pid" 2>/dev/null || true)"
+                [[ -n "$sampler_pid" ]] && kill "$sampler_pid" 2>/dev/null || true
+            fi
+        done <"$WORK/samplers.list"
+    fi
     # Never leave a SIGSTOPped process behind, and never pkill by bare name:
     # only processes whose command line names this network's directory.
     if [[ -n "$NETDIR" ]]; then
@@ -434,7 +450,9 @@ tx_load_stop() {
 head_sampler_start() { # file nodes...
     local file="$1"; shift
     rm -f "$file.stop"; : >"$file"
+    printf '%s\n' "$file" >>"$WORK/samplers.list"
     (
+        exec >/dev/null 2>&1
         while [[ ! -f "$file.stop" ]]; do
             local line n
             line="$(now_ms)"
