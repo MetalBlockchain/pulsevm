@@ -137,6 +137,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
       PULSEVM_NODE_COUNT: '21'
+      PULSEVM_EMPTY_BLOCK_INTERVAL_MS: '1000'
       PULSEVM_BENCHING_VICTIM_PATTERN: 'node21/configs'
       # `restart` is left out of the scheduled run on purpose: on a plain-genesis
       # chain a restarted node catches up in seconds, before one 10 s window

@@ -295,8 +295,10 @@ node_data_dir() {
 # Plain ASCII only: a node log can hold raw bytes (a damaged file's content is quoted),
 # and grep then answers "binary file matches" instead of printing the line we asked for.
 node_logs() {
-    { find "$NETDIR/node$1" -name '*.log' -print0 2>/dev/null | xargs -0 cat 2>/dev/null; cat "$WORK/node-$1-restart.log" 2>/dev/null; true; } \
-        | LC_ALL=C tr -c '\11\12\15\40-\176' '?'
+    {
+        find "$NETDIR/node$1" -name '*.log' -print0 2>/dev/null | xargs -0 -r cat 2>/dev/null || true
+        [[ -f "$WORK/node-$1-restart.log" ]] && cat "$WORK/node-$1-restart.log" 2>/dev/null || true
+    } | LC_ALL=C tr -c '\11\12\15\40-\176' '?'
 }
 node_log_count() { node_logs "$1" | grep -cF -- "$2" || true; }
 expect_log_grew() { # node text before timeout-s what

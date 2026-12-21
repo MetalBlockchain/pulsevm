@@ -1470,40 +1470,48 @@ impl Vm for VirtualMachine {
     ) -> Result<tonic::Response<()>, Status> {
         debug!("block_accept called, accepting block...");
         let accept_started = Instant::now();
-        let mut controller = self.controller.write().await;
-        let mut mempool = self.mempool.write().await;
         let block_id: Id = request
             .get_ref()
             .id
             .clone()
             .try_into()
             .map_err(|_| Status::invalid_argument("invalid block id"))?;
-        if let Err(e) = controller.accept_block(&block_id, &mut mempool) {
-            if e.is_fatal_consistency() {
-                abort_on_fatal_consistency("block acceptance", &e);
-            }
-            return Err(Status::internal(format!("could not accept block: {}", e)));
-        }
-        let accepted_block = controller.last_accepted_block().clone();
-        // Publish inclusion status before releasing the controller lock. This
-        // keeps RPC readers from observing accepted state while the transaction
-        // status cache still says the now-removed transactions are unknown.
-        self.rpc_service.note_accepted_block(&accepted_block);
-        // At a summary height, copy the state out now, under the lock already held
-        // (about a second at mainnet size, on every validator at the same block), and
-        // build the summary after both locks are released.
-        let staged = match controller.stage_summary_if_due() {
-            Ok(staged) => staged,
-            Err(error) => {
-                if error.is_fatal_consistency() {
-                    abort_on_fatal_consistency("state-summary staging", &error);
+        let controller = self.controller.clone();
+        let mempool = self.mempool.clone();
+        let rpc_service = self.rpc_service.clone();
+        let staged = tokio::task::spawn_blocking(
+            move || -> Result<Option<pulsevm_core::controller::StagedSummary>, Status> {
+                let mut controller = controller.blocking_write();
+                let mut mempool = mempool.blocking_write();
+                if let Err(e) = controller.accept_block(&block_id, &mut mempool) {
+                    if e.is_fatal_consistency() {
+                        abort_on_fatal_consistency("block acceptance", &e);
+                    }
+                    return Err(Status::internal(format!("could not accept block: {}", e)));
                 }
-                warn!("could not stage a state summary: {error}");
-                None
-            }
-        };
-        drop(mempool);
-        drop(controller);
+                let accepted_block = controller.last_accepted_block().clone();
+                // Publish inclusion status before releasing the controller lock. This
+                // keeps RPC readers from observing accepted state while the transaction
+                // status cache still says the now-removed transactions are unknown.
+                rpc_service.note_accepted_block(&accepted_block);
+                // At a summary height, copy the state out now, under the lock already held
+                // (about a second at mainnet size, on every validator at the same block), and
+                // build the summary after both locks are released.
+                let staged = match controller.stage_summary_if_due() {
+                    Ok(staged) => staged,
+                    Err(error) => {
+                        if error.is_fatal_consistency() {
+                            abort_on_fatal_consistency("state-summary staging", &error);
+                        }
+                        warn!("could not stage a state summary: {error}");
+                        None
+                    }
+                };
+                Ok(staged)
+            },
+        )
+        .await
+        .map_err(|error| Status::internal(format!("block_accept task failed: {error}")))??;
         // Logging only, after both locks are released; a poisoned timing
         // mutex drops the sample rather than failing the accept.
         let timing = self
@@ -1545,20 +1553,27 @@ impl Vm for VirtualMachine {
         request: Request<vm::BlockRejectRequest>,
     ) -> Result<tonic::Response<()>, Status> {
         debug!("block_reject called, rejecting block...");
-        let mut controller = self.controller.write().await;
-        let mut mempool = self.mempool.write().await;
         let block_id: Id = request
             .get_ref()
             .id
             .clone()
             .try_into()
             .map_err(|_| Status::invalid_argument("invalid block id"))?;
-        if let Err(error) = controller.reject_block(&block_id, &mut mempool) {
-            if error.is_fatal_consistency() {
-                abort_on_fatal_consistency("block rejection", &error);
+        let controller = self.controller.clone();
+        let mempool = self.mempool.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), Status> {
+            let mut controller = controller.blocking_write();
+            let mut mempool = mempool.blocking_write();
+            if let Err(error) = controller.reject_block(&block_id, &mut mempool) {
+                if error.is_fatal_consistency() {
+                    abort_on_fatal_consistency("block rejection", &error);
+                }
+                return Err(Status::internal(format!("could not reject block: {error}")));
             }
-            return Err(Status::internal(format!("could not reject block: {error}")));
-        }
+            Ok(())
+        })
+        .await
+        .map_err(|error| Status::internal(format!("block_reject task failed: {error}")))??;
         warn!("block rejected: {}", block_id);
         Ok(Response::new(()))
     }

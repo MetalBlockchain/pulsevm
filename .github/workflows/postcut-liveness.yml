@@ -213,9 +213,7 @@ jobs:
 
       # The wrong-key boot can never reach LIVE. The run is bounded, must
       # not print PASS, and the node logs must carry an ERROR naming the
-      # producer (judged offline; routed through known-failing so listing
-      # post-cut-liveness:wrong-key for #107 flips the semantics the day a
-      # start-time refusal lands).
+      # producer (#107).
       - name: Wrong-key boot must refuse loudly
         if: ${{ matrix.case == 'wrong-key' }}
         env:
@@ -230,10 +228,9 @@ jobs:
             echo "::error::wrong-key boot unexpectedly reached handover PASS"
             exit 1
           fi
-          cat "$HANDOVER_WORK_DIR/five-node.log" "$RUNNER_TEMP/handover.log" > "$RUNNER_TEMP/wrong-key.log" 2>/dev/null || true
+          cat "$HANDOVER_WORK_DIR/five-node.log" "$HANDOVER_WORK_DIR"/node-restart-*.log "$RUNNER_TEMP/handover.log" > "$RUNNER_TEMP/wrong-key.log" 2>/dev/null || true
           find /tmp -maxdepth 4 -path '*node[1-5]/logs/*.log' -exec cat {} + >> "$RUNNER_TEMP/wrong-key.log" 2>/dev/null || true
-          bash scripts/ci/known-failing.sh run post-cut-liveness:wrong-key -- \
-            python3 scripts/ci/lib/post_cut_judge.py wrong-key-log "$RUNNER_TEMP/wrong-key.log" "${PULSEVM_PRODUCER_NAME:-eosio}"
+          python3 scripts/ci/lib/post_cut_judge.py wrong-key-log "$RUNNER_TEMP/wrong-key.log" "${PULSEVM_PRODUCER_NAME:-eosio}"
 
       # Wait for the hook to observe the next actual schedule-version change
       # after unregprod; the cadence can exceed three minutes at CI block

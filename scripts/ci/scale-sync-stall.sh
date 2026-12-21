@@ -311,14 +311,18 @@ prepare_validator_catchup() {
     # than state_sync_min_blocks_behind past where it stopped, on the peers.
     min_behind="$(jq -r '.state_sync_min_blocks_behind // 1024' "$(find "$CATCHER_DIR/configs/chains/$CHAIN_ID" -name config.json | head -1)" 2>/dev/null || echo 1024)"
     target=$((behind_from + min_behind + 1))
+    local summary_wait_secs="${SCALE_SUMMARY_WAIT_SECS:-3600}"
     log "waiting for a summary past height $target on ${PEER_NAMES[0]} (state_sync_min_blocks_behind $min_behind)"
-    local have=0
-    for _ in $(seq 1 600); do
+    # Keep transactions trickling with the rewriter? No: grow_state already
+    # left ~500 MB state; with 1 of 5 validators dead, 4/5 consensus runs ~0.7
+    # blocks/s, so 1,025 blocks + next 200-block summary takes ~25-35 min.
+    local have=0 deadline=$((SECONDS + summary_wait_secs))
+    while [[ "$SECONDS" -lt "$deadline" ]]; do
       have="$(newest_summary_height "$(dir_of "${PEER_NAMES[0]}")")"
       [[ "${have:-0}" -ge "$target" ]] && break
       sleep 2
     done
-    [[ "${have:-0}" -ge "$target" ]] || die "no state summary past $target appeared within 20 minutes (newest ${have:-none})"
+    [[ "${have:-0}" -ge "$target" ]] || die "no state summary past $target appeared within $((summary_wait_secs / 60)) minutes (newest ${have:-none})"
     sleep 5  # the summary's minimum age, in blocks, at the heartbeat
   else
     target=$((behind_from + REPLAY_BLOCKS))
@@ -471,6 +475,24 @@ main() {
     prepare_validator_catchup
   elif [[ "$MODE" == removed ]]; then
     prepare_removed_catchup
+  elif [[ "$KIND" == statesync ]]; then
+    # In nonvalidator mode there is no killed validator to fall behind, so the
+    # peers must first reach at least state_sync_min_blocks_behind + 1 and
+    # publish a summary before the fresh observer joins — otherwise it joins
+    # <1024 blocks behind and replays blocks instead of state-syncing.
+    local chain_cfg min_behind target have=0 summary_wait_secs="${SCALE_SUMMARY_WAIT_SECS:-3600}"
+    chain_cfg="$(find "$(dir_of "${PEER_NAMES[0]}")/configs/chains/$CHAIN_ID" -name config.json | head -1)"
+    min_behind="$(jq -r '.state_sync_min_blocks_behind // 1024' "$chain_cfg" 2>/dev/null || echo 1024)"
+    target=$((min_behind + 1))
+    log "waiting for a summary past height $target on ${PEER_NAMES[0]} before $OBSERVER joins (state_sync_min_blocks_behind $min_behind)"
+    local deadline=$((SECONDS + summary_wait_secs))
+    while [[ "$SECONDS" -lt "$deadline" ]]; do
+      have="$(newest_summary_height "$(dir_of "${PEER_NAMES[0]}")")"
+      [[ "${have:-0}" -ge "$target" ]] && break
+      sleep 2
+    done
+    [[ "${have:-0}" -ge "$target" ]] || die "no state summary past $target appeared within $((summary_wait_secs / 60)) minutes (newest ${have:-none})"
+    sleep 5
   elif [[ "$KIND" == replay ]]; then
     # A fresh observer replays the whole chain; at least REPLAY_BLOCKS of it
     # are heavy blocks made from here on.

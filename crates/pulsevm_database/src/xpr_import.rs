@@ -3671,7 +3671,11 @@ fn validate_sidecar_fields(
     }
 
     let require_complete_tables = sidecar.source_chain_id.is_some();
-    if require_complete_tables || !sidecar.account_metadata.is_empty() {
+    let has_account_metadata_rows = rows
+        .iter()
+        .any(|row| matches!(row, PortableRow::AccountMetadata { .. }));
+    if require_complete_tables || !sidecar.account_metadata.is_empty() || has_account_metadata_rows
+    {
         let expected: HashSet<u64> = rows
             .iter()
             .filter_map(|row| match row {
@@ -3688,6 +3692,17 @@ fn validate_sidecar_fields(
             return Err(bad(
                 "account_metadata sidecar does not exactly cover the SHiP rows",
             ));
+        }
+        let recv_sequence_sum: u64 = sidecar
+            .account_metadata
+            .iter()
+            .try_fold(0u64, |acc, row| acc.checked_add(row.recv_sequence))
+            .ok_or_else(|| bad("account_metadata sidecar recv_sequence sum overflows u64"))?;
+        if recv_sequence_sum > sidecar.global_action_sequence {
+            return Err(bad(format!(
+                "account_metadata sidecar recv_sequence sum ({recv_sequence_sum}) exceeds global_action_sequence ({})",
+                sidecar.global_action_sequence
+            )));
         }
     }
 
@@ -6630,7 +6645,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "known failing regression for #101; run through scripts/ci/xpr-import-gate.sh"]
     fn refuses_sidecar_recv_sequences_that_exceed_global_action_sequence() {
         let account = 11u64;
         let code_hash = [0x5au8; 32];

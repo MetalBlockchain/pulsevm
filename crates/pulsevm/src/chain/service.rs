@@ -925,16 +925,33 @@ impl RpcService {
         // hand and the controller write lock not yet taken: the wait is up to six
         // slots (3 seconds), and the controller must not be held for it. The batch goes back
         // on every path, including a build that is refused for being too early.
-        let result = async {
-            self.wait_for_block_slot().await?;
-            let mut controller = self.controller.write().await;
-            // Empty unless built with the test-only `ci-fault-hooks` feature (fleet-faults D25).
-            super::fault_hooks::build_delay();
-            controller
-                .build_block_with_outcomes(guard.batch_mut())
+        //
+        // Synchronous controller execution (WASM/DB/fault hooks) runs on Tokio's
+        // blocking thread pool so a slow build cannot starve gRPC/HTTP2 keepalive
+        // pings (#128§2).
+        let result = match self.wait_for_block_slot().await {
+            Ok(()) => {
+                let controller = self.controller.clone();
+                let (returned_guard, build_result) = tokio::task::spawn_blocking(move || {
+                    let mut guard = guard;
+                    let res = {
+                        let mut controller = controller.blocking_write();
+                        // Empty unless built with the test-only `ci-fault-hooks` feature
+                        // (fleet-faults D25).
+                        super::fault_hooks::build_delay();
+                        controller.build_block_with_outcomes_sync(guard.batch_mut())
+                    };
+                    (guard, res)
+                })
                 .await
-        }
-        .await;
+                .map_err(|error| {
+                    ChainError::InternalError(format!("build_block task failed: {error}"))
+                })?;
+                guard = returned_guard;
+                build_result
+            }
+            Err(error) => Err(error),
+        };
         self.restore_batch(&mut guard).await;
         match result {
             Ok(outcome) => {
@@ -989,11 +1006,19 @@ impl RpcService {
             let mut mempool = self.mempool.write().await;
             mempool.take_all()
         };
-        let mut guard = BatchGuard::new(self.mempool.clone(), batch);
-        let result = {
-            let mut controller = self.controller.write().await;
-            controller.verify_block(block, guard.batch_mut()).await
-        };
+        let guard = BatchGuard::new(self.mempool.clone(), batch);
+        let controller = self.controller.clone();
+        let block = block.clone();
+        let (mut guard, result) = tokio::task::spawn_blocking(move || {
+            let mut guard = guard;
+            let res = {
+                let mut controller = controller.blocking_write();
+                controller.verify_block_sync(&block, guard.batch_mut())
+            };
+            (guard, res)
+        })
+        .await
+        .map_err(|error| ChainError::InternalError(format!("verify_block task failed: {error}")))?;
         self.restore_batch(&mut guard).await;
         result
     }
@@ -1063,6 +1088,8 @@ impl Drop for BatchGuard {
             handle.spawn(async move {
                 mempool.write().await.finish_batch(batch);
             });
+        } else {
+            mempool.blocking_write().finish_batch(batch);
         }
     }
 }

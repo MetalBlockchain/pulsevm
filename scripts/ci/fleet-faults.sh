@@ -520,22 +520,14 @@ case "$scenario" in
     d22) history_node_run ;;
     d24) d24_run ;;
     d26)
-        # #128§3 remains open: same stale-entry flip as d25. The raw run
-        # stays outside the wrapper so boot/evidence failures stay infra errors.
         env -u FLEET_CASE FLEET_SKIP_JUDGE=1 bash "$0" --d26-raw
-        "${KNOWN_FAILING:-$REPO_ROOT/scripts/ci/known-failing.sh}" run fleet-faults:d26-cold-start -- \
-            python3 -I "$judge_file" cold-start "$WORK/evidence/d26.json"
+        python3 -I "$judge_file" cold-start "$WORK/evidence/d26.json"
         ;;
     --d26-raw) d26_run ;;
     c18) c18_run ;;
     d25)
-        # #128§2 remains open. A passing D25 is intentionally a stale known-
-        # failure entry and the known-failing runner fails the job in that case.
-        # Run the fault first, outside the expected-failure wrapper: a broken
-        # cluster boot or missing evidence must remain an infrastructure error.
         env -u FLEET_CASE bash "$0" --d25-raw
-        "${KNOWN_FAILING:-$REPO_ROOT/scripts/ci/known-failing.sh}" run fleet-faults:d25-build-delay -- \
-            python3 -I "$judge_file" delay "$WORK/evidence/d25.json"
+        python3 -I "$judge_file" delay "$WORK/evidence/d25.json"
         ;;
     d27) d27_run ;;
     restart-soak) restart_soak ;;

@@ -97,11 +97,25 @@ NODE_DB_TYPE="${PULSEVM_NODE_DB_TYPE:-pebbledb}"
 if [[ "$NODE_COUNT" -gt 5 ]]; then
   # MetalGo's default peer-list gossip sends 15 validator IPs per round with a
   # 60 s bloom-filter reset and a 10 s per-IP inbound upgrade cooldown on
-  # loopback. On a 21-node local cluster with unequal weights, peers that miss
-  # the high-weight node in the first 15-IP batch cannot reach the 75%
-  # bootstrap weight within metal-network-runner's start timeout.
-  GLOBAL_NODE_CONFIG="$(jq -cn --arg db "$NODE_DB_TYPE" --argjson ips "$((NODE_COUNT + 4))" \
-    '{"db-type":$db,"network-peer-list-num-validator-ips":$ips,"network-peer-list-bloom-reset-frequency":"5s","network-inbound-connection-throttling-cooldown":"0s"}')"
+  # loopback. On a 21-node local cluster, three defaults also cause spurious
+  # peer drops during the sequential subnet-creation restart and on
+  # oversubscribed 4-vCPU runners:
+  #   - benchlist-duration (15m default) keeps any restarting peer marked
+  #     disconnected on ALL chains via ChainRouter.benched when P/C/X gossip or
+  #     queries time out during the ~22s rolling restart. In unequal weights a
+  #     single benched 25%-stake node prevents StartupTracker from reaching 75%,
+  #     and in equal weights 3 startup-benched peers plus 3 SIGSTOPped peers in
+  #     silent3 drop connected stake to 15/21 (71.4% < 75% AlphaConfidence/K).
+  #     A 20s bench duration still lets stop/silent3/silent4/heavy observe
+  #     benching while clearing startup-induced benches well before bootstrap
+  #     timeouts or scenarios.
+  #   - network-ping-frequency (22.5s vs 30s ping-pong timeout) leaves only one
+  #     ping per timeout window; 5s avoids spurious read-deadline disconnects.
+  #   - throttler-inbound-cpu-validator-alloc defaults to NumCPU (4 on CI
+  #     runners), which gives each of 21 validators 0.19 cores and stalls
+  #     readMessages past the 30s socket deadline under startup burst load.
+  GLOBAL_NODE_CONFIG="$(jq -cn --arg db "$NODE_DB_TYPE" --argjson ips "$((NODE_COUNT + 4))" --argjson cpu "$((NODE_COUNT * 2))" \
+    '{"db-type":$db,"network-peer-list-num-validator-ips":$ips,"network-peer-list-bloom-reset-frequency":"5s","network-inbound-connection-throttling-cooldown":"0s","network-ping-frequency":"5s","benchlist-duration":"20s","throttler-inbound-cpu-validator-alloc":$cpu}')"
 else
   GLOBAL_NODE_CONFIG="{\"db-type\":\"${NODE_DB_TYPE}\"}"
 fi

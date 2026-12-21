@@ -1857,6 +1857,8 @@ impl Controller {
         Self::quarantine_abandoned_state_sync(db_path)?;
         Self::ensure_no_incomplete_state_sync(db_path)?;
         self.db_path = Some(db_path.to_string());
+        self.wasm_runtime
+            .configure_default_artifact_cache(std::path::Path::new(db_path))?;
         // Parse this before restoring a migration checkpoint: a migration
         // genesis commits its checkpoint hash, so the node can reject a
         // manifest that belongs to a different target chain.
@@ -2777,6 +2779,8 @@ impl Controller {
         self.record_activation_lost_to_a_kill()?;
         self.validate_persisted_protocol_state(self.last_accepted_block.block_num(), false)?;
         self.ensure_protocol_version_supported(self.last_accepted_block.block_num())?;
+        self.check_configured_producer_key_at_startup();
+        self.prewarm_startup_contracts(system_account);
         let ram_usage_monitor_max_series = self
             .node_config
             .as_ref()
@@ -2790,6 +2794,90 @@ impl Controller {
             );
         }
         Ok(())
+    }
+
+    /// Surface a wrong `producer_key` at startup instead of silently failing
+    /// only when a block build is later attempted (#107). Logging an ERROR
+    /// naming the producer keeps `B04`/`wrong-key` boot tests able to inspect
+    /// the running node while ensuring operators see the mismatch immediately.
+    fn check_configured_producer_key_at_startup(&self) {
+        if let Some(warning) = self.configured_producer_key_mismatch() {
+            error!("{warning}");
+        }
+    }
+
+    fn configured_producer_key_mismatch(&self) -> Option<String> {
+        let node_config = self.node_config.as_ref()?;
+        if !node_config.block_production_enabled {
+            return None;
+        }
+        let producer = node_config.producer_name;
+        let producer_key = node_config.producer_key.as_ref()?;
+        let configured_pub = producer_key.get_public_key();
+        match self.active_schedule.block_signing_key(&producer) {
+            Some(scheduled) if *scheduled == configured_pub => {}
+            Some(scheduled) => {
+                return Some(format!(
+                    "configured producer_key ({configured_pub}) for producer {producer} does not match active schedule key ({scheduled}) in schedule version {}; this node will refuse to produce blocks",
+                    self.active_schedule.version
+                ));
+            }
+            None => {
+                return Some(format!(
+                    "configured producer {producer} is not present in active schedule version {}; this node will refuse to produce blocks",
+                    self.active_schedule.version
+                ));
+            }
+        }
+        if self.restoring_migration()
+            && let Ok(table_keys) = pulsevm_database::migration_state_producer_keys(&self.db)
+            && let Some(entry) = table_keys.get(&producer.as_u64())
+            && let Ok(k1) = pulsevm_crypto::k1::K1PublicKey::from_compressed(&entry.key)
+            && PublicKey::new(k1) != configured_pub
+        {
+            return Some(format!(
+                "configured producer_key ({configured_pub}) for producer {producer} does not match imported eosio/producers table key ({}); check producer_key before cutover",
+                k1
+            ));
+        }
+        None
+    }
+
+    /// Prewarm core deployed contracts into `WasmRuntime` (and the disk
+    /// artifact cache) during initialization so the first block after a cold
+    /// start or restart does not pay LLVM compilation latency (#128§3).
+    fn prewarm_startup_contracts(&self, system_account: Name) {
+        let mut candidates = vec![system_account];
+        for name in ["eosio", "eosio.token", "eosio.msig"] {
+            if let Ok(parsed) = Name::from_str(name)
+                && !candidates.contains(&parsed)
+            {
+                candidates.push(parsed);
+            }
+        }
+        let mut warmed = 0usize;
+        for account in candidates {
+            let Ok((code_hash, vm_type, vm_version)) =
+                self.db.account_code_hash_vm(account.as_u64())
+            else {
+                continue;
+            };
+            if code_hash == [0u8; 32] {
+                continue;
+            }
+            match self
+                .wasm_runtime
+                .prewarm_database_code(&self.db, &code_hash, vm_type, vm_version)
+            {
+                Ok(_) => warmed += 1,
+                Err(error) => {
+                    warn!("could not prewarm contract {account} at startup: {error}");
+                }
+            }
+        }
+        if warmed > 0 {
+            info!("prewarmed {warmed} deployed WASM contract(s) at startup");
+        }
     }
 
     /// Consensus protocol version active for a block height.
@@ -2975,8 +3063,7 @@ impl Controller {
     }
 
     pub async fn build_block(&mut self, mempool: &mut Mempool) -> Result<SignedBlock, ChainError> {
-        self.build_block_with_outcomes(mempool)
-            .await
+        self.build_block_with_outcomes_sync(mempool)
             .map(|outcome| outcome.block)
     }
 
@@ -2984,6 +3071,15 @@ impl Controller {
     /// removed from the producer's mempool batch. Callers may expose these
     /// failures through node-local diagnostics; they are not consensus data.
     pub async fn build_block_with_outcomes(
+        &mut self,
+        mempool: &mut Mempool,
+    ) -> Result<BlockBuildOutcome, ChainError> {
+        self.build_block_with_outcomes_sync(mempool)
+    }
+
+    /// Synchronous block-building entry point for blocking worker threads so
+    /// slow contract execution cannot starve Tokio async workers (#128§2).
+    pub fn build_block_with_outcomes_sync(
         &mut self,
         mempool: &mut Mempool,
     ) -> Result<BlockBuildOutcome, ChainError> {
@@ -3657,7 +3753,16 @@ impl Controller {
         mempool: &mut Mempool,
     ) -> Result<(), ChainError> {
         self.verify_block_impl(block, None, mempool, true, false)
-            .await
+    }
+
+    /// Synchronous block-verification entry point for blocking worker threads
+    /// so slow contract execution cannot starve Tokio async workers (#128§2).
+    pub fn verify_block_sync(
+        &mut self,
+        block: &SignedBlock,
+        mempool: &mut Mempool,
+    ) -> Result<(), ChainError> {
+        self.verify_block_impl(block, None, mempool, true, false)
     }
 
     /// Consume a migration-only proof produced by the header authenticator.
@@ -3676,7 +3781,6 @@ impl Controller {
             true,
             false,
         )
-        .await
     }
 
     /// Replay a historical block whose execution and header authentication are
@@ -3699,10 +3803,9 @@ impl Controller {
             false,
             true,
         )
-        .await
     }
 
-    async fn verify_block_impl(
+    fn verify_block_impl(
         &mut self,
         block: &SignedBlock,
         recovered_signer: Option<&PublicKey>,
@@ -20349,6 +20452,41 @@ mod tests {
         controller
             .validate_transaction_for_mempool(&trx, &ts)
             .expect("a funded payer is admitted");
+        Ok(())
+    }
+
+    #[test]
+    fn startup_producer_key_mismatch_reports_producer_and_key_error() -> Result<(), ChainError> {
+        let (matching, private_key, _chain_id, _temp) = init_test_controller()?;
+        assert_eq!(matching.configured_producer_key_mismatch(), None);
+
+        let wrong_key = PrivateKey::random();
+        let chain_id =
+            Id::from_str("c8c4a47932fc0a938972f48f32489e7e91f024697e498ceb3d3c3afcf28f68b6")
+                .unwrap();
+        let genesis_bytes = generate_genesis(&private_key);
+        let config_bytes = json!({
+            "producer_name": "pulse",
+            "producer_key": wrong_key.to_string(),
+        })
+        .to_string()
+        .into_bytes();
+        let temp = get_temp_dir();
+        let mut mismatch = Controller::new();
+        mismatch.initialize(
+            &chain_id,
+            &config_bytes,
+            &genesis_bytes,
+            temp.path().to_str().unwrap(),
+        )?;
+        let message = mismatch
+            .configured_producer_key_mismatch()
+            .expect("wrong producer_key must be detected immediately at startup");
+        assert!(message.contains("pulse"), "{message}");
+        assert!(
+            message.contains("does not match active schedule key"),
+            "{message}"
+        );
         Ok(())
     }
 }

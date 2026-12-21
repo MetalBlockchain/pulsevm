@@ -33,9 +33,10 @@ pub fn eosio_assert(
     env_data.charge(&mut store, cost::SYSTEM)?;
     if condition == 0 {
         if msg_ptr.is_null() {
-            return Err(RuntimeError::new(
-                "pulse assertion is false with no message",
-            ));
+            return Err(pulsevm_error::ChainError::EosioAssertMessage(
+                "pulse assertion is false with no message".into(),
+            )
+            .into());
         }
 
         let memory = env_data
@@ -83,9 +84,10 @@ pub fn pulse_assert(
     env_data.charge(&mut store, cost::SYSTEM)?;
     if condition == 0 {
         if msg_len == 0 {
-            return Err(RuntimeError::new(
-                "pulse assertion is false with no message",
-            ));
+            return Err(pulsevm_error::ChainError::EosioAssertMessage(
+                "pulse assertion is false with no message".into(),
+            )
+            .into());
         }
 
         let memory = env_data
@@ -100,13 +102,17 @@ pub fn pulse_assert(
 
         match c_str {
             Ok(msg_str) => {
-                return Err(RuntimeError::new(format!(
+                return Err(pulsevm_error::ChainError::EosioAssertMessage(format!(
                     "pulse assert failed: {}",
                     msg_str
-                )));
+                ))
+                .into());
             }
             Err(_) => {
-                return Err(RuntimeError::new("pulse assert failed"));
+                return Err(pulsevm_error::ChainError::EosioAssertMessage(
+                    "pulse assert failed".into(),
+                )
+                .into());
             }
         }
     }
@@ -139,10 +145,11 @@ pub fn pulse_assert_message(
         slice.subslice(0..sz as u64).read_slice(&mut src_bytes)?;
 
         let msg = String::from_utf8_lossy(&src_bytes);
-        return Err(RuntimeError::new(format!(
+        return Err(pulsevm_error::ChainError::EosioAssertMessage(format!(
             "assertion failure with message: {}",
             msg
-        )));
+        ))
+        .into());
     }
 
     Ok(())

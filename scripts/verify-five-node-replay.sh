@@ -58,30 +58,37 @@ fi
 tmp_report="$(mktemp "${TMPDIR:-/tmp}/pulsevm-five-node-replay.XXXXXX.json")"
 trap 'rm -f -- "$tmp_report"' EXIT
 heads='[]'
-for rpc in "${RPCS[@]}"; do
-  info=$(curl --fail --silent --show-error --max-time "$TIMEOUT" \
-    -X POST "$rpc" -H 'content-type: application/json' \
-    -d '{"jsonrpc":"2.0","id":1,"method":"pulsevm.getInfo","params":[]}')
-  if ! jq -e '.result.head_block_num and (.result.head_block_id | type == "string")' >/dev/null <<<"$info"; then
-    echo "error: $rpc did not return a valid pulsevm.getInfo response" >&2
-    printf '%s\n' "$info" >&2
-    exit 1
+unique_heads=0
+for attempt in $(seq 1 10); do
+  heads='[]'
+  for rpc in "${RPCS[@]}"; do
+    info=$(curl --fail --silent --show-error --max-time "$TIMEOUT" \
+      -X POST "$rpc" -H 'content-type: application/json' \
+      -d '{"jsonrpc":"2.0","id":1,"method":"pulsevm.getInfo","params":[]}')
+    if ! jq -e '.result.head_block_num and (.result.head_block_id | type == "string")' >/dev/null <<<"$info"; then
+      echo "error: $rpc did not return a valid pulsevm.getInfo response" >&2
+      printf '%s\n' "$info" >&2
+      exit 1
+    fi
+    head_num=$(jq -er '.result.head_block_num' <<<"$info")
+    head_id=$(jq -er '.result.head_block_id' <<<"$info")
+    block=$(curl --fail --silent --show-error --max-time "$TIMEOUT" \
+      -X POST "$rpc" -H 'content-type: application/json' \
+      -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"pulsevm.getBlock\",\"params\":[\"$head_num\"]}")
+    if ! jq -e --arg id "$head_id" '.result.id == $id' >/dev/null <<<"$block"; then
+      echo "error: $rpc could not decode head block $head_num/$head_id" >&2
+      printf '%s\n' "$block" >&2
+      exit 1
+    fi
+    heads=$(jq --arg rpc "$rpc" --arg id "$head_id" --argjson num "$head_num" \
+      '. + [{rpc: $rpc, head_block_num: $num, head_block_id: $id}]' <<<"$heads")
+  done
+  unique_heads=$(jq '[.[].head_block_id] | unique | length' <<<"$heads")
+  [[ "$unique_heads" == 1 ]] && break
+  if [[ "$attempt" -lt 10 ]]; then
+    sleep 1
   fi
-  head_num=$(jq -er '.result.head_block_num' <<<"$info")
-  head_id=$(jq -er '.result.head_block_id' <<<"$info")
-  block=$(curl --fail --silent --show-error --max-time "$TIMEOUT" \
-    -X POST "$rpc" -H 'content-type: application/json' \
-    -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"pulsevm.getBlock\",\"params\":[\"$head_num\"]}")
-  if ! jq -e --arg id "$head_id" '.result.id == $id' >/dev/null <<<"$block"; then
-    echo "error: $rpc could not decode head block $head_num/$head_id" >&2
-    printf '%s\n' "$block" >&2
-    exit 1
-  fi
-  heads=$(jq --arg rpc "$rpc" --arg id "$head_id" --argjson num "$head_num" \
-    '. + [{rpc: $rpc, head_block_num: $num, head_block_id: $id}]' <<<"$heads")
 done
-
-unique_heads=$(jq '[.[].head_block_id] | unique | length' <<<"$heads")
 if [[ "$unique_heads" != 1 ]]; then
   echo "error: $EXPECTED_NODES nodes are not on one head" >&2
   jq . <<<"$heads" >&2
