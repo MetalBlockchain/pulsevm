@@ -5005,4 +5005,121 @@ mod tests {
         .await;
         assert_typed(code, &body, 500, 3_050_001, "account_name_exists_exception");
     }
+
+    // Verify that `BlockTimer` stops waking the builder when only backed-off
+    // transactions remain in the pool, and resumes once `next_block_height`
+    // advances to `not_before`.
+    #[tokio::test]
+    async fn block_timer_skips_wakes_while_pooled_transactions_back_off() {
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let first =
+            expiring_newaccount_tx(&genesis_key, "race", TimePointSec::maximum(), &chain_id);
+        let second = expiring_newaccount_tx(
+            &genesis_key,
+            "race",
+            TimePointSec::new(TimePointSec::maximum().sec_since_epoch() - 1),
+            &chain_id,
+        );
+        assert!(service.admit_transaction(first).await.unwrap());
+        assert!(service.admit_transaction(second.clone()).await.unwrap());
+
+        let b2 = service.build_block().await.unwrap();
+        {
+            let mut mp = mempool.write().await;
+            let mut controller = service.controller.write().await;
+            controller.accept_block(&b2.id().unwrap(), &mut mp).unwrap();
+        }
+        service.note_accepted_block(&b2);
+
+        let height = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(3));
+        let height_probe = height.clone();
+        let mut timer = crate::chain::BlockTimer::new(mempool.clone());
+        timer.next_block_height = Some(std::sync::Arc::new(move || {
+            Some(height_probe.load(std::sync::atomic::Ordering::SeqCst))
+        }));
+
+        // Height 3 is inside the 2-block backoff (2 -> 4): no wake.
+        timer.check_block_build().await;
+        assert!(
+            futures_util::FutureExt::now_or_never(timer.wait_for_block_build()).is_none(),
+            "timer must not wake while all pooled transactions are backing off"
+        );
+
+        // Even a stale buffered transaction wake is suppressed at height 3.
+        timer.notify_block_build.notify_one();
+        assert!(
+            futures_util::FutureExt::now_or_never(timer.wait_for_block_build()).is_none(),
+            "stale transaction wake must be ignored while backed off"
+        );
+
+        // Once the chain advances to height 4, the transaction is retryable again.
+        height.store(4, std::sync::atomic::Ordering::SeqCst);
+        timer.check_block_build().await;
+        assert!(
+            futures_util::FutureExt::now_or_never(timer.wait_for_block_build()).is_some(),
+            "timer must wake once the backoff window has elapsed"
+        );
+    }
+
+    // Verify that a flood of failing pushes against an occupied unrelated pool
+    // matches zero pooled dependencies and does not replay unrelated entries.
+    #[tokio::test]
+    async fn unrelated_failing_pushes_do_not_replay_occupied_pool() {
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        for i in 0..20 {
+            let suffix = char::from(b'a' + (i as u8));
+            let tx = newaccount_tx(
+                &genesis_key,
+                &genesis_key,
+                &format!("poolaa{suffix}"),
+                &chain_id,
+            );
+            assert!(service.admit_transaction(tx).await.unwrap());
+        }
+
+        // A failing push signed with `mallory` against `pulse`
+        // (duplicate account `pulse` fails direct preflight) must match 0
+        // entries in `matching_pending_for_preflight`.
+        let mallory_key = PrivateKey::random();
+        let mallory_create =
+            newaccount_tx_with_auth_key(&genesis_key, &mallory_key, "mallory", &chain_id);
+        assert!(service.admit_transaction(mallory_create).await.unwrap());
+        let _b = build_and_accept(&service, &mempool).await;
+
+        // `mallory` has zero pooled dependencies; failing pushes from `mallory`
+        // (trying to create already-existing `pulse`) find 0 matches.
+        let failing = newaccount_tx_from_creator(
+            &mallory_key,
+            &mallory_key,
+            Name::from_str("mallory").unwrap(),
+            "pulse",
+            &chain_id,
+        );
+        {
+            let mp = mempool.read().await;
+            assert!(
+                mp.matching_pending_for_preflight(
+                    &failing,
+                    pulsevm_core::controller::MAX_PREFLIGHT_POOL_SCAN,
+                    pulsevm_core::controller::MAX_PREFLIGHT_POOL_REPLAY,
+                )
+                .is_empty(),
+                "failing push must not match unrelated pooled transactions"
+            );
+        }
+        let (code, body) =
+            nodeos_response(&service, "/v1/chain/push_transaction", &push_body(&failing)).await;
+        assert_typed(code, &body, 500, 3_050_001, "account_name_exists_exception");
+
+        // Also assert that direct `admit_transaction` on a failing push does
+        // not add to `fallback_controller_preflights` or trigger any extra
+        // state_preflights on unrelated pool contents.
+        let before_preflights = service.admission_metrics().state_preflights;
+        assert!(service.admit_transaction(failing).await.is_err());
+        assert_eq!(
+            service.admission_metrics().state_preflights,
+            before_preflights + 1,
+            "unrelated failing push must run exactly one validation pass"
+        );
+    }
 }

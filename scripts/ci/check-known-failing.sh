@@ -21,3 +21,4 @@ for number, line in enumerate(open(sys.argv[1]), 1):
     seen.add(case)
 print(f"known-failing: {len(seen)} unique entries")
 PY
+python3 -I "$repo/scripts/ci/lib/post_cut_judge.py" --self-test >/dev/null
