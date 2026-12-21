@@ -676,12 +676,11 @@ scenario_plugin() {
   rm -f "${TMPDIR:-/tmp}/benching-plugin-fatal-secs"
   kill -STOP "$plugin"
   t0=$SECONDS
-  # Send light transactions on a survivor so AppGossip reaches the victim and
+  # Send light transactions on survivors so AppGossip reaches the victim and
   # trips handler.StopWithError once MetalGo's 30+10 s keepalive fails
   # (BlockVerify swallows gRPC errors in snowman/engine.go).
   if [[ -x "$probe_bin" && "${#SURVIVOR_RPCS[@]}" -gt 0 ]]; then
     local judge_py="$REPO_ROOT/scripts/ci/lib/compat_judge.py"
-    local tx_rpc="${SURVIVOR_RPCS[0]}"
     local tx_key="${PULSEVM_PRODUCER_KEY:-$(sed -nE 's/^PRODUCER_KEY="\$\{PULSEVM_PRODUCER_KEY:-([^}]+)\}"$/\1/p' "$REPO_ROOT/scripts/run-local.sh")}"
     local sys_acct="${PULSEVM_SYSTEM_ACCOUNT:-pulse}"
     local acct_hex
@@ -700,7 +699,8 @@ print(val.to_bytes(8, "little").hex() + "00")' "$sys_acct")"
       seq=0
       while true; do
         seq=$((seq + 1))
-        info="$(scale_rpc "$tx_rpc" '{"jsonrpc":"2.0","id":1,"method":"pulsevm.getInfo","params":{}}' 2>/dev/null || true)"
+        local tx_rpc="${SURVIVOR_RPCS[$((seq % ${#SURVIVOR_RPCS[@]}))]}"
+        info="$(curl --fail --silent --max-time 5 -X POST "$tx_rpc" -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"pulsevm.getInfo","params":{}}' 2>/dev/null || true)"
         read -r chain head head_id <<<"$(jq -r '.result | "\(.chain_id) \(.head_block_num) \(.head_block_id)"' <<<"$info" 2>/dev/null || true)"
         if [[ -n "${chain:-}" && "$chain" != null && -n "${tx_key:-}" ]]; then
           read -r ref_num ref_prefix <<<"$(python3 -I "$judge_py" tapos "$head" "$head_id" 2>/dev/null || true)"
@@ -709,7 +709,7 @@ print(val.to_bytes(8, "little").hex() + "00")' "$sys_acct")"
             [[ -n "$tx" ]] && curl --silent --max-time 5 -X POST "$tx_rpc" -H 'content-type: application/json' -d "$tx" >/dev/null 2>&1 || true
           fi
         fi
-        sleep 1
+        sleep 0.25
       done
     ) >/dev/null 2>&1 &
     tx_pid=$!

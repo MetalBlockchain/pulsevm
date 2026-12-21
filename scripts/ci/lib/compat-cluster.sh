@@ -130,11 +130,13 @@ cluster_boot() { # $1=plugin binary
     if [[ -n "${PULSEVM_FAULT_BUILD_DELAY_FILE:-}" ]]; then
         chain_config="$(jq -c --arg f "$PULSEVM_FAULT_BUILD_DELAY_FILE" '. + {fault_build_delay_file: $f}' <<<"$chain_config")"
     fi
-    if [[ "${COMPAT_MIXED_HEARTBEAT:-0}" == 1 || "${COMPAT_HISTORY_NODE:-0}" == 1 ]]; then
+    if [[ "${COMPAT_MIXED_HEARTBEAT:-0}" == 1 || "${COMPAT_HISTORY_NODE:-0}" == 1 || -n "${COMPAT_FAULT_DELAY_NODE:-}" ]]; then
         # metal-network-runner expects per-node VM config objects keyed by its
         # stable node names. The mixed heartbeat profile makes node1 fast; the
         # history-provider profile keeps node5 on the default cadence but never
-        # gives it a producer key or permission to build.
+        # gives it a producer key or permission to build; COMPAT_FAULT_DELAY_NODE
+        # arms fault_build_delay_file on that single node so sibling nodes in a
+        # shared working directory cannot consume its delay file.
         local per_node="$WORK/per-node-chain-config.json" default_config history_config
         default_config="$(jq -c 'del(.empty_block_interval_ms)' <<<"$chain_config")"
         history_config="$(jq -c '. + {block_production_enabled:false, producer_key:null, state_sync_enabled:false, state_history_enabled:true, history_provider:true}' <<<"$default_config")"
@@ -149,6 +151,15 @@ cluster_boot() { # $1=plugin binary
         elif [[ "${COMPAT_HISTORY_NODE:-0}" == 1 ]]; then
             jq -cn --argjson base "$default_config" --argjson history "$history_config" \
                 '{node1:$base,node2:$base,node3:$base,node4:$base,node5:$history}' >"$per_node"
+        else
+            jq -cn --argjson base "$chain_config" \
+                '{node1:$base,node2:$base,node3:$base,node4:$base,node5:$base}' >"$per_node"
+        fi
+        if [[ -n "${COMPAT_FAULT_DELAY_NODE:-}" ]]; then
+            local delay_node="node${COMPAT_FAULT_DELAY_NODE}" delay_file="${COMPAT_FAULT_DELAY_FILE:?set COMPAT_FAULT_DELAY_FILE with COMPAT_FAULT_DELAY_NODE}"
+            jq --arg node "$delay_node" --arg f "$delay_file" \
+                '.[$node] += {fault_build_delay_file: $f}' "$per_node" >"$per_node.next" \
+                && mv "$per_node.next" "$per_node"
         fi
         specs="$(jq -cn --arg genesis "$WORK/genesis.json" --arg per_node "$per_node" \
             '[{vm_name: "pulsevm", genesis: $genesis, per_node_chain_config: $per_node}]')"

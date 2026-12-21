@@ -100,7 +100,10 @@ restart_soak() {
             pid="$(node_pid "$node")"
             plugin="$(node_plugin_pid "$node")"
             [[ -n "$pid" && -n "$plugin" ]] || fail "round $round could not identify MetalGo and its plugin"
-            kill -9 "$plugin"
+            # Kill both the plugin and MetalGo: a real host restart or
+            # watchdog kills MetalGo too, whereas SIGTERM on MetalGo alone after
+            # SIGKILL of its plugin hits MetalGo's 60s consensusShutdownTimeout.
+            kill -9 "$plugin" "$pid" 2>/dev/null || true
             wait_node_gone "$node" 15 || node_stop_any "$node"
         fi
         started="$SECONDS"
@@ -112,6 +115,9 @@ restart_soak() {
         printf '%s\t%s\t%s\n' "$round" "$variant" "$rejoin" >>"$WORK/evidence/restart-soak.tsv"
         say "restart-soak round $round/20 ($variant): caught up in ${rejoin}s"
     done
+    local shared_target=1000
+    say "restart-soak: letting the 5-node cluster advance to >= $shared_target shared state-root heights"
+    wait_head_at_least $((shared_target + 10)) 660
     tx_load_stop
     for node in $(seq 1 5); do node_logs "$node" >"$WORK/evidence/roots-node$node.log"; done
     python3 -I - "$WORK/evidence" <<'PY'
@@ -131,7 +137,12 @@ PY
 }
 
 d25_raw() {
-    export PULSEVM_FAULT_BUILD_DELAY_FILE=ci-build-delay
+    # Arm only node2 via per_node_chain_config and unset any inherited env var so
+    # sibling nodes sharing the working directory cannot consume node2's delay.
+    unset PULSEVM_FAULT_BUILD_DELAY_FILE || true
+    mkdir -p "$WORK"
+    export COMPAT_FAULT_DELAY_NODE=2
+    export COMPAT_FAULT_DELAY_FILE="$WORK/ci-build-delay-node2"
     export PULSEVM_EMPTY_BLOCK_INTERVAL_MS=500
     export PULSEVM_STATE_ROOT_LOG_EVERY=1
     trap cluster_teardown EXIT
@@ -139,13 +150,8 @@ d25_raw() {
     tx_load_start 1 0.5
     head_sampler_start "$WORK/d25-heads.txt" 1 3 4 5
     sleep 5
-    local pid cwd log delay_seen fatal node2_ok max_gap
-    # The delay file is resolved against the plugin's working directory, which
-    # need not be MetalGo's: arm it through the plugin process itself.
-    pid="$(node_plugin_pid 2)"
-    [[ -n "$pid" ]] || fail "node2 plugin process was not found"
-    cwd="$(readlink "/proc/$pid/cwd")" || fail "cannot identify node2 plugin's working directory (Linux /proc required)"
-    printf '45000\n' >"$cwd/$PULSEVM_FAULT_BUILD_DELAY_FILE"
+    local log delay_seen fatal node2_ok max_gap
+    printf '45000\n' >"$COMPAT_FAULT_DELAY_FILE"
     delay_seen=0
     for _ in $(seq 1 35); do
         if grep -qF 'holding this build_block worker for 45000 ms' <<<"$(node_logs 2)"; then delay_seen=1; break; fi
