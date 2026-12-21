@@ -252,7 +252,10 @@ impl<T> PagedPrimary<T> {
     /// Skips whole pages below `start` and the slots before it in the first
     /// page, so a caller that only wants rows created since some id does not
     /// walk the whole table. `iter_with_ids` is this with `start = 0`.
-    fn iter_with_ids_from(&self, start: usize) -> impl DoubleEndedIterator<Item = (usize, &T)> + '_ {
+    fn iter_with_ids_from(
+        &self,
+        start: usize,
+    ) -> impl DoubleEndedIterator<Item = (usize, &T)> + '_ {
         let first_page = start / PRIMARY_PAGE_SIZE;
         let first_slot = start % PRIMARY_PAGE_SIZE;
         self.pages
@@ -267,9 +270,7 @@ impl<T> PagedPrimary<T> {
                         .iter()
                         .enumerate()
                         .skip(skip)
-                        .filter_map(move |(slot, obj)| {
-                            obj.as_ref().map(|obj| (base + slot, obj))
-                        })
+                        .filter_map(move |(slot, obj)| obj.as_ref().map(|obj| (base + slot, obj)))
                 })
             })
     }
