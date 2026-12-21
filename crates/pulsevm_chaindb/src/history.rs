@@ -497,7 +497,7 @@ fn referenced_delta_ids(db: &Db) -> (BTreeSet<i64>, BTreeSet<i64>) {
         for (_id, removed) in &ch.removed_values {
             note_table(removed.t_id);
         }
-        for r in t.iter().filter(|r| r.id().raw() >= ch.old_next_id) {
+        for r in t.iter_from(ch.old_next_id as usize) {
             note_table(r.t_id);
         }
     }
@@ -514,7 +514,7 @@ fn referenced_delta_ids(db: &Db) -> (BTreeSet<i64>, BTreeSet<i64>) {
                 for (_id, removed) in &ch.removed_values {
                     note_table(removed.t_id);
                 }
-                for r in table.iter().filter(|r| r.id().raw() >= ch.old_next_id) {
+                for r in table.iter_from(ch.old_next_id as usize) {
                     note_table(r.t_id);
                 }
             }
@@ -542,7 +542,7 @@ fn referenced_delta_ids(db: &Db) -> (BTreeSet<i64>, BTreeSet<i64>) {
         for (_id, removed) in &ch.removed_values {
             note_parent(removed.parent);
         }
-        for r in t.iter().filter(|r| r.id().raw() >= ch.old_next_id) {
+        for r in t.iter_from(ch.old_next_id as usize) {
             note_parent(r.parent);
         }
     }
@@ -807,10 +807,7 @@ where
         rows.push((false, ser(db, removed_row)));
     }
 
-    let mut created: Vec<&T> = table
-        .iter()
-        .filter(|r| r.id().raw() >= changes.old_next_id)
-        .collect();
+    let mut created: Vec<&T> = table.iter_from(changes.old_next_id as usize).collect();
     created.sort_by_key(|r| r.id().raw());
     for r in created {
         rows.push((true, ser(db, r)));

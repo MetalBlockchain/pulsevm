@@ -244,15 +244,35 @@ impl<T> PagedPrimary<T> {
     }
 
     fn iter_with_ids(&self) -> impl DoubleEndedIterator<Item = (usize, &T)> + '_ {
-        self.pages.iter().enumerate().flat_map(|(page_id, page)| {
-            let base = page_id * PRIMARY_PAGE_SIZE;
-            page.as_ref().into_iter().flat_map(move |page| {
-                page.slots
-                    .iter()
-                    .enumerate()
-                    .filter_map(move |(slot, obj)| obj.as_ref().map(|obj| (base + slot, obj)))
+        self.iter_with_ids_from(0)
+    }
+
+    /// Live objects with id >= `start`, in id order.
+    ///
+    /// Skips whole pages below `start` and the slots before it in the first
+    /// page, so a caller that only wants rows created since some id does not
+    /// walk the whole table. `iter_with_ids` is this with `start = 0`.
+    fn iter_with_ids_from(
+        &self,
+        start: usize,
+    ) -> impl DoubleEndedIterator<Item = (usize, &T)> + '_ {
+        let first_page = start / PRIMARY_PAGE_SIZE;
+        let first_slot = start % PRIMARY_PAGE_SIZE;
+        self.pages
+            .iter()
+            .enumerate()
+            .skip(first_page)
+            .flat_map(move |(page_id, page)| {
+                let base = page_id * PRIMARY_PAGE_SIZE;
+                let skip = if page_id == first_page { first_slot } else { 0 };
+                page.as_ref().into_iter().flat_map(move |page| {
+                    page.slots
+                        .iter()
+                        .enumerate()
+                        .skip(skip)
+                        .filter_map(move |(slot, obj)| obj.as_ref().map(|obj| (base + slot, obj)))
+                })
             })
-        })
     }
 }
 
@@ -556,6 +576,15 @@ impl<T: ArenaObject> Table<T> {
     /// Iterates live objects in id order.
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &T> + '_ {
         self.primary.iter_with_ids().map(|(_, obj)| obj)
+    }
+
+    /// Iterates live objects with id >= `start`, in id order.
+    ///
+    /// A caller that only wants rows created since some id (the SHiP delta's
+    /// `old_next_id`) uses this instead of `iter().filter(..)`, which walks the
+    /// whole table.
+    pub fn iter_from(&self, start: usize) -> impl DoubleEndedIterator<Item = &T> + '_ {
+        self.primary.iter_with_ids_from(start).map(|(_, obj)| obj)
     }
 
     pub fn len(&self) -> usize {
@@ -1177,5 +1206,39 @@ mod tests {
             table.iter().next().unwrap().value,
             (PRIMARY_PAGE_SIZE * 3) as u64
         );
+    }
+
+    // A delta only wants rows created since `old_next_id`. `iter_from` must
+    // return exactly the same rows as `iter().filter(id >= start)` while
+    // skipping the pages below `start`, including when `start` lands mid-page.
+    #[test]
+    fn iter_from_matches_a_filtered_iter_across_page_boundaries() {
+        let mut table = Table::<TestRow>::new();
+        for value in 0..(PRIMARY_PAGE_SIZE * 3 + 7) {
+            table.emplace(|row| row.value = value as u64).unwrap();
+        }
+        // Remove a few rows so the comparison covers tombstones too.
+        for id in [0usize, 5, PRIMARY_PAGE_SIZE, PRIMARY_PAGE_SIZE * 2 + 3] {
+            table.remove(ObjectId::new(id as i64)).unwrap();
+        }
+
+        for start in [
+            0usize,
+            1,
+            PRIMARY_PAGE_SIZE - 1,
+            PRIMARY_PAGE_SIZE,
+            PRIMARY_PAGE_SIZE + 1,
+            PRIMARY_PAGE_SIZE * 2,
+            PRIMARY_PAGE_SIZE * 3 + 6,
+            PRIMARY_PAGE_SIZE * 3 + 7,
+        ] {
+            let expected: Vec<u64> = table
+                .iter()
+                .filter(|r| r.id().raw() >= start as i64)
+                .map(|r| r.value)
+                .collect();
+            let actual: Vec<u64> = table.iter_from(start).map(|r| r.value).collect();
+            assert_eq!(actual, expected, "start={start}");
+        }
     }
 }
