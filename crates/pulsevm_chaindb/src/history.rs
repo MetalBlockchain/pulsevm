@@ -1233,7 +1233,7 @@ mod tests {
             .id();
         let row_id = db
             .create::<ContractKeyValueRow>(|row| {
-                row.t_id = table_id.raw() as i64;
+                row.t_id = table_id.raw();
                 row.primary_key = 7;
                 row.payer = 44;
             })
