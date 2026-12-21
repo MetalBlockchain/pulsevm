@@ -15,7 +15,10 @@
 //! - `pack_deltas` runs *before* the block's undo session commits, so removed rows (and their
 //!   blobs, held but not yet truncated) are still resolvable.
 
-use std::collections::HashMap;
+use std::collections::{
+    BTreeSet,
+    HashMap,
+};
 
 use pulsevm_arena::{
     ArenaObject,
@@ -36,6 +39,7 @@ use super::{
     ContractTableRow,
     DeferredTransactionRow,
     GlobalPropertyRow,
+    PermByCbId,
     PermissionLinkRow,
     PermissionRow,
     ProtocolFeatureRow,
@@ -471,36 +475,160 @@ fn ser_resource_limits_config(s: &mut Ser, r: &ResourceConfigRow) {
     s.u32(r.account_net_usage_average_window);
 }
 
-/// Builds `t_id -> (code, scope, table)` from live and (session-)removed
-/// `ContractTableRow`s, so contract_row/index serialization can resolve a table
-/// even when it was removed in the same block.
-fn table_id_map(db: &Db, full_snapshot: bool) -> HashMap<i64, (u64, u64, u64)> {
+/// The `t_id`s and permission `parent` ids a per-block delta references.
+///
+/// Walks only the undo session's changed rows, so the cost is the block's own
+/// work rather than the size of live state.
+fn referenced_delta_ids(db: &Db) -> (BTreeSet<i64>, BTreeSet<i64>) {
+    let mut tables = BTreeSet::new();
+    let mut parents = BTreeSet::new();
+
+    let mut note_table = |t_id: i64| {
+        tables.insert(t_id);
+    };
+    if let Ok(t) = db.table::<ContractKeyValueRow>()
+        && let Some(ch) = t.last_undo_session_changes()
+    {
+        for (id, old) in &ch.old_values {
+            if t.find(ObjectId::new(*id)).is_some() {
+                note_table(old.t_id);
+            }
+        }
+        for (_id, removed) in &ch.removed_values {
+            note_table(removed.t_id);
+        }
+        for r in t.iter().filter(|r| r.id().raw() >= ch.old_next_id) {
+            note_table(r.t_id);
+        }
+    }
+    macro_rules! note_index_table {
+        ($row:ty) => {
+            if let Ok(table) = db.table::<$row>()
+                && let Some(ch) = table.last_undo_session_changes()
+            {
+                for (id, old) in &ch.old_values {
+                    if table.find(ObjectId::new(*id)).is_some() {
+                        note_table(old.t_id);
+                    }
+                }
+                for (_id, removed) in &ch.removed_values {
+                    note_table(removed.t_id);
+                }
+                for r in table.iter().filter(|r| r.id().raw() >= ch.old_next_id) {
+                    note_table(r.t_id);
+                }
+            }
+        };
+    }
+    note_index_table!(ContractIndex64Row);
+    note_index_table!(ContractIndex128Row);
+    note_index_table!(ContractIndex256Row);
+    note_index_table!(ContractIndexDoubleRow);
+    note_index_table!(ContractIndexLongDoubleRow);
+
+    if let Ok(t) = db.table::<PermissionRow>()
+        && let Some(ch) = t.last_undo_session_changes()
+    {
+        let mut note_parent = |parent: i64| {
+            if parent != 0 {
+                parents.insert(parent);
+            }
+        };
+        for (id, old) in &ch.old_values {
+            if t.find(ObjectId::new(*id)).is_some() {
+                note_parent(old.parent);
+            }
+        }
+        for (_id, removed) in &ch.removed_values {
+            note_parent(removed.parent);
+        }
+        for r in t.iter().filter(|r| r.id().raw() >= ch.old_next_id) {
+            note_parent(r.parent);
+        }
+    }
+
+    (tables, parents)
+}
+
+/// Resolves `t_id -> (code, scope, table)` for the contract tables a delta
+/// actually references.
+///
+/// A full snapshot needs every table, but a per-block delta only names the
+/// tables its own rows point at. Scanning the whole `ContractTableRow` table on
+/// every block made delta packing O(live state) per block, which is why a
+/// long replay slowed down as the chain grew (365 blocks/s at 19.9M, 71 at
+/// 82.9M). Resolve the referenced ids instead: `find` is O(1), and a table
+/// removed in the same block is still present in the undo session's removed
+/// rows.
+fn table_id_map(
+    db: &Db,
+    full_snapshot: bool,
+    referenced: &BTreeSet<i64>,
+) -> HashMap<i64, (u64, u64, u64)> {
     let mut map = HashMap::new();
-    if let Ok(t) = db.table::<ContractTableRow>() {
+    let Ok(t) = db.table::<ContractTableRow>() else {
+        return map;
+    };
+    if full_snapshot {
         for r in t.iter() {
             map.insert(r.id().raw(), (r.code, r.scope, r.table));
         }
-        if !full_snapshot && let Some(ch) = t.last_undo_session_changes() {
-            for (id, r) in ch.removed_values {
-                map.entry(id).or_insert((r.code, r.scope, r.table));
-            }
+        return map;
+    }
+    let removed: HashMap<i64, (u64, u64, u64)> = t
+        .last_undo_session_changes()
+        .map(|ch| {
+            ch.removed_values
+                .into_iter()
+                .map(|(id, r)| (id, (r.code, r.scope, r.table)))
+                .collect()
+        })
+        .unwrap_or_default();
+    for id in referenced {
+        if let Some(r) = t.find(ObjectId::new(*id)) {
+            map.insert(*id, (r.code, r.scope, r.table));
+        } else if let Some(context) = removed.get(id) {
+            map.insert(*id, *context);
         }
     }
     map
 }
 
-/// Builds `cb_id -> perm_name` from live and (session-)removed permissions, for
-/// resolving a permission's parent name (the parent may be removed alongside it).
-fn permission_parent_names(db: &Db, full_snapshot: bool) -> HashMap<i64, u64> {
+/// Resolves `cb_id -> perm_name` for the permission parents a delta references.
+///
+/// Same reasoning as [`table_id_map`]: a delta only needs the parents of the
+/// permissions it emits, so resolve those through the `cb_id` index instead of
+/// scanning every permission on every block. A parent removed in the same block
+/// is still in the undo session's removed rows.
+fn permission_parent_names(
+    db: &Db,
+    full_snapshot: bool,
+    referenced: &BTreeSet<i64>,
+) -> HashMap<i64, u64> {
     let mut map = HashMap::new();
-    if let Ok(t) = db.table::<PermissionRow>() {
+    let Ok(t) = db.table::<PermissionRow>() else {
+        return map;
+    };
+    if full_snapshot {
         for r in t.iter() {
             map.insert(r.cb_id, r.perm_name);
         }
-        if !full_snapshot && let Some(ch) = t.last_undo_session_changes() {
-            for (_id, r) in ch.removed_values {
-                map.entry(r.cb_id).or_insert(r.perm_name);
-            }
+        return map;
+    }
+    let removed: HashMap<i64, u64> = t
+        .last_undo_session_changes()
+        .map(|ch| {
+            ch.removed_values
+                .into_iter()
+                .map(|(_id, r)| (r.cb_id, r.perm_name))
+                .collect()
+        })
+        .unwrap_or_default();
+    for cb_id in referenced {
+        if let Ok(Some(r)) = db.find_by::<PermissionRow, PermByCbId>(cb_id) {
+            map.insert(*cb_id, r.perm_name);
+        } else if let Some(name) = removed.get(cb_id) {
+            map.insert(*cb_id, *name);
         }
     }
     map
@@ -733,8 +861,16 @@ fn frame_table(out: &mut Ser, name: &str, rows: &Rows) {
 /// session's per-block changes. `chain_id` supplies the one `global_property`
 /// field the arena does not store.
 pub(crate) fn pack_deltas(db: &Db, full_snapshot: bool, chain_id: &[u8; 32]) -> Vec<u8> {
-    let tid_map = table_id_map(db, full_snapshot);
-    let parent_names = permission_parent_names(db, full_snapshot);
+    // Resolve only the table and permission-parent ids this delta references.
+    // Scanning the whole table on every block made this O(live state) per
+    // block, which is what slowed a long replay down as the chain grew.
+    let (referenced_tables, referenced_parents) = if full_snapshot {
+        (BTreeSet::new(), BTreeSet::new())
+    } else {
+        referenced_delta_ids(db)
+    };
+    let tid_map = table_id_map(db, full_snapshot, &referenced_tables);
+    let parent_names = permission_parent_names(db, full_snapshot, &referenced_parents);
 
     // Build every table's rows first so num_tables can count the non-empty ones.
     let mut per_table: HashMap<&str, Rows> = HashMap::new();
@@ -946,6 +1082,8 @@ mod tests {
         AccountMetaRow,
         ContractIndexDoubleRow,
         ContractIndexLongDoubleRow,
+        ContractKeyValueRow,
+        ContractTableRow,
         DeferredTransactionRow,
         PermissionRow,
         ProtocolFeatureRow,
@@ -1076,6 +1214,57 @@ mod tests {
             .map(|(present, payload)| (*present, metadata_name(payload)))
             .collect();
         assert_eq!(rows, vec![(true, 30), (true, 10), (false, 20), (true, 40)]);
+    }
+
+    // A contract row and the table it belongs to can be removed in the same
+    // block. The delta must still resolve the table's (code, scope, table) from
+    // the undo session's removed rows, not from live state: resolving only the
+    // referenced ids is what keeps delta packing off the O(live state) path.
+    #[test]
+    fn delta_resolves_a_table_removed_in_the_same_block() {
+        let mut db = crate::build_registered_db().unwrap();
+        let table_id = db
+            .create::<ContractTableRow>(|row| {
+                row.code = 11;
+                row.scope = 22;
+                row.table = 33;
+            })
+            .unwrap()
+            .id();
+        let row_id = db
+            .create::<ContractKeyValueRow>(|row| {
+                row.t_id = table_id.raw() as i64;
+                row.primary_key = 7;
+                row.payer = 44;
+            })
+            .unwrap()
+            .id();
+
+        db.start_undo_session();
+        db.remove::<ContractKeyValueRow>(row_id).unwrap();
+        db.remove::<ContractTableRow>(table_id).unwrap();
+
+        let tables = unpack_tables(&pack_deltas(&db, false, &[0; 32]));
+        let contract_row = tables
+            .iter()
+            .find(|table| table.name == "contract_row")
+            .expect("the removed contract row is emitted");
+        assert_eq!(contract_row.rows.len(), 1);
+        let (present, payload) = &contract_row.rows[0];
+        assert!(!present, "the row is a removal");
+        // version, code, scope, table, primary_key, payer, value length
+        let mut pos = 0;
+        assert_eq!(read_uvar(payload, &mut pos), 0);
+        let field = |pos: &mut usize| {
+            let v = u64::from_le_bytes(payload[*pos..*pos + 8].try_into().unwrap());
+            *pos += 8;
+            v
+        };
+        assert_eq!(field(&mut pos), 11, "code resolved from the removed table");
+        assert_eq!(field(&mut pos), 22, "scope resolved from the removed table");
+        assert_eq!(field(&mut pos), 33, "table resolved from the removed table");
+        assert_eq!(field(&mut pos), 7);
+        assert_eq!(field(&mut pos), 44);
     }
 
     #[test]
