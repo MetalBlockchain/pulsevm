@@ -190,6 +190,14 @@ failure and a body `code` equal to it:
 | `get_block_info` with a `block_num` that is not a number (a block id, say) | 400 | `invalid_http_request` (3200006) |
 | Keys do not satisfy the declared authorization (`get_required_keys`) | 401 | `unsatisfied_authorization` (3090003) |
 | Keys do not satisfy the declared authorization (a push route) | 500 | `unsatisfied_authorization` (3090003) |
+| Contract `eosio_assert` failure | 500 | `eosio_assert_message_exception` (3050003) |
+| Contract `eosio_assert_code` failure | 500 | `eosio_assert_code_exception` (3050004) |
+| Missing required authority inside action execution (`require_auth` / `require_auth2`) | 500 | `missing_auth_exception` (3090004) |
+| Account name already exists (`newaccount`) | 500 | `account_name_exists_exception` (3050001) |
+| Transaction or account RAM limit exceeded | 500 | `ram_usage_exceeded` (3080001) |
+| Transaction or account NET limit exceeded | 500 | `tx_net_usage_exceeded` (3080002) |
+| Transaction or account CPU limit exceeded | 500 | `tx_cpu_usage_exceeded` (3080004) |
+| Wall-clock transaction deadline exceeded | 500 | `deadline_exception` (3080006) |
 | Transaction expired (see the note on idle chains below) | 500 | `expired_tx_exception` (3040005) |
 | Expiration too far ahead | 500 | `tx_exp_too_far_exception` (3040006) |
 | Duplicate of an already included transaction | 409 | `tx_duplicate` (3040008) |

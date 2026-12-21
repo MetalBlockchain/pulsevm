@@ -36,6 +36,13 @@ pub const TRANSACTION_EXCEPTION: LeapError = LeapError {
     name: "transaction_exception",
     what: "Transaction exception",
 };
+pub const ACCOUNT_NAME_EXISTS: LeapError = LeapError {
+    http: 500,
+    message: "Internal Service Error",
+    code: 3_050_001,
+    name: "account_name_exists_exception",
+    what: "Account name already exists",
+};
 /// A contract's `eosio_assert` failed. nodeos reports this as its own type, and
 /// clients branch on 3050003 to tell "the contract refused" from "the node
 /// refused", so a blanket `transaction_exception` is not interchangeable.
@@ -45,6 +52,13 @@ pub const EOSIO_ASSERT_MESSAGE: LeapError = LeapError {
     code: 3_050_003,
     name: "eosio_assert_message_exception",
     what: "eosio_assert_message assertion failure",
+};
+pub const EOSIO_ASSERT_CODE: LeapError = LeapError {
+    http: 500,
+    message: "Internal Service Error",
+    code: 3_050_004,
+    name: "eosio_assert_code_exception",
+    what: "eosio_assert_code assertion failure",
 };
 /// The transaction's declared authorization is not satisfied by the keys it
 /// carries. Distinct from [`UNSATISFIED_AUTHORIZATION`], which is the
@@ -56,7 +70,14 @@ pub const MISSING_AUTH: LeapError = LeapError {
     name: "missing_auth_exception",
     what: "Missing required authority",
 };
-/// The transaction's NET usage exceeds the block's remaining NET budget.
+pub const RAM_USAGE_EXCEEDED: LeapError = LeapError {
+    http: 500,
+    message: "Internal Service Error",
+    code: 3_080_001,
+    name: "ram_usage_exceeded",
+    what: "Account using more than allotted RAM usage",
+};
+/// The transaction's NET usage exceeds the transaction or account NET limit.
 pub const TX_NET_USAGE_EXCEEDED: LeapError = LeapError {
     http: 500,
     message: "Internal Service Error",
@@ -64,13 +85,20 @@ pub const TX_NET_USAGE_EXCEEDED: LeapError = LeapError {
     name: "tx_net_usage_exceeded",
     what: "Transaction exceeded the current network usage limit imposed on the transaction",
 };
-/// The transaction's CPU usage exceeds the block's remaining CPU budget.
+/// The transaction's CPU usage exceeds the transaction or account CPU limit.
 pub const TX_CPU_USAGE_EXCEEDED: LeapError = LeapError {
     http: 500,
     message: "Internal Service Error",
     code: 3_080_004,
     name: "tx_cpu_usage_exceeded",
     what: "Transaction exceeded the current CPU usage limit imposed on the transaction",
+};
+pub const DEADLINE_EXCEPTION: LeapError = LeapError {
+    http: 500,
+    message: "Internal Service Error",
+    code: 3_080_006,
+    name: "deadline_exception",
+    what: "Transaction took too long",
 };
 pub const EXPIRED_TX: LeapError = LeapError {
     http: 500,
@@ -183,10 +211,14 @@ pub const NOT_IMPLEMENTED: LeapError = LeapError {
 
 const ALL: &[&LeapError] = &[
     &TRANSACTION_EXCEPTION,
+    &ACCOUNT_NAME_EXISTS,
     &EOSIO_ASSERT_MESSAGE,
+    &EOSIO_ASSERT_CODE,
     &MISSING_AUTH,
+    &RAM_USAGE_EXCEEDED,
     &TX_NET_USAGE_EXCEEDED,
     &TX_CPU_USAGE_EXCEEDED,
+    &DEADLINE_EXCEPTION,
     &EXPIRED_TX,
     &TX_EXP_TOO_FAR,
     &INVALID_REF_BLOCK,

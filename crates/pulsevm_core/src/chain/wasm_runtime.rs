@@ -2109,7 +2109,7 @@ impl WasmRuntime {
                 if apply_context.cpu_limit_is_due_to_block()? {
                     Err(ChainError::BlockResourceExhausted(message))
                 } else {
-                    Err(ChainError::ApplyError(message))
+                    Err(ChainError::TxCpuUsageExceeded(message))
                 }
             }
         }

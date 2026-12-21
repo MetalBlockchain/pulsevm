@@ -99,7 +99,7 @@ impl Transaction {
         pulse_assert(
             self.header.expiration().sec_since_epoch()
                 >= block_timestamp.to_time_point().sec_since_epoch(),
-            ChainError::TransactionError(format!(
+            ChainError::ExpiredTransaction(format!(
                 "transaction expired at {}",
                 self.header.expiration.to_eos_string()
             )),

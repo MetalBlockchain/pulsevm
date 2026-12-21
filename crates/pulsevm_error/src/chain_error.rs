@@ -33,6 +33,18 @@ pub enum ChainError {
     SignatureRecoverError(String),
     #[error("transaction error: {0}")]
     TransactionError(String),
+    #[error("transaction error: {0}")]
+    ExpiredTransaction(String),
+    #[error("transaction error: {0}")]
+    TxExpTooFar(String),
+    #[error("transaction error: {0}")]
+    AccountNameExists(String),
+    #[error("transaction error: {0}")]
+    TxNetUsageExceeded(String),
+    #[error("transaction error: {0}")]
+    TxCpuUsageExceeded(String),
+    #[error("{0}")]
+    RamUsageExceeded(String),
     /// This block's CPU or NET budget is spent, so the transaction cannot go
     /// into *this* block. The transaction itself is fine and belongs in the
     /// next one: a producer must keep it in the pool instead of failing and
@@ -52,8 +64,14 @@ pub enum ChainError {
     WasmRuntimeError(String),
     #[error("apply error: {0}")]
     ApplyError(String),
+    #[error("apply error: {0}")]
+    EosioAssertMessage(String),
+    #[error("apply error: {0}")]
+    EosioAssertCode(String),
     #[error("database error: {0}")]
     DatabaseError(String),
+    #[error("database error: {0}")]
+    DuplicateTransaction(String),
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
     #[error("serialization error: {0}")]
@@ -119,7 +137,7 @@ impl From<RuntimeError> for ChainError {
 
 impl From<ChainError> for RuntimeError {
     fn from(err: ChainError) -> Self {
-        RuntimeError::new(err.to_string())
+        RuntimeError::user(Box::new(err))
     }
 }
 

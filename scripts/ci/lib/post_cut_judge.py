@@ -226,6 +226,14 @@ def judge_election(doc):
     # (the contract refuses to propose a schedule with no validator), which is
     # why this is recorded as a known-open bug rather than a green gate
     # (Paul, 2026-12-16).
+    # Paul, 2026-12-21: an actual halt when #122 was NOT even reached must
+    # fail the job instead of passing as a known-failing warning.
+    if not doc.get("reproduces_122"):
+        if doc.get("still_producing") is False or blocks < 12:
+            raise JudgeError(
+                f"B03 halted ({blocks} blocks) without reaching #122 "
+                "(reproduces_122 is false)"
+            )
     _require(doc.get("reproduces_122") is True,
              "B03 did not reproduce #122: the fixture never proposed a schedule "
              "that removes every validator, so continued production proves "
@@ -241,6 +249,26 @@ def judge_election(doc):
         "ELECTION_HALT_REPRODUCED: only "
         f"{blocks} blocks in the 2 min after the election boundary and no WARN "
         "refusing the promotion (B03, #122)")
+
+
+def judge_election_not_halted_unreached(doc):
+    """Fail directly when B03 actually halted without even reaching #122.
+
+    When the fixture cannot propose an empty/validatorless schedule
+    (reproduces_122 is False), a chain that halts anyway is a real regression
+    and must fail red rather than be swallowed by known-failing (#122).
+    """
+    _require(isinstance(doc, dict), "election evidence must be a JSON object")
+    if doc.get("reproduces_122") is True:
+        return {"passed": True, "reproduces_122": True}
+    blocks = doc.get("blocks_in_2min_after_boundary")
+    _require(isinstance(blocks, int), "election evidence needs blocks_in_2min_after_boundary")
+    _require(
+        doc.get("still_producing") is True and blocks >= 12,
+        f"B03 halted ({blocks} blocks, still_producing={doc.get('still_producing')!r}) "
+        "without reaching #122 (reproduces_122 is false)",
+    )
+    return {"passed": True, "reproduces_122": False, "blocks_in_2min_after_boundary": blocks}
 
 
 def judge_msig_points(doc):
@@ -504,6 +532,18 @@ def self_test():
                                   "schedule_versions": [0, 1],
                                   "still_producing": True,
                                   "reproduces_122": False}), False)
+    check("halt without reproducing #122 fails unreached check",
+          lambda: judge_election_not_halted_unreached(
+              {"blocks_in_2min_after_boundary": 0,
+               "schedule_versions": [0, 1],
+               "still_producing": False,
+               "reproduces_122": False}), False)
+    check("continued production without reproducing #122 passes unreached check",
+          lambda: judge_election_not_halted_unreached(
+              {"blocks_in_2min_after_boundary": 24,
+               "schedule_versions": [0, 1],
+               "still_producing": True,
+               "reproduces_122": False}), True)
 
     check("msig points at Paul's totals pass",
           lambda: judge_msig_points({"propose_points": dict(MSIG_PROPOSE_POINTS)}), True)
@@ -576,7 +616,9 @@ def self_test():
 
 
 JUDGES = {"cpu": judge_cpu_burst, "liveness": judge_liveness,
-          "election": judge_election, "msig-points": judge_msig_points,
+          "election": judge_election,
+          "election-not-halted-unreached": judge_election_not_halted_unreached,
+          "msig-points": judge_msig_points,
           "b18-cap": judge_b18_cap, "c07": judge_c07,
           "c13-nodes": judge_c13_nodes}
 

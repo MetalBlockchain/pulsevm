@@ -69,10 +69,15 @@ For a new packed transaction, `RpcService::admit_transaction` performs:
    pass, as at execution.
 4. Still on the blocking pool, take the controller write lock and execute the
    transaction speculatively against the node's current state, rolling back the
-   arena session on both success and failure. The node's own pooled
-   transactions are replayed ahead of it inside that same rolled-back session,
-   so a transaction that depends on one already admitted is preflighted against
-   the state it will actually see — as nodeos does with its pending block. A
+   arena session on both success and failure. If that direct attempt fails with
+   a state-dependent error, dependency-matched transactions from the node's
+   pool (including any currently detached build/verify batches, scanned
+   newest-first up to `MAX_PREFLIGHT_POOL_SCAN = 2,048` and capped at
+   `MAX_PREFLIGHT_POOL_REPLAY = 64` matched dependencies) are replayed ahead of
+   it inside the same rolled-back session, so a transaction that depends on one
+   already admitted is preflighted against the state it will actually see — as
+   nodeos does with its pending block. Unrelated pooled traffic (and failing
+   pushes with no matching dependencies) pay zero pool replays. Any remaining
    failure is refused to the sender with the nodeos exception type for that
    failure and never enters the mempool. A transaction that is valid but does
    not fit the pending block is admitted: it belongs in a later block.
@@ -266,6 +271,8 @@ signature recovery, database reads, and scheduling.
   ingress nodes, is needed before making sustained-throughput claims.
 - The admission window check deducts the payer's outstanding node-local
   subjective bill (`#86`) before signature recovery, matching the budget
-  execution enforces. There is deliberately no per-payer pending bound:
-  legitimate high-volume senders keep dozens of transactions in flight, and the
-  bill-aware window check makes such a bound redundant.
+  execution enforces. There is no per-payer pending bound, and note that pushes
+  refused by speculative preflight are rolled back before billing (`0` on-chain
+  and `0` subjective bill): the subjective bill bounds transactions that passed
+  preflight and failed later at block build, not pushes refused at preflight
+  (see `docs/resource-model.md` §5.2).

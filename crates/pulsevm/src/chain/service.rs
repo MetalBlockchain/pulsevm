@@ -69,13 +69,17 @@ use crate::{
         IssueTxResponse,
         TransactionStatus,
         leap_error::{
+            ACCOUNT_NAME_EXISTS,
             ACCOUNT_QUERY,
             BLOCK_ID_TYPE,
             CONTRACT_TABLE_QUERY,
+            DEADLINE_EXCEPTION,
+            EOSIO_ASSERT_CODE,
             EOSIO_ASSERT_MESSAGE,
             EXPIRED_TX,
             MISSING_AUTH,
             PACKED_TRANSACTION_TYPE,
+            RAM_USAGE_EXCEEDED,
             TRANSACTION_EXCEPTION,
             TX_CPU_USAGE_EXCEEDED,
             TX_DUPLICATE,
@@ -219,34 +223,28 @@ pub struct RpcService {
 }
 
 /// Give a transaction-path failure the nodeos exception type clients branch
-/// on. The classification keys on the variant and, for the few admission
-/// rules that share `TransactionError`, on the message the rule raises (the
-/// service tests drive each one through real admission). Anything unclassified
-/// stays an untyped error rather than being reported as the client's fault.
+/// on. Anything unclassified stays an untyped error rather than being reported
+/// as the client's fault.
 pub(crate) fn admission_error(error: ChainError) -> ErrorObjectOwned {
     let typed = match &error {
         ChainError::AuthorizationError(_) => Some(&UNSATISFIED_AUTHORIZATION),
         ChainError::MissingAuthError(_) => Some(&MISSING_AUTH),
         ChainError::SerializationError(_) => Some(&PACKED_TRANSACTION_TYPE),
-        ChainError::TransactionError(message) if message.starts_with("transaction expired") => {
-            Some(&EXPIRED_TX)
-        }
-        ChainError::TransactionError(message)
-            if message.starts_with("transaction has too long lifetime") =>
-        {
-            Some(&TX_EXP_TOO_FAR)
-        }
+        ChainError::ExpiredTransaction(_) => Some(&EXPIRED_TX),
+        ChainError::TxExpTooFar(_) => Some(&TX_EXP_TOO_FAR),
+        ChainError::AccountNameExists(_) => Some(&ACCOUNT_NAME_EXISTS),
         // A contract's own assertion is its own nodeos type: clients branch on
         // 3050003 to tell "the contract refused" from "the node refused", and a
         // blanket transaction_exception is not interchangeable (Paul,
         // 2026-12-16).
-        ChainError::ApplyError(message) | ChainError::WasmRuntimeError(message)
-            if message.contains("eosio assert failed") =>
-        {
-            Some(&EOSIO_ASSERT_MESSAGE)
-        }
-        // The block's remaining budget, not the transaction's own limit: nodeos
-        // reports these as the resource-specific types.
+        ChainError::EosioAssertMessage(_) => Some(&EOSIO_ASSERT_MESSAGE),
+        ChainError::EosioAssertCode(_) => Some(&EOSIO_ASSERT_CODE),
+        ChainError::RamUsageExceeded(_) => Some(&RAM_USAGE_EXCEEDED),
+        ChainError::TxNetUsageExceeded(_) => Some(&TX_NET_USAGE_EXCEEDED),
+        ChainError::TxCpuUsageExceeded(_) => Some(&TX_CPU_USAGE_EXCEEDED),
+        ChainError::DeadlineError(_) => Some(&DEADLINE_EXCEPTION),
+        ChainError::DuplicateTransaction(_) => Some(&TX_DUPLICATE),
+        // The block's remaining budget, not the transaction's own limit.
         ChainError::BlockResourceExhausted(message)
             if message.contains("NET") || message.contains("space left in block") =>
         {
@@ -255,24 +253,42 @@ pub(crate) fn admission_error(error: ChainError) -> ErrorObjectOwned {
         ChainError::BlockResourceExhausted(message) if message.contains("CPU") => {
             Some(&TX_CPU_USAGE_EXCEEDED)
         }
-        ChainError::TransactionError(message) if message.contains("net usage is too high") => {
-            Some(&TX_NET_USAGE_EXCEEDED)
-        }
-        ChainError::TransactionError(message) if message.contains("CPU usage is too high") => {
-            Some(&TX_CPU_USAGE_EXCEEDED)
-        }
         ChainError::TransactionError(_)
         | ChainError::ApplyError(_)
         | ChainError::WasmRuntimeError(_)
         | ChainError::ActionValidationError(_)
-        | ChainError::DeadlineError(_)
         | ChainError::BlockResourceExhausted(_) => Some(&TRANSACTION_EXCEPTION),
-        ChainError::DatabaseError(message) if message == "duplicate tx" => Some(&TX_DUPLICATE),
         _ => None,
     };
     match typed {
         Some(typed) => typed.rpc_error(error.to_string()),
         None => error.into(),
+    }
+}
+
+/// Whether a direct preflight failure could plausibly succeed if replayed on
+/// top of earlier pooled transactions (e.g. an account/balance/stake created
+/// by a still-unbuilt transaction in the mempool). Static failures (expiry,
+/// duplicate, malformed encoding, deadline) can never become valid from pool
+/// state and must not trigger any pool scan or replay.
+fn is_pool_recoverable_error(error: &ChainError) -> bool {
+    match error {
+        ChainError::ExpiredTransaction(_)
+        | ChainError::TxExpTooFar(_)
+        | ChainError::DuplicateTransaction(_)
+        | ChainError::SerializationError(_)
+        | ChainError::DeadlineError(_)
+        | ChainError::BlockError(_)
+        | ChainError::InternalError(_)
+        | ChainError::FatalConsistency(_) => false,
+        ChainError::TransactionError(message) => {
+            !message.starts_with("context-free actions cannot have authorizations")
+                && !message.starts_with("transaction must have at least one authorization")
+                && !message.starts_with("delay larger than 0 not supported")
+                && !message.starts_with("packed_transaction is too big")
+                && !message.starts_with("cannot bill CPU time less than the minimum")
+        }
+        _ => true,
     }
 }
 
@@ -757,19 +773,11 @@ impl RpcService {
             }
         }
 
-        // Snapshot the pooled transactions so the speculative preflight can
-        // replay them ahead of this one. A transaction that depends on one
-        // already admitted then sees the state it will actually execute
-        // against, as nodeos does with its pending block.
-        let pending_pool: Vec<PackedTransaction> = {
-            let mempool = self.mempool.read().await;
-            mempool.transactions().cloned().collect()
-        };
-
         // Preflight is synchronous, performs database reads and signature
         // recovery, and has no await points. Run it on the blocking pool rather
-        // than holding an async read lock on a runtime worker. It does not
-        // execute WASM or open an undo session.
+        // than holding an async read lock on a runtime worker. Do not clone the
+        // mempool on this fast path: the pool is consulted only if the direct
+        // attempt fails with a state-dependent error.
         let admission_state = self
             .admission_state
             .read()
@@ -778,7 +786,7 @@ impl RpcService {
         let controller = self.controller.clone();
         let metrics = self.admission_metrics.clone();
         let trx_for_exec = packed_trx.clone();
-        let execution = tokio::task::spawn_blocking(move || {
+        let direct_execution = tokio::task::spawn_blocking(move || {
             let pending_block_timestamp = TimePoint::now().into();
             match admission_state {
                 Some(state) => {
@@ -808,16 +816,11 @@ impl RpcService {
                 }
             }
             // Like nodeos, execute the transaction speculatively against this
-            // node's current state before admitting it. A failure is refused to
-            // the sender now rather than turning into a non-final status later.
-            // A transaction that is valid but does not fit the pending block is
-            // admitted: it belongs in a later block.
+            // node's current state before admitting it. A transaction that is
+            // valid but does not fit the pending block is admitted: it belongs
+            // in a later block.
             let mut controller = controller.blocking_write();
-            match controller.preflight_transaction_for_mempool(
-                &trx_for_exec,
-                &pending_block_timestamp,
-                &pending_pool,
-            ) {
+            match controller.preflight_direct_for_mempool(&trx_for_exec, &pending_block_timestamp) {
                 Ok(()) => Ok(()),
                 Err(error) if error.is_block_resource_exhausted() => Ok(()),
                 Err(error) => Err(error),
@@ -827,12 +830,59 @@ impl RpcService {
         .map_err(|e| {
             ChainError::InternalError(format!("transaction execution task failed: {e}"))
         })?;
-        match execution {
-            Ok(_) => {}
+        match direct_execution {
+            Ok(()) => {}
             Err(error) if error.is_fatal_consistency() => {
                 crate::abort_on_fatal_consistency("transaction admission", &error)
             }
-            Err(error) => return Err(error),
+            Err(direct_error) if !is_pool_recoverable_error(&direct_error) => {
+                return Err(direct_error);
+            }
+            Err(direct_error) => {
+                // Only inspect matching pooled dependencies (including any
+                // detached build/verify batches) if the direct check failed in
+                // a way earlier pooled transactions could resolve. Unrelated
+                // failing pushes find zero matches and pay zero extra replays.
+                let matching_pool = {
+                    let lock_started = Instant::now();
+                    let mempool = self.mempool.read().await;
+                    self.admission_metrics.record_mempool_wait(lock_started);
+                    mempool.matching_pending_for_preflight(
+                        &packed_trx,
+                        pulsevm_core::controller::MAX_PREFLIGHT_POOL_SCAN,
+                        pulsevm_core::controller::MAX_PREFLIGHT_POOL_REPLAY,
+                    )
+                };
+                if matching_pool.is_empty() {
+                    return Err(direct_error);
+                }
+                let controller = self.controller.clone();
+                let trx_for_exec = packed_trx.clone();
+                let pool_execution = tokio::task::spawn_blocking(move || {
+                    let pending_block_timestamp = TimePoint::now().into();
+                    let mut controller = controller.blocking_write();
+                    match controller.preflight_with_pending_for_mempool(
+                        &trx_for_exec,
+                        &pending_block_timestamp,
+                        &matching_pool,
+                    ) {
+                        Ok(()) => Ok(()),
+                        Err(error) if error.is_block_resource_exhausted() => Ok(()),
+                        Err(_) => Err(direct_error),
+                    }
+                })
+                .await
+                .map_err(|e| {
+                    ChainError::InternalError(format!("transaction execution task failed: {e}"))
+                })?;
+                match pool_execution {
+                    Ok(()) => {}
+                    Err(error) if error.is_fatal_consistency() => {
+                        crate::abort_on_fatal_consistency("transaction admission", &error)
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
         }
 
         let lock_started = Instant::now();
@@ -885,7 +935,7 @@ impl RpcService {
                 .await
         }
         .await;
-        self.restore_batch(guard.take()).await;
+        self.restore_batch(&mut guard).await;
         match result {
             Ok(outcome) => {
                 // Failures are advisory detail on the still-admitted
@@ -944,13 +994,16 @@ impl RpcService {
             let mut controller = self.controller.write().await;
             controller.verify_block(block, guard.batch_mut()).await
         };
-        self.restore_batch(guard.take()).await;
+        self.restore_batch(&mut guard).await;
         result
     }
 
-    /// Put a detached batch back into the live pool.
-    async fn restore_batch(&self, batch: pulsevm_core::mempool::MempoolBatch) {
-        self.mempool.write().await.finish_batch(batch);
+    /// Put a detached batch back into the live pool. The mempool lock is
+    /// acquired before taking ownership out of `guard`, so a future cancelled
+    /// while waiting on the lock still restores the batch via `Drop`.
+    async fn restore_batch(&self, guard: &mut BatchGuard) {
+        let mut mempool = self.mempool.write().await;
+        mempool.finish_batch(guard.take());
     }
 }
 
@@ -999,10 +1052,13 @@ impl Drop for BatchGuard {
         let Some(batch) = self.batch.take() else {
             return;
         };
+        if let Ok(mut mempool) = self.mempool.try_write() {
+            mempool.finish_batch(batch);
+            return;
+        }
         let mempool = self.mempool.clone();
-        // Cancelled mid-build: put the transactions back so the pool keeps
-        // draining. Outside a runtime there is nothing to schedule the restore
-        // on, and the batch is dropped with the guard.
+        // Cancelled mid-build while the mempool lock is busy: schedule the
+        // restore so the pool keeps draining.
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 mempool.write().await.finish_batch(batch);
@@ -1402,8 +1458,9 @@ impl RpcService {
         // whatever happens to the relay. Answering 500 here told the sender
         // their transaction had failed when it was admitted and would be
         // built (Paul, 2026-12-16). A failed relay only costs propagation:
-        // the sender can re-push, and gossip from any other node still
-        // reaches the producers.
+        // re-pushing to this node returns 409 tx_duplicate, so a sender can
+        // push to another node, and if this node is a producer it still builds
+        // the transaction from its own pool.
         match Gossipable::new(GossipType::Transaction, packed_trx.clone()) {
             Ok(gossipable_msg) => {
                 if let Err(error) =
@@ -1752,6 +1809,8 @@ impl RpcService {
 mod tests {
     use super::*;
     use pulsevm_core::{
+        ACTIVE_NAME,
+        PULSE_NAME,
         authority::{
             Authority,
             KeyWeight,
@@ -1765,6 +1824,7 @@ mod tests {
         },
         transaction::{
             Action,
+            SignedTransaction,
             TransactionHeader,
         },
     };
@@ -1828,6 +1888,15 @@ mod tests {
             account,
             chain_id,
         )
+    }
+
+    fn newaccount_tx_with_auth_key(
+        creator_signer: &PrivateKey,
+        auth_key: &PrivateKey,
+        account: &str,
+        chain_id: &Id,
+    ) -> PackedTransaction {
+        newaccount_tx_from_creator(auth_key, creator_signer, PULSE_NAME, account, chain_id)
     }
 
     fn newaccount_tx_from_creator(
@@ -2191,8 +2260,8 @@ mod tests {
             push_code,
             &push_json,
             500,
-            3_040_000,
-            "transaction_exception",
+            3_050_001,
+            "account_name_exists_exception",
         );
         assert!(
             push_json["error"]["details"][0]["message"]
@@ -3950,10 +4019,14 @@ mod tests {
     #[test]
     fn admission_errors_classify_to_nodeos_exceptions() {
         use crate::api::leap_error::{
+            ACCOUNT_NAME_EXISTS,
+            DEADLINE_EXCEPTION,
+            EOSIO_ASSERT_CODE,
             EOSIO_ASSERT_MESSAGE,
             EXPIRED_TX,
             LeapError,
             MISSING_AUTH,
+            RAM_USAGE_EXCEEDED,
             TRANSACTION_EXCEPTION,
             TX_CPU_USAGE_EXCEEDED,
             TX_DUPLICATE,
@@ -3963,17 +4036,17 @@ mod tests {
         };
         let classify = |error: ChainError| LeapError::from_rpc(&admission_error(error));
         assert_eq!(
-            classify(ChainError::TransactionError("transaction expired".into())),
+            classify(ChainError::ExpiredTransaction("transaction expired".into())),
             Some(&EXPIRED_TX)
         );
         assert_eq!(
-            classify(ChainError::TransactionError(
+            classify(ChainError::TxExpTooFar(
                 "transaction has too long lifetime".into()
             )),
             Some(&TX_EXP_TOO_FAR)
         );
         assert_eq!(
-            classify(ChainError::DatabaseError("duplicate tx".into())),
+            classify(ChainError::DuplicateTransaction("duplicate tx".into())),
             Some(&TX_DUPLICATE)
         );
         assert_eq!(
@@ -3985,16 +4058,50 @@ mod tests {
             Some(&MISSING_AUTH)
         );
         assert_eq!(
+            classify(ChainError::AccountNameExists(
+                "cannot create account named alice, as that name is already taken".into()
+            )),
+            Some(&ACCOUNT_NAME_EXISTS)
+        );
+        assert_eq!(
+            classify(ChainError::RamUsageExceeded(
+                "account alice has insufficient ram".into()
+            )),
+            Some(&RAM_USAGE_EXCEEDED)
+        );
+        assert_eq!(
+            classify(ChainError::TxNetUsageExceeded(
+                "transaction net usage is too high".into()
+            )),
+            Some(&TX_NET_USAGE_EXCEEDED)
+        );
+        assert_eq!(
+            classify(ChainError::TxCpuUsageExceeded(
+                "CPU limit of 100 exhausted during apply".into()
+            )),
+            Some(&TX_CPU_USAGE_EXCEEDED)
+        );
+        assert_eq!(
+            classify(ChainError::DeadlineError("deadline exceeded".into())),
+            Some(&DEADLINE_EXCEPTION)
+        );
+        assert_eq!(
             classify(ChainError::TransactionError("anything else".into())),
             Some(&TRANSACTION_EXCEPTION)
         );
         // A contract's own assertion is its own nodeos type, not a blanket
         // transaction_exception: clients branch on 3050003 (Paul, 2026-12-16).
         assert_eq!(
-            classify(ChainError::ApplyError(
+            classify(ChainError::EosioAssertMessage(
                 "eosio assert failed: overdrawn balance".into()
             )),
             Some(&EOSIO_ASSERT_MESSAGE)
+        );
+        assert_eq!(
+            classify(ChainError::EosioAssertCode(
+                "assertion failure with error code: 42".into()
+            )),
+            Some(&EOSIO_ASSERT_CODE)
         );
         assert_eq!(
             classify(ChainError::ApplyError("some other apply error".into())),
@@ -4603,5 +4710,299 @@ mod tests {
             replayed += 1;
         }
         assert!(replayed >= 50, "fixture shrank to {replayed} cases");
+    }
+
+    // Paul, 2026-12-21 #1: backoff must survive `take_all` / `finish_batch`
+    // through `build_block` so a failing pooled transaction is NOT retried on
+    // every block.
+    #[tokio::test]
+    async fn failing_pooled_transaction_backs_off_across_real_builds() {
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let first =
+            expiring_newaccount_tx(&genesis_key, "race", TimePointSec::maximum(), &chain_id);
+        let second = expiring_newaccount_tx(
+            &genesis_key,
+            "race",
+            TimePointSec::new(TimePointSec::maximum().sec_since_epoch() - 1),
+            &chain_id,
+        );
+        assert!(service.admit_transaction(first.clone()).await.unwrap());
+        assert!(service.admit_transaction(second.clone()).await.unwrap());
+
+        // Block 2 includes `first` and fails `second`, deferring its retry for
+        // `RETRY_BACKOFF_BLOCKS` (2) blocks: height 2 -> not_before 4.
+        let b2 = service.build_block().await.unwrap();
+        assert_eq!(b2.transactions.len(), 1);
+        {
+            let mut mp = mempool.write().await;
+            let mut controller = service.controller.write().await;
+            controller.accept_block(&b2.id().unwrap(), &mut mp).unwrap();
+        }
+        service.note_accepted_block(&b2);
+        {
+            let mp = mempool.read().await;
+            assert!(mp.contains(second.id()));
+            assert!(
+                !mp.is_retryable(second.id(), 3),
+                "height 3 must still be backed off after finish_batch"
+            );
+            assert!(
+                mp.is_retryable(second.id(), 4),
+                "height 4 must become retryable"
+            );
+        }
+
+        // Next build (height 3) skips `second` cleanly without re-executing it,
+        // and skips the empty block since the interval hasn't elapsed.
+        let b3 = service.build_block().await;
+        assert!(
+            matches!(b3, Err(ChainError::EmptyBlockSkipped(_))),
+            "backed-off transaction must not trigger an empty block every slot: {b3:?}"
+        );
+    }
+
+    // Paul, 2026-12-21 #2: cancelling `build_block` or `verify_block` while
+    // `restore_batch` awaits the mempool write lock must NOT drop the batch or
+    // leak reservations.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelling_verify_while_restore_awaits_mempool_lock_does_not_leak_batch() {
+        let (producer, _producer_pool, producer_key, producer_chain_id, _producer_temp) =
+            service_with_genesis();
+        let included = newaccount_tx(&producer_key, &producer_key, "blocktx", &producer_chain_id);
+        assert!(producer.admit_transaction(included).await.unwrap());
+        let block = producer.build_block().await.unwrap();
+
+        let (verifier, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let queued = newaccount_tx(&genesis_key, &genesis_key, "cancel", &chain_id);
+        assert!(verifier.admit_transaction(queued.clone()).await.unwrap());
+
+        // Hold the controller lock so `verify_block` detaches `batch` first and
+        // parks on `controller.write().await`. Then acquire `mempool.read()`
+        // before dropping `controller_guard`, so `verify_block` finishes and
+        // parks inside `restore_batch`'s `self.mempool.write().await` while
+        // still holding `queued` in `batch`.
+        let controller_guard = verifier.controller.write().await;
+        let verifying_service = verifier.clone();
+        let verifying_block = block.clone();
+        let mut verify =
+            tokio::spawn(async move { verifying_service.verify_block(&verifying_block).await });
+        wait_for_batch_detach(&mempool).await;
+
+        let mempool_blocker = mempool.read().await;
+        drop(controller_guard);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!verify.is_finished());
+
+        // Cancel `verify_block` while it is parked at `restore_batch`.
+        verify.abort();
+        let _ = (&mut verify).await;
+
+        // Release `mempool_blocker` so `BatchGuard::drop`'s spawned restore can run.
+        drop(mempool_blocker);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if mempool.read().await.has_transactions() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("BatchGuard must restore the batch even when cancelled at restore_batch");
+
+        // `queued` is back in the live pool, not leaked in `reserved_ids`.
+        assert!(mempool.read().await.contains(queued.id()));
+        let built = verifier.build_block().await.unwrap();
+        assert_eq!(built.transactions.len(), 1);
+        assert_eq!(built.transactions[0].transaction_id(), queued.id());
+    }
+
+    // Paul, 2026-12-21 #3: dependent pairs must still be admitted with >16
+    // unrelated transactions in between and while the predecessor sits in a
+    // detached batch during build/verify.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dependent_pair_admitted_past_sixteen_unrelated_and_while_detached() {
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let creator_key = PrivateKey::random();
+        let alice_create =
+            newaccount_tx_with_auth_key(&genesis_key, &creator_key, "depalice", &chain_id);
+        assert!(
+            service
+                .admit_transaction(alice_create.clone())
+                .await
+                .unwrap()
+        );
+
+        // Fill 20 unrelated transactions in between.
+        for i in 0..20 {
+            let suffix = char::from(b'a' + (i as u8));
+            let unrelated = newaccount_tx(
+                &genesis_key,
+                &genesis_key,
+                &format!("unrela{suffix}"),
+                &chain_id,
+            );
+            assert!(service.admit_transaction(unrelated).await.unwrap());
+        }
+
+        // Detach the entire batch (simulating build_block waiting for slot).
+        let batch = mempool.write().await.take_all();
+        assert!(!mempool.read().await.has_transactions());
+
+        // A transaction authorized by `depalice` (whose creation is >20
+        // entries back AND currently detached) must still be admitted.
+        let dependent = newaccount_tx_from_creator(
+            &genesis_key,
+            &creator_key,
+            Name::from_str("depalice").unwrap(),
+            "depchild",
+            &chain_id,
+        );
+        assert!(
+            service.admit_transaction(dependent.clone()).await.unwrap(),
+            "dependent transaction must be admitted past >16 unrelated and while detached"
+        );
+        mempool.write().await.finish_batch(batch);
+        assert!(mempool.read().await.contains(dependent.id()));
+    }
+
+    // Paul, 2026-12-21 #5: WASM `require_auth`, WASM `eosio_assert`, WASM CPU
+    // exhaustion, and `newaccount` duplicate return nodeos's exact exception
+    // codes over HTTP push_transaction.
+    #[tokio::test]
+    async fn push_transaction_reports_missing_auth_cpu_assert_and_name_exists_codes() {
+        use pulsevm_core::pulse_contract::SetCode;
+
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let contract = Name::from_str("tester").unwrap();
+        let create = newaccount_tx(&genesis_key, &genesis_key, "tester", &chain_id);
+        assert!(service.admit_transaction(create).await.unwrap());
+        let _block = build_and_accept(&service, &mempool).await;
+
+        // Deploy a small contract:
+        // - action `auth` -> calls require_auth("alice")
+        // - action `spin` -> infinite loop (exhausts transaction CPU)
+        // - action `fail` -> calls eosio_assert(0, "nope")
+        let alice_u64 = Name::from_str("alice").unwrap().as_u64();
+        let auth_u64 = Name::from_str("auth").unwrap().as_u64();
+        let spin_u64 = Name::from_str("spin").unwrap().as_u64();
+        let wat = format!(
+            r#"(module
+                (import "env" "require_auth" (func $require_auth (param i64)))
+                (import "env" "eosio_assert" (func $eosio_assert (param i32 i32)))
+                (memory (export "memory") 1)
+                (data (i32.const 16) "nope\00")
+                (func (export "apply") (param $r i64) (param $c i64) (param $a i64)
+                    (if (i64.eq (local.get $a) (i64.const {auth_u64}))
+                        (then
+                            (call $require_auth (i64.const {alice_u64}))
+                            (return)
+                        )
+                    )
+                    (if (i64.eq (local.get $a) (i64.const {spin_u64}))
+                        (then
+                            (loop $l (br $l))
+                        )
+                    )
+                    (call $eosio_assert (i32.const 0) (i32.const 16))
+                )
+            )"#
+        );
+        let wasm = pulsevm_core::wat2wasm(&wat).unwrap();
+        let setcode_action = Action::new(
+            PULSE_NAME,
+            Name::from_str("setcode").unwrap(),
+            SetCode {
+                account: contract,
+                vm_type: 0,
+                vm_version: 0,
+                code: std::sync::Arc::new(wasm.into()),
+            }
+            .pack()
+            .unwrap(),
+            vec![PermissionLevel::new(
+                contract.as_u64(),
+                ACTIVE_NAME.as_u64(),
+            )],
+        );
+        let exp = TimePointSec::new(TimePoint::now().sec_since_epoch() + 60);
+        let setcode_trx = SignedTransaction::new(
+            Transaction::new(
+                TransactionHeader::new(exp, 0, 0, 0u32.into(), 0, 0u32.into()),
+                vec![],
+                vec![setcode_action],
+            ),
+            Vec::new(),
+            vec![],
+        )
+        .sign(&genesis_key, &chain_id)
+        .unwrap();
+        let setcode_packed = PackedTransaction::from_signed_transaction(setcode_trx).unwrap();
+        assert!(service.admit_transaction(setcode_packed).await.unwrap());
+        let _block = build_and_accept(&service, &mempool).await;
+
+        let push_action = |action: &str, max_cpu_ms: u8| {
+            let act = Action::new(
+                contract,
+                Name::from_str(action).unwrap(),
+                vec![],
+                vec![PermissionLevel::new(
+                    PULSE_NAME.as_u64(),
+                    ACTIVE_NAME.as_u64(),
+                )],
+            );
+            let signed = SignedTransaction::new(
+                Transaction::new(
+                    TransactionHeader::new(exp, 0, 0, 0u32.into(), max_cpu_ms, 0u32.into()),
+                    vec![],
+                    vec![act],
+                ),
+                Vec::new(),
+                vec![],
+            )
+            .sign(&genesis_key, &chain_id)
+            .unwrap();
+            PackedTransaction::from_signed_transaction(signed).unwrap()
+        };
+
+        let (code, body) = nodeos_response(
+            &service,
+            "/v1/chain/push_transaction",
+            &push_body(&push_action("auth", 0)),
+        )
+        .await;
+        assert_typed(code, &body, 500, 3_090_004, "missing_auth_exception");
+
+        let (code, body) = nodeos_response(
+            &service,
+            "/v1/chain/push_transaction",
+            &push_body(&push_action("spin", 1)),
+        )
+        .await;
+        assert_typed(code, &body, 500, 3_080_004, "tx_cpu_usage_exceeded");
+
+        let (code, body) = nodeos_response(
+            &service,
+            "/v1/chain/push_transaction",
+            &push_body(&push_action("fail", 0)),
+        )
+        .await;
+        assert_typed(
+            code,
+            &body,
+            500,
+            3_050_003,
+            "eosio_assert_message_exception",
+        );
+
+        let dup_account = expiring_newaccount_tx(&genesis_key, "tester", exp, &chain_id);
+        let (code, body) = nodeos_response(
+            &service,
+            "/v1/chain/push_transaction",
+            &push_body(&dup_account),
+        )
+        .await;
+        assert_typed(code, &body, 500, 3_050_001, "account_name_exists_exception");
     }
 }

@@ -127,10 +127,10 @@ pub(super) fn try_execute_xpr_mechanics_from_block(
     let pending_time: TimePoint = (*pending).into();
     let max_lifetime = db.chain_config()?.max_transaction_lifetime;
     if expiration < pending_time {
-        return Err(ChainError::TransactionError("transaction expired".into()));
+        return Err(ChainError::ExpiredTransaction("transaction expired".into()));
     }
     if expiration > pending_time + seconds(i64::from(max_lifetime)) {
-        return Err(ChainError::TransactionError(
+        return Err(ChainError::TxExpTooFar(
             "transaction has too long lifetime".into(),
         ));
     }
@@ -165,7 +165,7 @@ pub(super) fn try_execute_xpr_mechanics_from_block(
         &transaction_id.0.0,
         transaction.header.expiration().sec_since_epoch(),
     )
-    .map_err(|error| ChainError::DatabaseError(format!("duplicate tx: {error}")))?;
+    .map_err(|error| ChainError::DuplicateTransaction(format!("duplicate tx: {error}")))?;
 
     let action_digests = VecDeque::from([
         direct_action_receipt_digest(
@@ -242,10 +242,10 @@ pub(super) fn try_execute_xpr_bot_from_block(
     let pending_time: TimePoint = (*pending).into();
     let max_lifetime = db.chain_config()?.max_transaction_lifetime;
     if expiration < pending_time {
-        return Err(ChainError::TransactionError("transaction expired".into()));
+        return Err(ChainError::ExpiredTransaction("transaction expired".into()));
     }
     if expiration > pending_time + seconds(i64::from(max_lifetime)) {
-        return Err(ChainError::TransactionError(
+        return Err(ChainError::TxExpTooFar(
             "transaction has too long lifetime".into(),
         ));
     }
@@ -376,7 +376,7 @@ pub(super) fn try_execute_xpr_bot_from_block(
         &transaction_id.0.0,
         transaction.header.expiration().sec_since_epoch(),
     )
-    .map_err(|error| ChainError::DatabaseError(format!("duplicate tx: {error}")))?;
+    .map_err(|error| ChainError::DuplicateTransaction(format!("duplicate tx: {error}")))?;
 
     let mut ram_accounts = Vec::with_capacity(result.ram_deltas.len());
     for (account, delta) in &result.ram_deltas {
@@ -1728,7 +1728,7 @@ impl TransactionContext {
     pub fn record_transaction(&mut self, id: &Id, expiration: u32) -> Result<(), ChainError> {
         self.db
             .record_transaction(&id.0.0, expiration)
-            .map_err(|e| ChainError::DatabaseError(format!("duplicate tx: {}", e)))
+            .map_err(|e| ChainError::DuplicateTransaction(format!("duplicate tx: {}", e)))
     }
 
     pub fn add_executed_action_receipt_digest(&mut self, digest: Digest) -> Result<(), ChainError> {
@@ -1748,13 +1748,13 @@ impl TransactionContext {
         let max_transaction_lifetime = self.db.chain_config()?.max_transaction_lifetime;
 
         if expiration < pending_block_timestamp {
-            return Err(ChainError::TransactionError(
+            return Err(ChainError::ExpiredTransaction(
                 "transaction expired".to_string(),
             ));
         }
 
         if expiration > pending_block_timestamp + seconds(max_transaction_lifetime as i64) {
-            return Err(ChainError::TransactionError(
+            return Err(ChainError::TxExpTooFar(
                 "transaction has too long lifetime".to_string(),
             ));
         }
@@ -1909,12 +1909,12 @@ impl TransactionContext {
                     inner.trace.net_usage, inner.eager_net_limit
                 )));
             } else if inner.net_limit_due_to_greylist {
-                return Err(ChainError::TransactionError(format!(
+                return Err(ChainError::TxNetUsageExceeded(format!(
                     "greylisted transaction net usage is too high: {} > {}",
                     inner.trace.net_usage, inner.eager_net_limit
                 )));
             } else {
-                return Err(ChainError::TransactionError(format!(
+                return Err(ChainError::TxNetUsageExceeded(format!(
                     "transaction net usage is too high: {} > {}",
                     inner.trace.net_usage, inner.eager_net_limit
                 )));
@@ -1975,12 +1975,12 @@ impl TransactionContext {
                     inner.trace.receipt.cpu_usage_us, inner.cpu_limit
                 )));
             } else if inner.cpu_limit_due_to_greylist {
-                return Err(ChainError::TransactionError(format!(
+                return Err(ChainError::TxCpuUsageExceeded(format!(
                     "greylisted transaction CPU usage is too high: {} > {}",
                     inner.trace.receipt.cpu_usage_us, inner.cpu_limit
                 )));
             } else {
-                return Err(ChainError::TransactionError(format!(
+                return Err(ChainError::TxCpuUsageExceeded(format!(
                     "transaction CPU usage is too high: {} > {}",
                     inner.trace.receipt.cpu_usage_us, inner.cpu_limit
                 )));

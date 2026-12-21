@@ -160,9 +160,9 @@ jobs:
           save-if: false
 
       # The imported-state hooks need the same release tools as the cutover
-      # and dedicated XPR workflows.
+      # and dedicated XPR workflows (including wrong-key, whose post-checkpoint
+      # hook invokes xpr_19_table_compare before PulseVM boots).
       - name: Build XPR gate tools
-        if: ${{ matrix.case != 'wrong-key' }}
         run: |
           cargo build --locked --release -p pulsevm_database \
             --example xpr_19_table_compare --example xpr_state_fingerprint
@@ -233,7 +233,7 @@ jobs:
           cat "$HANDOVER_WORK_DIR/five-node.log" "$RUNNER_TEMP/handover.log" > "$RUNNER_TEMP/wrong-key.log" 2>/dev/null || true
           find /tmp -maxdepth 4 -path '*node[1-5]/logs/*.log' -exec cat {} + >> "$RUNNER_TEMP/wrong-key.log" 2>/dev/null || true
           bash scripts/ci/known-failing.sh run post-cut-liveness:wrong-key -- \
-            python3 scripts/ci/lib/post_cut_judge.py wrong-key-log "$RUNNER_TEMP/wrong-key.log" "${PULSEVM_PRODUCER_NAME:-pulse}"
+            python3 scripts/ci/lib/post_cut_judge.py wrong-key-log "$RUNNER_TEMP/wrong-key.log" "${PULSEVM_PRODUCER_NAME:-eosio}"
 
       # Wait for the hook to observe the next actual schedule-version change
       # after unregprod; the cadence can exceed three minutes at CI block
@@ -242,7 +242,8 @@ jobs:
       # (post-cut-liveness:election-halt, #122). Exit 43 means the fixture could
       # not reach the #122 condition at all (the contract refuses to propose a
       # schedule with no validator), which is recorded as the known-open bug
-      # rather than a pass.
+      # rather than a pass — UNLESS the chain actually halted without reaching
+      # #122, which must fail the job directly.
       - name: Election removing every validator
         if: ${{ matrix.case == 'election-halt' }}
         env:
@@ -255,6 +256,7 @@ jobs:
           ./docker/handover/run-handover.sh start 2>&1 | tee "$RUNNER_TEMP/handover.log" || true
           election="$HANDOVER_WORK_DIR/hooks/post-live--20-liveness.sh.election.json"
           if [ -f "$election" ]; then
+            python3 scripts/ci/lib/post_cut_judge.py election-not-halted-unreached "$election"
             # B03 is a hard gate: schedule_versions must show a real election
             # (max > min), so a schedule stuck at [0, 0] fails here.
             bash scripts/ci/known-failing.sh run post-cut-liveness:election-halt -- \

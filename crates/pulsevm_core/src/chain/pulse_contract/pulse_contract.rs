@@ -87,7 +87,7 @@ pub fn newaccount(
 
     pulse_assert(
         !db.is_account(create.name.as_u64())?,
-        ChainError::TransactionError(format!(
+        ChainError::AccountNameExists(format!(
             "cannot create account named {}, as that name is already taken",
             create.name
         )),

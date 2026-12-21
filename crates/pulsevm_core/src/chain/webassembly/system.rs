@@ -49,7 +49,10 @@ pub fn eosio_assert(
         let mem_len = view.data_size(); // u64, total linear-memory bytes
         let start = msg_ptr.offset() as u64;
         if start >= mem_len {
-            return Err(RuntimeError::new("eosio assert failed"));
+            return Err(pulsevm_error::ChainError::EosioAssertMessage(
+                "eosio assert failed".into(),
+            )
+            .into());
         }
         let max = MAX_ASSERT_MESSAGE.min((mem_len - start) as usize);
 
@@ -60,7 +63,11 @@ pub fn eosio_assert(
         let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
         let msg = String::from_utf8_lossy(&buf[..end]);
 
-        return Err(RuntimeError::new(format!("eosio assert failed: {}", msg)));
+        return Err(pulsevm_error::ChainError::EosioAssertMessage(format!(
+            "eosio assert failed: {}",
+            msg
+        ))
+        .into());
     }
 
     Ok(())
@@ -149,10 +156,11 @@ pub fn pulse_assert_code(
     let (env_data, mut store) = env.data_and_store_mut();
     env_data.charge(&mut store, cost::SYSTEM)?;
     if condition == 0 {
-        return Err(RuntimeError::new(format!(
+        return Err(pulsevm_error::ChainError::EosioAssertCode(format!(
             "assertion failure with error code: {}",
             error_code
-        )));
+        ))
+        .into());
     }
 
     Ok(())

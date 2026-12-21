@@ -122,7 +122,13 @@ const RESTORE_VERIFIED_MARKER: &str = "migration-restore-verified";
 /// replays ahead of a transaction that failed against committed state. Bounds
 /// the work one push can cause under the controller lock; a dependent pair is
 /// almost always adjacent in the queue.
-const MAX_PREFLIGHT_POOL_REPLAY: usize = 16;
+/// Maximum number of dependency-matched pooled transactions replayed ahead of
+/// a failing direct preflight. Keeps push latency bounded while allowing
+/// dependent pairs across deep pools.
+pub const MAX_PREFLIGHT_POOL_REPLAY: usize = 64;
+/// Maximum number of pooled transactions scanned newest-first when searching
+/// for dependencies of a failing direct preflight.
+pub const MAX_PREFLIGHT_POOL_SCAN: usize = 2_048;
 
 const DISABLE_DEFERRED_TRXS_STAGE_1_FEATURE_DIGEST: [u8; 32] = [
     0xfc, 0xe5, 0x7d, 0x23, 0x31, 0x66, 0x73, 0x53, 0xa0, 0xea, 0xc6, 0xb4, 0x20, 0x9b, 0x67, 0xb8,
@@ -815,10 +821,10 @@ impl MempoolAdmissionState {
         let pending: TimePoint = (*pending_block_timestamp).into();
         let max_lifetime = self.db.chain_config()?.max_transaction_lifetime;
         if expiration < pending {
-            return Err(ChainError::TransactionError("transaction expired".into()));
+            return Err(ChainError::ExpiredTransaction("transaction expired".into()));
         }
         if expiration > pending + seconds(max_lifetime as i64) {
-            return Err(ChainError::TransactionError(
+            return Err(ChainError::TxExpTooFar(
                 "transaction has too long lifetime".into(),
             ));
         }
@@ -885,7 +891,7 @@ impl MempoolAdmissionState {
             .db
             .is_known_unexpired_transaction(&packed_transaction.id().0.0)?
         {
-            return Err(ChainError::DatabaseError("duplicate tx".into()));
+            return Err(ChainError::DuplicateTransaction("duplicate tx".into()));
         }
 
         AuthorizationManager::check_authorization(
@@ -947,7 +953,7 @@ impl MempoolAdmissionState {
         let min_cpu = chain_config.min_transaction_cpu_usage as u64;
         let cpu_available = (cpu_limit as u64).saturating_sub(bill.cpu);
         if cpu_limit >= 0 && cpu_available < min_cpu {
-            return Err(ChainError::TransactionError(format!(
+            return Err(ChainError::TxCpuUsageExceeded(format!(
                 "payer {} cannot afford the transaction: available CPU {}{} is below the {} minimum",
                 payer,
                 cpu_available,
@@ -976,7 +982,7 @@ impl MempoolAdmissionState {
         )?;
         let net_available = (net_limit as u64).saturating_sub(bill.net);
         if net_limit >= 0 && net_available < net_usage {
-            return Err(ChainError::TransactionError(format!(
+            return Err(ChainError::TxNetUsageExceeded(format!(
                 "payer {} cannot afford the transaction: available NET {}{} is below its {} bytes",
                 payer,
                 net_available,
@@ -5052,6 +5058,35 @@ impl Controller {
     /// it does not retain a subjective bill, because a refused push was never
     /// admitted and must not charge the payer for an attempt.
     ///
+    /// Execute `transaction` speculatively against the preferred committed state
+    /// (without replaying pooled transactions) and roll back every effect.
+    pub fn preflight_direct_for_mempool(
+        &mut self,
+        transaction: &PackedTransaction,
+        pending_block_timestamp: &BlockTimestamp,
+    ) -> Result<(), ChainError> {
+        self.preflight_against_state(transaction, pending_block_timestamp, &[])
+    }
+
+    /// Execute `transaction` speculatively against the preferred state with
+    /// pre-selected `pending` transactions replayed ahead of it, rolling back
+    /// every effect.
+    pub fn preflight_with_pending_for_mempool(
+        &mut self,
+        transaction: &PackedTransaction,
+        pending_block_timestamp: &BlockTimestamp,
+        pending: &[PackedTransaction],
+    ) -> Result<(), ChainError> {
+        let start = pending.len().saturating_sub(MAX_PREFLIGHT_POOL_REPLAY);
+        self.preflight_against_state(transaction, pending_block_timestamp, &pending[start..])
+    }
+
+    /// Speculatively execute a transaction at push against the current state
+    /// and roll back every effect. A failure is returned to the sender with
+    /// the same error block production would produce; unlike `push_transaction`
+    /// it does not retain a subjective bill, because a refused push was never
+    /// admitted and must not charge the payer for an attempt.
+    ///
     /// `pending` is the node's own pooled transactions, in execution order.
     /// They are replayed ahead of `transaction` inside the same rolled-back
     /// session, so a transaction that depends on one already admitted is
@@ -5069,20 +5104,15 @@ impl Controller {
         // case and costs one execution. Only a transaction that fails there is
         // retried on top of the pooled transactions, so a dependent pair is
         // accepted without making every push pay for a pool replay.
-        let direct = self.preflight_against_state(transaction, pending_block_timestamp, &[]);
+        let direct = self.preflight_direct_for_mempool(transaction, pending_block_timestamp);
         match direct {
             Ok(()) => Ok(()),
             Err(error) if pending.is_empty() || error.is_block_resource_exhausted() => Err(error),
             Err(direct_error) => {
-                // Replay the most recently admitted transactions ahead of this
-                // one, bounded so a large pool cannot turn one push into a long
-                // replay under the controller lock. A dependent pair is almost
-                // always adjacent in the queue.
-                let start = pending.len().saturating_sub(MAX_PREFLIGHT_POOL_REPLAY);
-                match self.preflight_against_state(
+                match self.preflight_with_pending_for_mempool(
                     transaction,
                     pending_block_timestamp,
-                    &pending[start..],
+                    pending,
                 ) {
                     Ok(()) => Ok(()),
                     // Report the direct failure: it is the one the sender would
@@ -5101,6 +5131,31 @@ impl Controller {
         pending_block_timestamp: &BlockTimestamp,
         pending: &[PackedTransaction],
     ) -> Result<(), ChainError> {
+        struct ArenaUndoGuard(Option<Database>);
+        impl ArenaUndoGuard {
+            fn start(db: Database) -> Self {
+                db.arena_start_undo_session();
+                Self(Some(db))
+            }
+            fn squash(&mut self) {
+                if let Some(db) = self.0.take() {
+                    db.arena_squash();
+                }
+            }
+            fn undo(&mut self) {
+                if let Some(db) = self.0.take() {
+                    db.arena_undo();
+                }
+            }
+        }
+        impl Drop for ArenaUndoGuard {
+            fn drop(&mut self) {
+                if let Some(db) = self.0.take() {
+                    db.arena_undo();
+                }
+            }
+        }
+
         let parent_id = self.preferred_id;
         let mut replay_mempool = Mempool::new();
         self.replay_accepted_state_to(parent_id, &BlockStatus::Building, &mut replay_mempool)?;
@@ -5110,11 +5165,10 @@ impl Controller {
         self.block_active_schedule = schedule_state.active;
         self.block_pending_schedule = schedule_state.pending;
         let db = self.db.clone();
-        db.arena_start_undo_session();
-        if let Err(error) = self.prepare_protocol_execution() {
-            db.arena_undo();
-            return Err(error);
-        }
+        // Guards guarantee every opened undo session unwinds even if a
+        // pooled replay or preflight execution panics.
+        let mut outer_guard = ArenaUndoGuard::start(db.clone());
+        self.prepare_protocol_execution()?;
         // Replay the pooled transactions ahead of this one. Each runs in its
         // own nested session so a pooled transaction that fails (it may be
         // waiting on state that has not arrived) leaves no trace and does not
@@ -5123,7 +5177,7 @@ impl Controller {
             if pooled.id() == transaction.id() {
                 continue;
             }
-            db.arena_start_undo_session();
+            let mut inner_guard = ArenaUndoGuard::start(db.clone());
             let replayed = self.execute_transaction_with_protocol(
                 pooled,
                 protocol_context,
@@ -5134,8 +5188,8 @@ impl Controller {
                 None,
             );
             match replayed {
-                Ok(_) => db.arena_squash(),
-                Err(_) => db.arena_undo(),
+                Ok(_) => inner_guard.squash(),
+                Err(_) => inner_guard.undo(),
             }
         }
         let result = self.execute_transaction_with_protocol(
@@ -5147,7 +5201,7 @@ impl Controller {
             AuthorizationCheck::Required,
             None,
         );
-        db.arena_undo();
+        outer_guard.undo();
         result.map(|_| ())
     }
 

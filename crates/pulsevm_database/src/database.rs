@@ -4110,13 +4110,13 @@ impl Database {
             })?;
         if validate {
             if net_available >= 0 && net_usage > net_available as u64 {
-                return Err(ChainError::TransactionError(format!(
+                return Err(ChainError::TxNetUsageExceeded(format!(
                     "transaction net usage is too high: {net_usage} > {net_available}"
                 )));
             }
 
             if cpu_available >= 0 && cpu_usage > cpu_available as u64 {
-                return Err(ChainError::TransactionError(format!(
+                return Err(ChainError::TxCpuUsageExceeded(format!(
                     "transaction CPU usage is too high: {cpu_usage} > {cpu_available}"
                 )));
             }
@@ -4188,7 +4188,7 @@ impl Database {
             ))
         })?;
         if ram_bytes >= 0 && ram_usage > ram_bytes {
-            return Err(ChainError::InternalError(format!(
+            return Err(ChainError::RamUsageExceeded(format!(
                 "account {} has insufficient ram; needs {} bytes has {} bytes",
                 Name::new(account_name),
                 ram_usage,
@@ -8173,12 +8173,12 @@ mod tests {
         let net_err = db
             .add_transaction_usage(&Name::new(alice), 0, net as u64 + 1, 1, true)
             .unwrap_err();
-        assert!(matches!(net_err, ChainError::TransactionError(_)));
+        assert!(matches!(net_err, ChainError::TxNetUsageExceeded(_)));
 
         let cpu_err = db
             .add_transaction_usage(&Name::new(alice), cpu as u64 + 1, 0, 1, true)
             .unwrap_err();
-        assert!(matches!(cpu_err, ChainError::TransactionError(_)));
+        assert!(matches!(cpu_err, ChainError::TxCpuUsageExceeded(_)));
 
         // Rejected billing must not alter either account or block usage.
         assert_eq!(db.get_account_net_limit(alice, 1000).unwrap().limit, net);

@@ -40,9 +40,13 @@ use super::{
 };
 use crate::{
     api::leap_error::{
+        ACCOUNT_NAME_EXISTS,
+        DEADLINE_EXCEPTION,
+        EOSIO_ASSERT_CODE,
         EOSIO_ASSERT_MESSAGE,
         INVALID_REF_BLOCK,
         MISSING_AUTH,
+        RAM_USAGE_EXCEEDED,
         TX_CPU_USAGE_EXCEEDED,
         TX_EXP_TOO_FAR,
         TX_NET_USAGE_EXCEEDED,
@@ -451,10 +455,14 @@ async fn pending_block(rpc: &RpcService) -> (u32, String) {
 fn raised_during_execution(error: &LeapError) -> bool {
     [
         &TRANSACTION_EXCEPTION,
+        &ACCOUNT_NAME_EXISTS,
         &EOSIO_ASSERT_MESSAGE,
+        &EOSIO_ASSERT_CODE,
         &MISSING_AUTH,
+        &RAM_USAGE_EXCEEDED,
         &TX_NET_USAGE_EXCEEDED,
         &TX_CPU_USAGE_EXCEEDED,
+        &DEADLINE_EXCEPTION,
         &TX_EXP_TOO_FAR,
         &INVALID_REF_BLOCK,
         &UNSATISFIED_AUTHORIZATION,

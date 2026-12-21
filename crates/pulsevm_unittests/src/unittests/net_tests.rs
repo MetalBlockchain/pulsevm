@@ -54,7 +54,7 @@ mod net_tests {
     fn assert_net_usage_too_high(result: Result<TransactionTrace, ChainError>) {
         match result {
             Ok(_) => panic!("expected net usage error, got success"),
-            Err(ChainError::TransactionError(msg)) => assert!(
+            Err(ChainError::TxNetUsageExceeded(msg)) => assert!(
                 msg.contains("transaction net usage is too high"),
                 "unexpected error message: {msg}"
             ),

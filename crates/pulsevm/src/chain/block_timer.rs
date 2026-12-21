@@ -164,11 +164,11 @@ impl BlockTimer {
                 return;
             }
             // A wake-up stored while the pool still held transactions goes
-            // stale once another producer's block takes them. Every scheduled
-            // producer is woken for the same transactions, so the losers would
-            // each ask the engine for a build that can only come back empty
-            // (and refused). Keep waiting instead.
-            if self.mempool.read().await.has_transactions() {
+            // stale once another producer's block takes them or every remaining
+            // transaction is backing off after a failure. Keep waiting instead.
+            if self.mempool.read().await.has_transactions()
+                && self.has_retryable_transactions().await
+            {
                 return;
             }
         }
