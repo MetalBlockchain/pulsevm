@@ -194,22 +194,23 @@ fn single_key_authority(legacy_key: &str) -> Value {
 }
 
 pub(super) async fn handle_get_producer_schedule(rpc: &RpcService) -> (i32, String) {
-    let (version, producers) = rpc.get_producer_schedule_compat().await;
-    let producers: Vec<Value> = producers
-        .into_iter()
-        .map(|(name, key)| {
-            let mut authority = single_key_authority(&key);
-            legacy_keys_in_place(&mut authority);
-            json!({ "producer_name": name.to_string(), "authority": authority })
-        })
-        .collect();
-    // PulseVM applies a schedule change at once, so nothing is ever pending or
-    // proposed.
+    let encode = |(version, producers): (u32, Vec<(pulsevm_core::Name, String)>)| {
+        let producers: Vec<Value> = producers
+            .into_iter()
+            .map(|(name, key)| {
+                let mut authority = single_key_authority(&key);
+                legacy_keys_in_place(&mut authority);
+                json!({ "producer_name": name.to_string(), "authority": authority })
+            })
+            .collect();
+        json!({ "version": version, "producers": producers })
+    };
+    let (active, pending) = rpc.get_producer_schedule_compat().await;
     (
         200,
         json!({
-            "active": {"version": version, "producers": producers},
-            "pending": null,
+            "active": encode(active),
+            "pending": pending.map(encode),
             "proposed": null,
         })
         .to_string(),

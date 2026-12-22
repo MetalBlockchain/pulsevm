@@ -299,19 +299,16 @@ fn is_pool_recoverable_error(error: &ChainError) -> bool {
     }
 }
 
-fn has_authority_mutation_action(tx: &PackedTransaction) -> bool {
-    static AUTH_MUTATIONS: std::sync::OnceLock<[u64; 3]> = std::sync::OnceLock::new();
-    let mutations = AUTH_MUTATIONS.get_or_init(|| {
-        [
-            Name::from_str("updateauth").expect("valid name").as_u64(),
-            Name::from_str("linkauth").expect("valid name").as_u64(),
-            Name::from_str("unlinkauth").expect("valid name").as_u64(),
-        ]
-    });
-    tx.get_transaction()
-        .actions
-        .iter()
-        .any(|action| mutations.contains(&action.name().as_u64()))
+fn is_pre_execution_auth_or_account_error(error: &ChainError) -> bool {
+    match error {
+        ChainError::AuthorizationError(_) | ChainError::MissingAuthError(_) => true,
+        ChainError::TransactionError(message) => {
+            message.contains("references non-existent account")
+                || message.contains("authorizing actor")
+                || message.contains("non-existent permission")
+        }
+        _ => false,
+    }
 }
 
 /// A `get_table_rows` failure as nodeos reports it: a request that names a
@@ -692,6 +689,28 @@ impl RpcService {
             );
     }
 
+    /// Seed up to `MAX_TRACKED_TRANSACTION_STATUSES` recent `included` statuses
+    /// from the accepted `block_log` tail at startup so recent transaction
+    /// outcomes survive clean restarts and `kill -9` while preserving ageing.
+    pub fn seed_statuses_from_controller(&self, controller: &Controller) {
+        let (head_time, blocks) =
+            controller.recent_block_tx_statuses(MAX_TRACKED_TRANSACTION_STATUSES);
+        let mut statuses = self
+            .transaction_statuses
+            .write()
+            .expect("transaction status lock poisoned");
+        for (block_num, timestamp, tx_ids) in blocks {
+            statuses.note_accepted_block(block_num, tx_ids.into_iter(), timestamp);
+        }
+        if let Some(head_time) = head_time
+            && statuses
+                .accepted_head_time
+                .is_none_or(|head| head < head_time)
+        {
+            statuses.accepted_head_time = Some(head_time);
+        }
+    }
+
     pub async fn handle_api_request(
         &self,
         request_body: &str,
@@ -771,7 +790,7 @@ impl RpcService {
         // membership check so a newly arrived transaction can reclaim stale
         // capacity immediately.
         let now = TimePoint::now();
-        let expires_present = {
+        let (expires_present, pending_payer_usage) = {
             let lock_started = Instant::now();
             let mempool = self.mempool.read().await;
             self.admission_metrics.record_mempool_wait(lock_started);
@@ -783,7 +802,11 @@ impl RpcService {
             if mempool.contains(packed_trx.id()) {
                 return Ok(false);
             }
-            mempool.has_expired(&now)
+            let pending_usage = packed_trx
+                .get_transaction()
+                .first_authorizer()
+                .map(|payer| mempool.payer_pending_usage(payer));
+            (mempool.has_expired(&now), pending_usage)
         };
         if expires_present {
             let lock_started = Instant::now();
@@ -813,7 +836,11 @@ impl RpcService {
             match admission_state {
                 Some(state) => {
                     metrics.state_preflights.fetch_add(1, Ordering::Relaxed);
-                    state.validate_transaction(&trx_for_exec, &pending_block_timestamp)?;
+                    state.validate_transaction_with_pending(
+                        &trx_for_exec,
+                        &pending_block_timestamp,
+                        pending_payer_usage,
+                    )?;
                 }
                 // Tests and callers that construct RpcService before controller
                 // initialization retain the safe, serialized fallback until the
@@ -831,10 +858,13 @@ impl RpcService {
                     metrics
                         .max_controller_lock_wait_nanos
                         .fetch_max(waited, Ordering::Relaxed);
-                    controller_guard.validate_transaction_for_mempool(
-                        &trx_for_exec,
-                        &pending_block_timestamp,
-                    )?;
+                    controller_guard
+                        .mempool_admission_state()
+                        .validate_transaction_with_pending(
+                            &trx_for_exec,
+                            &pending_block_timestamp,
+                            pending_payer_usage,
+                        )?;
                 }
             }
             // Like nodeos, execute the transaction speculatively against this
@@ -861,25 +891,31 @@ impl RpcService {
                 return Err(direct_error);
             }
             Err(direct_error) => {
+                let auth_or_account_failure = is_pre_execution_auth_or_account_error(&direct_error);
                 // Only inspect matching pooled dependencies (including any
                 // detached build/verify batches) if the direct check failed in
                 // a way earlier pooled transactions could resolve. Unrelated
-                // failing pushes find zero matches and pay zero extra replays.
+                // failing pushes (and bad-signature pushes when no account or
+                // authority mutation is queued) pay zero pool replays.
                 let matching_pool = {
                     let lock_started = Instant::now();
                     let mempool = self.mempool.read().await;
                     self.admission_metrics.record_mempool_wait(lock_started);
-                    mempool.matching_pending_for_preflight(
-                        &packed_trx,
-                        pulsevm_core::controller::MAX_PREFLIGHT_POOL_SCAN,
-                        pulsevm_core::controller::MAX_PREFLIGHT_POOL_REPLAY,
-                    )
+                    if auth_or_account_failure && !mempool.has_account_or_auth_mutations() {
+                        Vec::new()
+                    } else {
+                        mempool.matching_pending_for_preflight(
+                            &packed_trx,
+                            pulsevm_core::controller::MAX_PREFLIGHT_POOL_SCAN,
+                            pulsevm_core::controller::MAX_PREFLIGHT_POOL_REPLAY,
+                        )
+                    }
                 };
                 if matching_pool.is_empty()
-                    || (matches!(
-                        direct_error,
-                        ChainError::AuthorizationError(_) | ChainError::MissingAuthError(_)
-                    ) && !matching_pool.iter().any(has_authority_mutation_action))
+                    || (auth_or_account_failure
+                        && !matching_pool.iter().any(
+                            pulsevm_core::mempool::transaction_contains_account_or_auth_mutation,
+                        ))
                 {
                     return Err(direct_error);
                 }
@@ -979,6 +1015,11 @@ impl RpcService {
             }
             Err(error) => Err(error),
         };
+        if let Ok(outcome) = &result
+            && let Ok(block_id) = outcome.block.id()
+        {
+            guard.set_unpublished_block(self.controller.clone(), block_id);
+        }
         self.restore_batch(&mut guard).await;
         match result {
             Ok(outcome) => {
@@ -1052,14 +1093,17 @@ impl RpcService {
 
     /// Put a detached batch back into the live pool. The mempool lock is
     /// acquired before taking ownership out of `guard`, so a future cancelled
-    /// while waiting on the lock still restores the batch via `Drop`.
+    /// while waiting on the lock still restores the batch (and discards any
+    /// unpublished built block) via `Drop`.
     async fn restore_batch(&self, guard: &mut BatchGuard) {
         let mut mempool = self.mempool.write().await;
+        guard.disarm_unpublished_block();
         mempool.finish_batch(guard.take());
     }
 }
 
-/// Restores a detached mempool batch when dropped.
+/// Restores a detached mempool batch when dropped, and discards any
+/// unpublished built block whose caller was cancelled before returning it.
 ///
 /// A build or verify future can be cancelled at any await point. The batch owns
 /// the transactions and the live pool holds their reservations, so dropping it
@@ -1069,10 +1113,12 @@ impl RpcService {
 /// happened after a sustained overload (Paul, 2026-12-16: 4,478 admitted
 /// transactions sat until expiry while the chain made only empty heartbeat
 /// blocks). The guard makes every exit path — including cancellation — restore
-/// the batch exactly once.
+/// the batch (and any built-but-unpublished block's included transactions,
+/// after clearing batch reservations) in a single ordered step.
 struct BatchGuard {
     mempool: Arc<RwLock<Mempool>>,
     batch: Option<pulsevm_core::mempool::MempoolBatch>,
+    unpublished_block: Option<(Arc<RwLock<Controller>>, Id)>,
 }
 
 impl BatchGuard {
@@ -1080,7 +1126,16 @@ impl BatchGuard {
         Self {
             mempool,
             batch: Some(batch),
+            unpublished_block: None,
         }
+    }
+
+    fn set_unpublished_block(&mut self, controller: Arc<RwLock<Controller>>, block_id: Id) {
+        self.unpublished_block = Some((controller, block_id));
+    }
+
+    fn disarm_unpublished_block(&mut self) {
+        self.unpublished_block = None;
     }
 
     /// Take the batch back for the normal, non-cancelled path.
@@ -1104,17 +1159,34 @@ impl Drop for BatchGuard {
         let Some(batch) = self.batch.take() else {
             return;
         };
-        if let Ok(mut mempool) = self.mempool.try_write() {
+        let unpublished = self.unpublished_block.take();
+        if unpublished.is_none()
+            && let Ok(mut mempool) = self.mempool.try_write()
+        {
             mempool.finish_batch(batch);
             return;
         }
         let mempool = self.mempool.clone();
-        // Cancelled mid-build while the mempool lock is busy: schedule the
-        // restore so the pool keeps draining.
+        // Cancelled mid-build while the mempool lock is busy (or after
+        // producing an unpublished block): finish the batch first so
+        // reservations are released, then discard the unpublished block and
+        // restore its included transactions.
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                mempool.write().await.finish_batch(batch);
+                if let Some((controller, block_id)) = unpublished {
+                    let mut controller = controller.write().await;
+                    let mut mempool = mempool.write().await;
+                    mempool.finish_batch(batch);
+                    controller.discard_unpublished_built_block(&block_id, &mut mempool);
+                } else {
+                    mempool.write().await.finish_batch(batch);
+                }
             });
+        } else if let Some((controller, block_id)) = unpublished {
+            let mut controller = controller.blocking_write();
+            let mut mempool = mempool.blocking_write();
+            mempool.finish_batch(batch);
+            controller.discard_unpublished_built_block(&block_id, &mut mempool);
         } else {
             mempool.blocking_write().finish_batch(batch);
         }
@@ -1566,17 +1638,28 @@ impl RpcService {
         self.issue_packed(packed_trx).await
     }
 
-    /// The active schedule as `(version, [(producer, block signing key)])`.
-    pub async fn get_producer_schedule_compat(&self) -> (u32, Vec<(Name, String)>) {
+    /// The active schedule and optional pending schedule, each as
+    /// `(version, [(producer, block signing key)])`.
+    pub async fn get_producer_schedule_compat(
+        &self,
+    ) -> (
+        (u32, Vec<(Name, String)>),
+        Option<(u32, Vec<(Name, String)>)>,
+    ) {
         let controller = self.controller.read().await;
-        let schedule = controller.active_producer_schedule();
+        let encode = |schedule: &pulsevm_core::producer_schedule::ProducerSchedule| {
+            (
+                schedule.version,
+                schedule
+                    .producers
+                    .iter()
+                    .map(|p| (p.producer_name, p.block_signing_key.to_string()))
+                    .collect(),
+            )
+        };
         (
-            schedule.version,
-            schedule
-                .producers
-                .iter()
-                .map(|p| (p.producer_name, p.block_signing_key.to_string()))
-                .collect(),
+            encode(controller.active_producer_schedule()),
+            controller.pending_producer_schedule().map(encode),
         )
     }
 
@@ -5284,5 +5367,497 @@ mod tests {
                 .contains("mempool is full"),
             "unexpected mempool full response: {resp}"
         );
+    }
+
+    #[tokio::test]
+    async fn ram_usage_exceeded_returns_typed_3080001_on_push_and_issue_tx() {
+        use pulsevm_core::pulse_contract::SetCode;
+
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let contract = Name::from_str("ramtest").unwrap();
+        let low_payer = Name::from_str("lowram").unwrap();
+        let low_key = PrivateKey::random();
+        assert!(
+            service
+                .admit_transaction(newaccount_tx(
+                    &genesis_key,
+                    &genesis_key,
+                    "ramtest",
+                    &chain_id
+                ))
+                .await
+                .unwrap()
+        );
+        assert!(
+            service
+                .admit_transaction(newaccount_tx_with_auth_key(
+                    &genesis_key,
+                    &low_key,
+                    "lowram",
+                    &chain_id
+                ))
+                .await
+                .unwrap()
+        );
+        let _block = build_and_accept(&service, &mempool).await;
+
+        // Give `lowram` zero RAM bytes so any row billed to it exceeds RAM.
+        {
+            let controller = service.controller.read().await;
+            let mut db = controller.database();
+            db.set_account_limits(low_payer.as_u64(), 0, -1, -1)
+                .unwrap();
+            pulsevm_core::resource_limits::ResourceLimitsManager::process_account_limit_updates(
+                &mut db,
+            )
+            .unwrap();
+        }
+
+        // Contract stores one 16-byte row billed to the action's first authorizer (`lowram`).
+        let low_u64 = low_payer.as_u64();
+        let wat = format!(
+            r#"(module
+            (import "env" "db_store_i64" (func $db_store (param i64 i64 i64 i64 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 16) "hello-ram-exceed")
+            (func (export "apply") (param $r i64) (param $c i64) (param $a i64)
+                (drop (call $db_store
+                    (local.get $r)
+                    (local.get $r)
+                    (i64.const {low_u64})
+                    (i64.const 1)
+                    (i32.const 16)
+                    (i32.const 16)))
+            )
+        )"#
+        );
+        let wasm = pulsevm_core::wat2wasm(&wat).unwrap();
+        let exp = TimePointSec::new(TimePoint::now().sec_since_epoch() + 60);
+        let setcode_trx = SignedTransaction::new(
+            Transaction::new(
+                TransactionHeader::new(exp, 0, 0, 0u32.into(), 0, 0u32.into()),
+                vec![],
+                vec![Action::new(
+                    PULSE_NAME,
+                    Name::from_str("setcode").unwrap(),
+                    SetCode {
+                        account: contract,
+                        vm_type: 0,
+                        vm_version: 0,
+                        code: std::sync::Arc::new(wasm.into()),
+                    }
+                    .pack()
+                    .unwrap(),
+                    vec![PermissionLevel::new(
+                        contract.as_u64(),
+                        ACTIVE_NAME.as_u64(),
+                    )],
+                )],
+            ),
+            vec![],
+            vec![],
+        )
+        .sign(&genesis_key, &chain_id)
+        .unwrap();
+        assert!(
+            service
+                .admit_transaction(PackedTransaction::from_signed_transaction(setcode_trx).unwrap())
+                .await
+                .unwrap()
+        );
+        let _block = build_and_accept(&service, &mempool).await;
+
+        let store_trx = SignedTransaction::new(
+            Transaction::new(
+                TransactionHeader::new(exp, 0, 0, 0u32.into(), 0, 0u32.into()),
+                vec![],
+                vec![Action::new(
+                    contract,
+                    Name::from_str("store").unwrap(),
+                    vec![],
+                    vec![PermissionLevel::new(
+                        low_payer.as_u64(),
+                        ACTIVE_NAME.as_u64(),
+                    )],
+                )],
+            ),
+            vec![],
+            vec![],
+        )
+        .sign(&low_key, &chain_id)
+        .unwrap();
+        let packed = PackedTransaction::from_signed_transaction(store_trx).unwrap();
+
+        let (code, body) =
+            nodeos_response(&service, "/v1/chain/push_transaction", &push_body(&packed)).await;
+        assert_typed(code, &body, 500, 3_080_001, "ram_usage_exceeded");
+
+        let Err(rpc_err) = service.issue_packed_tx_compat(packed).await else {
+            panic!("issue_packed_tx_compat must reject RAM exhaustion");
+        };
+        assert_eq!(rpc_err.code(), 3_080_001);
+    }
+
+    #[tokio::test]
+    async fn newaccount_followed_by_transfer_action_is_admitted_and_bad_sig_skips_replay() {
+        use pulsevm_core::pulse_contract::SetCode;
+
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let token_contract = Name::from_str("tokentest").unwrap();
+        assert!(
+            service
+                .admit_transaction(newaccount_tx(
+                    &genesis_key,
+                    &genesis_key,
+                    "tokentest",
+                    &chain_id
+                ))
+                .await
+                .unwrap()
+        );
+        let _block = build_and_accept(&service, &mempool).await;
+
+        // Deploy a contract whose `transfer(from, to, ...)` asserts `is_account(to)`.
+        let wat = r#"(module
+            (import "env" "read_action_data" (func $read (param i32 i32) (result i32)))
+            (import "env" "is_account" (func $is_account (param i64) (result i32)))
+            (import "env" "eosio_assert" (func $assert (param i32 i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 64) "to account does not exist\00")
+            (func (export "apply") (param $r i64) (param $c i64) (param $a i64)
+                (drop (call $read (i32.const 0) (i32.const 16)))
+                (call $assert
+                    (call $is_account (i64.load (i32.const 8)))
+                    (i32.const 64))
+            )
+        )"#;
+        let wasm = pulsevm_core::wat2wasm(wat).unwrap();
+        let exp = TimePointSec::new(TimePoint::now().sec_since_epoch() + 60);
+        let setcode_trx = SignedTransaction::new(
+            Transaction::new(
+                TransactionHeader::new(exp, 0, 0, 0u32.into(), 0, 0u32.into()),
+                vec![],
+                vec![Action::new(
+                    PULSE_NAME,
+                    Name::from_str("setcode").unwrap(),
+                    SetCode {
+                        account: token_contract,
+                        vm_type: 0,
+                        vm_version: 0,
+                        code: std::sync::Arc::new(wasm.into()),
+                    }
+                    .pack()
+                    .unwrap(),
+                    vec![PermissionLevel::new(
+                        token_contract.as_u64(),
+                        ACTIVE_NAME.as_u64(),
+                    )],
+                )],
+            ),
+            vec![],
+            vec![],
+        )
+        .sign(&genesis_key, &chain_id)
+        .unwrap();
+        assert!(
+            service
+                .admit_transaction(PackedTransaction::from_signed_transaction(setcode_trx).unwrap())
+                .await
+                .unwrap()
+        );
+        let _block = build_and_accept(&service, &mempool).await;
+
+        // Put `newaccount(pulse, recipient)` in the mempool alongside 30
+        // unrelated transfers, then push `transfer(pulse, recipient)` before
+        // `newaccount` lands in a block.
+        let create_recipient = newaccount_tx(&genesis_key, &genesis_key, "recipient", &chain_id);
+        assert!(service.admit_transaction(create_recipient).await.unwrap());
+
+        let mut transfer_data = Vec::new();
+        transfer_data.extend_from_slice(&PULSE_NAME.as_u64().to_le_bytes());
+        transfer_data
+            .extend_from_slice(&Name::from_str("recipient").unwrap().as_u64().to_le_bytes());
+        let transfer_trx = SignedTransaction::new(
+            Transaction::new(
+                TransactionHeader::new(exp, 0, 0, 0u32.into(), 0, 0u32.into()),
+                vec![],
+                vec![Action::new(
+                    token_contract,
+                    Name::from_str("transfer").unwrap(),
+                    transfer_data,
+                    vec![PermissionLevel::new(
+                        PULSE_NAME.as_u64(),
+                        ACTIVE_NAME.as_u64(),
+                    )],
+                )],
+            ),
+            vec![],
+            vec![],
+        )
+        .sign(&genesis_key, &chain_id)
+        .unwrap();
+        let transfer_packed = PackedTransaction::from_signed_transaction(transfer_trx).unwrap();
+        assert!(
+            service.admit_transaction(transfer_packed).await.unwrap(),
+            "transfer to newly created pooled account must be admitted at push"
+        );
+
+        // Drain the `newaccount`, leaving only transfers in the pool, then push
+        // a bad-signature transaction for `pulse` -> must NOT replay pooled transfers.
+        let _block = build_and_accept(&service, &mempool).await;
+        for i in 0..20u16 {
+            let mut d = Vec::new();
+            d.extend_from_slice(&PULSE_NAME.as_u64().to_le_bytes());
+            d.extend_from_slice(&Name::from_str("recipient").unwrap().as_u64().to_le_bytes());
+            d.extend_from_slice(&u64::from(i).to_le_bytes());
+            let trx = SignedTransaction::new(
+                Transaction::new(
+                    TransactionHeader::new(exp, i, 0, 0u32.into(), 0, 0u32.into()),
+                    vec![],
+                    vec![Action::new(
+                        token_contract,
+                        Name::from_str("transfer").unwrap(),
+                        d,
+                        vec![PermissionLevel::new(
+                            PULSE_NAME.as_u64(),
+                            ACTIVE_NAME.as_u64(),
+                        )],
+                    )],
+                ),
+                vec![],
+                vec![],
+            )
+            .sign(&genesis_key, &chain_id)
+            .unwrap();
+            assert!(
+                service
+                    .admit_transaction(PackedTransaction::from_signed_transaction(trx).unwrap())
+                    .await
+                    .unwrap()
+            );
+        }
+
+        let wrong_key = PrivateKey::random();
+        let bad_sig = newaccount_tx(&wrong_key, &wrong_key, "badsigpool", &chain_id);
+        let before = service.admission_metrics().state_preflights;
+        assert!(service.admit_transaction(bad_sig).await.is_err());
+        assert_eq!(
+            service.admission_metrics().state_preflights,
+            before + 1,
+            "bad-signature push with no auth/account mutation in pool must run zero replays"
+        );
+    }
+
+    #[tokio::test]
+    async fn near_limit_payer_cannot_flood_beyond_cpu_window() {
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let alice = Name::from_str("alice").unwrap();
+        let bob = Name::from_str("bob").unwrap();
+        let alice_key = PrivateKey::random();
+        assert!(
+            service
+                .admit_transaction(newaccount_tx_with_auth_key(
+                    &genesis_key,
+                    &alice_key,
+                    "alice",
+                    &chain_id
+                ))
+                .await
+                .unwrap()
+        );
+        assert!(
+            service
+                .admit_transaction(newaccount_tx(&genesis_key, &genesis_key, "bob", &chain_id))
+                .await
+                .unwrap()
+        );
+        let _block = build_and_accept(&service, &mempool).await;
+
+        let min_cpu = {
+            let controller = service.controller.read().await;
+            let mut db = controller.database();
+            db.set_account_limits(bob.as_u64(), 8 * 1024, 1_000_000, 1_000_000)
+                .unwrap();
+            db.set_account_limits(alice.as_u64(), 8 * 1024, 1_000_000, 1)
+                .unwrap();
+            pulsevm_core::resource_limits::ResourceLimitsManager::process_account_limit_updates(
+                &mut db,
+            )
+            .unwrap();
+            let (avail, _) =
+                pulsevm_core::resource_limits::ResourceLimitsManager::get_account_cpu_limit(
+                    &db,
+                    &alice,
+                    Some(pulsevm_constants::MAXIMUM_ELASTIC_RESOURCE_MULTIPLIER),
+                )
+                .unwrap();
+            let min_cpu = db.chain_config().unwrap().min_transaction_cpu_usage as u64;
+            assert!(avail >= 0);
+            (avail as u64, min_cpu)
+        };
+        let capacity = (min_cpu.0 / min_cpu.1) as usize;
+        assert!(capacity >= 1);
+
+        let exp = TimePointSec::new(TimePoint::now().sec_since_epoch() + 60);
+        for i in 0..capacity {
+            let tx = SignedTransaction::new(
+                Transaction::new(
+                    TransactionHeader::new(exp, i as u16, 0, 0u32.into(), 0, 0u32.into()),
+                    vec![],
+                    vec![Action::new(
+                        PULSE_NAME,
+                        Name::from_str("nop").unwrap(),
+                        vec![],
+                        vec![PermissionLevel::new(alice.as_u64(), ACTIVE_NAME.as_u64())],
+                    )],
+                ),
+                vec![],
+                vec![],
+            )
+            .sign(&alice_key, &chain_id)
+            .unwrap();
+            assert!(
+                service
+                    .admit_transaction(PackedTransaction::from_signed_transaction(tx).unwrap())
+                    .await
+                    .unwrap(),
+                "push {i} within CPU window must be admitted"
+            );
+        }
+
+        // One more push exceeds `alice`'s remaining CPU window once queued
+        // mempool reservations are counted and must be refused at push.
+        let overflow_tx = SignedTransaction::new(
+            Transaction::new(
+                TransactionHeader::new(exp, (capacity + 1) as u16, 0, 0u32.into(), 0, 0u32.into()),
+                vec![],
+                vec![Action::new(
+                    PULSE_NAME,
+                    Name::from_str("nop").unwrap(),
+                    vec![],
+                    vec![PermissionLevel::new(alice.as_u64(), ACTIVE_NAME.as_u64())],
+                )],
+            ),
+            vec![],
+            vec![],
+        )
+        .sign(&alice_key, &chain_id)
+        .unwrap();
+        let (code, body) = nodeos_response(
+            &service,
+            "/v1/chain/push_transaction",
+            &push_body(&PackedTransaction::from_signed_transaction(overflow_tx).unwrap()),
+        )
+        .await;
+        assert_typed(code, &body, 500, 3_080_004, "tx_cpu_usage_exceeded");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_build_block_after_execution_restores_included_transactions() {
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let queued = newaccount_tx(&genesis_key, &genesis_key, "cancelinc", &chain_id);
+        assert!(service.admit_transaction(queued.clone()).await.unwrap());
+
+        // Hold the controller lock so `build_block` detaches the batch first,
+        // then acquire the mempool read lock before releasing the controller
+        // lock so `build_block` executes `build_block_with_outcomes_sync` and
+        // parks at `restore_batch`'s `self.mempool.write().await`.
+        let controller_guard = service.controller.write().await;
+        let producer = service.clone();
+        let mut build = tokio::spawn(async move { producer.build_block().await });
+        wait_for_batch_detach(&mempool).await;
+
+        let mempool_blocker = mempool.read().await;
+        drop(controller_guard);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while service.controller.try_write().is_err() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("build_block must release controller lock after building block");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !build.is_finished(),
+            "build_block should be parked on restore_batch"
+        );
+
+        // Abort `build_block` before it can return the built block, then
+        // release `mempool_blocker` so `BuiltBlockRollbackGuard::drop` runs.
+        build.abort();
+        let _ = (&mut build).await;
+        drop(mempool_blocker);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if mempool.read().await.has_transactions() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cancelling build_block at restore_batch must restore included txs");
+
+        let rebuilt = service.build_block().await.unwrap();
+        assert_eq!(rebuilt.transactions.len(), 1);
+        assert_eq!(rebuilt.transactions[0].transaction_id(), queued.id());
+    }
+
+    #[tokio::test]
+    async fn recent_included_statuses_survive_controller_restart() {
+        let (service, mempool, genesis_key, chain_id, temp) = service_with_genesis();
+        let tx = newaccount_tx(&genesis_key, &genesis_key, "persisted", &chain_id);
+        let tx_id = *tx.id();
+        assert!(service.admit_transaction(tx).await.unwrap());
+        let block = build_and_accept(&service, &mempool).await;
+        let block_num = block.block_num();
+        assert_eq!(
+            service
+                .get_transaction_status_compat(tx_id)
+                .await
+                .unwrap()
+                .status,
+            TransactionStatus::Included
+        );
+        drop(mempool);
+        {
+            service.controller.write().await.shutdown().unwrap();
+        }
+        drop(service);
+
+        // Re-open the persisted controller from disk and seed a fresh RpcService.
+        let mut reopened = Controller::new();
+        let config_bytes = json!({
+            "producer_name": "pulse",
+            "producer_key": genesis_key.to_string(),
+        })
+        .to_string()
+        .into_bytes();
+        reopened
+            .initialize_with_protocol_upgrades(
+                &chain_id,
+                &config_bytes,
+                &genesis_bytes(&genesis_key),
+                &[],
+                temp.path().to_str().unwrap(),
+            )
+            .unwrap();
+        let fresh_service = RpcService::new(
+            Arc::new(RwLock::new(Mempool::new())),
+            Arc::new(RwLock::new(reopened)),
+            Arc::new(RwLock::new(NetworkManager::new())),
+        );
+        {
+            let ctrl = fresh_service.controller.read().await;
+            fresh_service.seed_statuses_from_controller(&ctrl);
+        }
+        let status = fresh_service
+            .get_transaction_status_compat(tx_id)
+            .await
+            .unwrap();
+        assert_eq!(status.status, TransactionStatus::Included);
+        assert_eq!(status.block_num, Some(block_num));
     }
 }

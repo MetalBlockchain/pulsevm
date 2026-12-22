@@ -799,6 +799,15 @@ impl MempoolAdmissionState {
         packed_transaction: &PackedTransaction,
         pending_block_timestamp: &BlockTimestamp,
     ) -> Result<(), ChainError> {
+        self.validate_transaction_with_pending(packed_transaction, pending_block_timestamp, None)
+    }
+
+    pub fn validate_transaction_with_pending(
+        &self,
+        packed_transaction: &PackedTransaction,
+        pending_block_timestamp: &BlockTimestamp,
+        pending_payer_usage: Option<crate::chain::mempool::PendingPayerUsage>,
+    ) -> Result<(), ChainError> {
         let signed_transaction = packed_transaction.get_signed_transaction();
         let transaction = signed_transaction.transaction();
 
@@ -885,6 +894,7 @@ impl MempoolAdmissionState {
             pending_block_timestamp,
             packed_transaction,
             transaction,
+            pending_payer_usage,
         )?;
 
         if self
@@ -903,92 +913,129 @@ impl MempoolAdmissionState {
             &BTreeSet::new(),
         )
     }
-}
 
-impl MempoolAdmissionState {
     /// Node-local, non-consensus pre-check of the objective resource limits the
-    /// transaction will face at execution: the first authorizer must be able to
+    /// transaction will face at execution: billed authorizers must be able to
     /// pay at least `min_transaction_cpu_usage` of CPU and the transaction's own
-    /// NET. Execution enforces exactly these bounds (`TransactionContext::init` /
-    /// `finalize`), so this refuses only what could never be included — but it
-    /// refuses it at admission, where a failing transaction would otherwise cost
-    /// the sender nothing and the block builder its work. Unlimited accounts
-    /// (limit `-1`) and greylisting are handled as at execution.
+    /// NET, taking into account both node-local subjective bills and any
+    /// already-queued mempool transactions for the first authorizer. Unlimited
+    /// accounts (limit `-1`) and greylisting are handled as at execution.
     fn check_payer_resource_window(
         db: &Database,
         subjective_billing: &SharedSubjectiveBilling,
         pending_block_timestamp: &BlockTimestamp,
         packed_transaction: &PackedTransaction,
         transaction: &Transaction,
+        pending_payer_usage: Option<crate::chain::mempool::PendingPayerUsage>,
     ) -> Result<(), ChainError> {
-        let Some(payer) = transaction.first_authorizer() else {
+        let Some(first_authorizer) = transaction.first_authorizer() else {
             return Ok(());
         };
-        let payer = Name::new(payer);
         let chain_config = db.chain_config()?;
-
-        // Execution subtracts the node-local bill that this payer's earlier
-        // failed transactions left behind (`TransactionContext::
-        // set_subjective_bill`), so the budget it enforces is the available CPU
-        // minus that bill. Check the same figure here.
-        let bill = subjective_billing.get_bill(
-            payer.as_u64(),
-            pending_block_timestamp.slot(),
-            db.get_account_cpu_usage_average_window()?,
-            db.get_account_net_usage_average_window()?,
+        let only_bill_first = db.protocol_feature_activated(
+            crate::chain::transaction_context::ONLY_BILL_FIRST_AUTHORIZER_FEATURE_DIGEST,
         );
-        let billed_note = |bill: u64| {
-            if bill > 0 {
-                format!(" (after a node-local bill of {bill} from earlier failed transactions)")
-            } else {
-                String::new()
+        let mut billed_accounts: BTreeSet<Name> = BTreeSet::new();
+        if only_bill_first {
+            billed_accounts.insert(Name::new(first_authorizer));
+        } else {
+            for action in &transaction.actions {
+                for auth in action.authorization() {
+                    billed_accounts.insert(Name::new(auth.actor()));
+                }
             }
-        };
-
-        let (cpu_limit, _) = ResourceLimitsManager::get_account_cpu_limit(
-            db,
-            &payer,
-            Some(MAXIMUM_ELASTIC_RESOURCE_MULTIPLIER),
-        )?;
-        let min_cpu = chain_config.min_transaction_cpu_usage as u64;
-        let cpu_available = (cpu_limit as u64).saturating_sub(bill.cpu);
-        if cpu_limit >= 0 && cpu_available < min_cpu {
-            return Err(ChainError::TxCpuUsageExceeded(format!(
-                "payer {} cannot afford the transaction: available CPU {}{} is below the {} minimum",
-                payer,
-                cpu_available,
-                billed_note(bill.cpu),
-                min_cpu
-            )));
         }
+
+        let min_cpu = chain_config.min_transaction_cpu_usage as u64;
+        let discount_prunable = |mut prunable: u64| -> u64 {
+            if chain_config.context_free_discount_net_usage_den > 0
+                && chain_config.context_free_discount_net_usage_num
+                    < chain_config.context_free_discount_net_usage_den
+            {
+                let num = chain_config.context_free_discount_net_usage_num as u64;
+                let den = chain_config.context_free_discount_net_usage_den as u64;
+                prunable = (prunable * num + den - 1) / den;
+            }
+            prunable
+        };
 
         // The same initial NET estimate `init_for_input_trx` bills.
         let unprunable = packed_transaction.get_unprunable_size()?;
-        let mut prunable = packed_transaction.get_prunable_size()?;
-        if chain_config.context_free_discount_net_usage_den > 0
-            && chain_config.context_free_discount_net_usage_num
-                < chain_config.context_free_discount_net_usage_den
-        {
-            let num = chain_config.context_free_discount_net_usage_num as u64;
-            let den = chain_config.context_free_discount_net_usage_den as u64;
-            prunable = (prunable * num + den - 1) / den;
-        }
+        let prunable = discount_prunable(packed_transaction.get_prunable_size()?);
         let net_usage = chain_config.base_per_transaction_net_usage as u64 + unprunable + prunable;
         let net_usage = ((net_usage + 7) / 8) * 8;
-        let (net_limit, _) = ResourceLimitsManager::get_account_net_limit(
-            db,
-            &payer,
-            Some(MAXIMUM_ELASTIC_RESOURCE_MULTIPLIER),
-        )?;
-        let net_available = (net_limit as u64).saturating_sub(bill.net);
-        if net_limit >= 0 && net_available < net_usage {
-            return Err(ChainError::TxNetUsageExceeded(format!(
-                "payer {} cannot afford the transaction: available NET {}{} is below its {} bytes",
-                payer,
-                net_available,
-                billed_note(bill.net),
-                net_usage
-            )));
+
+        let cpu_window = db.get_account_cpu_usage_average_window()?;
+        let net_window = db.get_account_net_usage_average_window()?;
+
+        for payer in billed_accounts {
+            // Execution subtracts the node-local bill that this payer's earlier
+            // failed transactions left behind (`TransactionContext::
+            // set_subjective_bill`), so the budget it enforces is the available
+            // CPU minus that bill. Check the same figure here.
+            let bill = subjective_billing.get_bill(
+                payer.as_u64(),
+                pending_block_timestamp.slot(),
+                cpu_window,
+                net_window,
+            );
+            let billed_note = |bill: u64| {
+                if bill > 0 {
+                    format!(" (after a node-local bill of {bill} from earlier failed transactions)")
+                } else {
+                    String::new()
+                }
+            };
+
+            let (pending_cpu, pending_net) = if payer.as_u64() == first_authorizer
+                && let Some(pending) = pending_payer_usage
+                && pending.tx_count > 0
+            {
+                let p_cpu = (pending.tx_count as u64).saturating_mul(min_cpu);
+                let p_net = (pending.tx_count as u64)
+                    .saturating_mul(chain_config.base_per_transaction_net_usage as u64)
+                    .saturating_add(pending.unprunable_bytes)
+                    .saturating_add(discount_prunable(pending.prunable_bytes));
+                (p_cpu, p_net)
+            } else {
+                (0, 0)
+            };
+
+            let (cpu_limit, _) = ResourceLimitsManager::get_account_cpu_limit(
+                db,
+                &payer,
+                Some(MAXIMUM_ELASTIC_RESOURCE_MULTIPLIER),
+            )?;
+            let cpu_available = (cpu_limit as u64)
+                .saturating_sub(bill.cpu)
+                .saturating_sub(pending_cpu);
+            if cpu_limit >= 0 && cpu_available < min_cpu {
+                return Err(ChainError::TxCpuUsageExceeded(format!(
+                    "payer {} cannot afford the transaction: available CPU {}{} is below the {} minimum",
+                    payer,
+                    cpu_available,
+                    billed_note(bill.cpu),
+                    min_cpu
+                )));
+            }
+
+            let (net_limit, _) = ResourceLimitsManager::get_account_net_limit(
+                db,
+                &payer,
+                Some(MAXIMUM_ELASTIC_RESOURCE_MULTIPLIER),
+            )?;
+            let net_available = (net_limit as u64)
+                .saturating_sub(bill.net)
+                .saturating_sub(pending_net);
+            if net_limit >= 0 && net_available < net_usage {
+                return Err(ChainError::TxNetUsageExceeded(format!(
+                    "payer {} cannot afford the transaction: available NET {}{} is below its {} bytes",
+                    payer,
+                    net_available,
+                    billed_note(bill.net),
+                    net_usage
+                )));
+            }
         }
         Ok(())
     }
@@ -4306,6 +4353,23 @@ impl Controller {
         Ok(())
     }
 
+    /// Undo and remove a block built locally whose caller was cancelled before
+    /// publishing it to the consensus engine, restoring its input transactions
+    /// to the mempool. No-op if the block was already accepted or removed.
+    pub fn discard_unpublished_built_block(
+        &mut self,
+        block_id: &Id,
+        mempool: &mut Mempool,
+    ) -> bool {
+        let Some(previous_id) = self.verified_blocks.get(block_id).map(|b| *b.previous_id()) else {
+            return false;
+        };
+        if self.preferred_id == *block_id {
+            self.preferred_id = previous_id;
+        }
+        self.reject_block(block_id, mempool).is_ok()
+    }
+
     // Build and run the implicit `pulse::onblock` action that heads every block,
     // mirroring EOSIO. It is not a block transaction, so it never touches the
     // transaction merkle; it only contributes its action-receipt digests to the
@@ -5167,12 +5231,82 @@ impl Controller {
     ///
     /// Execute `transaction` speculatively against the preferred committed state
     /// (without replaying pooled transactions) and roll back every effect.
+    ///
+    /// If the direct check fails and this node holds un-preferred speculative
+    /// blocks in `verified_blocks` containing transactions matching `transaction`,
+    /// retry on top of those un-preferred transactions so a transaction pushed
+    /// right after `build_block` (before `set_preference` arrives) is not
+    /// falsely refused.
     pub fn preflight_direct_for_mempool(
         &mut self,
         transaction: &PackedTransaction,
         pending_block_timestamp: &BlockTimestamp,
     ) -> Result<(), ChainError> {
-        self.preflight_against_state(transaction, pending_block_timestamp, &[])
+        let direct = self.preflight_against_state(transaction, pending_block_timestamp, &[]);
+        match direct {
+            Ok(()) => Ok(()),
+            Err(error) if error.is_block_resource_exhausted() => Err(error),
+            Err(direct_error) => {
+                let unpreferred = self.matching_unpreferred_verified_transactions(transaction);
+                if unpreferred.is_empty() {
+                    return Err(direct_error);
+                }
+                match self.preflight_with_pending_for_mempool(
+                    transaction,
+                    pending_block_timestamp,
+                    &unpreferred,
+                ) {
+                    Ok(()) => Ok(()),
+                    Err(_) => Err(direct_error),
+                }
+            }
+        }
+    }
+
+    /// Collect transactions sitting in verified-but-not-yet-preferred blocks
+    /// (e.g. a block this node just built before `set_preference` arrives) that
+    /// match `target`'s preflight dependency keys.
+    fn matching_unpreferred_verified_transactions(
+        &self,
+        target: &PackedTransaction,
+    ) -> Vec<PackedTransaction> {
+        if self.verified_blocks.is_empty() {
+            return Vec::new();
+        }
+        let preferred_path_ids: HashSet<Id> = self
+            .verified_path_from_accepted(&self.preferred_id)
+            .map(|path| path.into_iter().filter_map(|b| b.id().ok()).collect())
+            .unwrap_or_default();
+        let (target_keys, _) = crate::chain::mempool::extract_preflight_keys(target);
+        if target_keys.is_empty() {
+            return Vec::new();
+        }
+        let mut candidates: Vec<&SignedBlock> = self
+            .verified_blocks
+            .iter()
+            .filter(|(id, _)| !preferred_path_ids.contains(id))
+            .map(|(_, block)| block)
+            .collect();
+        candidates.sort_by_key(|block| block.block_num());
+
+        let mut matched = Vec::new();
+        for block in candidates {
+            for receipt in &block.transactions {
+                if let Some(tx) = receipt.packed_trx() {
+                    if tx.id() == target.id() {
+                        continue;
+                    }
+                    let (keys, _) = crate::chain::mempool::extract_preflight_keys(tx);
+                    if keys.iter().any(|k| target_keys.contains(k)) {
+                        matched.push(tx.clone());
+                        if matched.len() >= MAX_PREFLIGHT_POOL_REPLAY {
+                            return matched;
+                        }
+                    }
+                }
+            }
+        }
+        matched
     }
 
     /// Execute `transaction` speculatively against the preferred state with
@@ -5806,6 +5940,66 @@ impl Controller {
 
     pub fn active_producer_schedule(&self) -> &ProducerSchedule {
         &self.active_schedule
+    }
+
+    pub fn pending_producer_schedule(&self) -> Option<&ProducerSchedule> {
+        self.pending_schedule.as_ref()
+    }
+
+    /// Collect recent accepted block transaction inclusions from `block_log`
+    /// tail (plus `last_accepted_block`), oldest first, up to `max_entries`
+    /// transactions. Used to seed the bounded status cache on node startup so
+    /// recent `included` statuses survive restarts while preserving ageing.
+    pub fn recent_block_tx_statuses(
+        &self,
+        max_entries: usize,
+    ) -> (Option<TimePoint>, Vec<(u32, TimePoint, Vec<Id>)>) {
+        if max_entries == 0 {
+            return (
+                Some(self.last_accepted_block.timestamp().to_time_point()),
+                Vec::new(),
+            );
+        }
+        let head_num = self.last_accepted_block.block_num();
+        let head_time = self.last_accepted_block.timestamp().to_time_point();
+        let earliest = self
+            .block_log()
+            .ok()
+            .and_then(|log| log.range().map(|(first, _)| first))
+            .unwrap_or(head_num);
+        let max_blocks_to_scan = max_entries.clamp(256, 10_000) as u32;
+        let stop_at = earliest.max(head_num.saturating_sub(max_blocks_to_scan));
+
+        let mut blocks = Vec::new();
+        let mut total_txs = 0usize;
+        let mut height = head_num;
+        loop {
+            let block_opt = if height == head_num {
+                Some(self.last_accepted_block.clone())
+            } else {
+                self.read_logged_block(height).ok().flatten()
+            };
+            if let Some(block) = block_opt {
+                let tx_ids: Vec<Id> = block
+                    .transactions
+                    .iter()
+                    .map(|receipt| *receipt.transaction_id())
+                    .collect();
+                if !tx_ids.is_empty() {
+                    total_txs = total_txs.saturating_add(tx_ids.len());
+                    blocks.push((block.block_num(), block.timestamp().to_time_point(), tx_ids));
+                    if total_txs >= max_entries {
+                        break;
+                    }
+                }
+            }
+            if height <= stop_at || height == 0 {
+                break;
+            }
+            height -= 1;
+        }
+        blocks.reverse();
+        (Some(head_time), blocks)
     }
 
     /// The lowest block this node can serve. A chain restored from state at a
@@ -20514,6 +20708,191 @@ mod tests {
             message.contains("does not match active schedule key"),
             "{message}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multi_action_tx_enforces_remaining_cpu_limit_across_actions() -> Result<(), ChainError>
+    {
+        let (mut controller, private_key, _temp) =
+            init_controller_with_tx_cpu_limits(4_000_000, 100)?;
+        let chain_id = controller.chain_id().clone();
+        let ts = controller.last_accepted_block().timestamp().clone();
+
+        let contract = Name::from_str("cpuburn")?;
+        controller.execute_transaction(
+            &create_account(&private_key, contract, chain_id)?,
+            &ts,
+            &BlockStatus::Building,
+        )?;
+
+        // Action burns ~800_000 metering points per invocation (100_000 loop iterations).
+        // With `max_transaction_cpu_usage = 4_000_000`, 1 action fits, whereas
+        // 6 actions in one transaction must exhaust mid-execution rather than
+        // giving every action its own 4_000_000 cap.
+        let wat = r#"(module
+            (func (export "apply") (param $r i64) (param $c i64) (param $a i64)
+                (local $i i32)
+                (loop $l
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br_if $l (i32.lt_u (local.get $i) (i32.const 100000)))
+                )
+            )
+        )"#;
+        let wasm = wat::parse_str(wat).expect("valid wat");
+        let setcode = SignedTransaction::new(
+            Transaction::new(
+                TransactionHeader::new(TimePointSec::maximum(), 0, 0, 0u32.into(), 0, 0u32.into()),
+                vec![],
+                vec![Action::new(
+                    PULSE_NAME,
+                    Name::from_str("setcode")?,
+                    crate::pulse_contract::SetCode {
+                        account: contract,
+                        vm_type: 0,
+                        vm_version: 0,
+                        code: Arc::new(wasm.into()),
+                    }
+                    .pack()?,
+                    vec![PermissionLevel::new(
+                        contract.as_u64(),
+                        ACTIVE_NAME.as_u64(),
+                    )],
+                )],
+            ),
+            vec![],
+            vec![],
+        )
+        .sign(&private_key, &chain_id)?;
+        controller.execute_transaction(
+            &PackedTransaction::from_signed_transaction(setcode)?,
+            &ts,
+            &BlockStatus::Building,
+        )?;
+
+        let make_burn_tx = |count: usize| -> Result<PackedTransaction, ChainError> {
+            let act = Action::new(
+                contract,
+                Name::from_str("burn")?,
+                vec![],
+                vec![PermissionLevel::new(
+                    PULSE_NAME.as_u64(),
+                    ACTIVE_NAME.as_u64(),
+                )],
+            );
+            let signed = SignedTransaction::new(
+                Transaction::new(
+                    TransactionHeader::new(
+                        TimePointSec::maximum(),
+                        0,
+                        0,
+                        0u32.into(),
+                        0,
+                        0u32.into(),
+                    ),
+                    vec![],
+                    vec![act; count],
+                ),
+                vec![],
+                vec![],
+            )
+            .sign(&private_key, &chain_id)?;
+            PackedTransaction::from_signed_transaction(signed)
+        };
+
+        let one = make_burn_tx(1)?;
+        controller.execute_transaction(&one, &ts, &BlockStatus::Building)?;
+
+        let six = make_burn_tx(6)?;
+        let Err(err) = controller.execute_transaction(&six, &ts, &BlockStatus::Building) else {
+            panic!("cumulative multi-action CPU must exhaust remaining budget mid-tx");
+        };
+        assert!(
+            matches!(err, ChainError::TxCpuUsageExceeded(_)),
+            "expected TxCpuUsageExceeded, got {err:?}"
+        );
+        // The budget reported by WASM exhaustion must be smaller than the
+        // initial 4_000_000 cap, proving prior actions deducted from the budget.
+        let msg = err.to_string();
+        assert!(
+            msg.contains("CPU limit of ") && !msg.contains("CPU limit of 4000000 "),
+            "expected reduced remaining budget in error message, got: {msg}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discard_unpublished_built_block_restores_txs_and_preflight_sees_unpreferred()
+    -> Result<(), ChainError> {
+        let (mut controller, private_key, chain_id, _temp) = init_test_controller()?;
+        let alice_key = PrivateKey::random();
+        let alice_auth = Authority::new(
+            1,
+            vec![KeyWeight::new(alice_key.get_public_key().into_k1(), 1)],
+            vec![],
+            vec![],
+        );
+        let alice_create = PackedTransaction::from_signed_transaction(
+            SignedTransaction::new(
+                Transaction::new(
+                    TransactionHeader::new(
+                        TimePointSec::maximum(),
+                        0,
+                        0,
+                        0u32.into(),
+                        0,
+                        0u32.into(),
+                    ),
+                    vec![],
+                    vec![Action::new(
+                        PULSE_NAME,
+                        NEWACCOUNT_NAME,
+                        NewAccount {
+                            creator: PULSE_NAME,
+                            name: Name::from_str("alice")?,
+                            owner: alice_auth.clone(),
+                            active: alice_auth,
+                        }
+                        .pack()
+                        .unwrap(),
+                        vec![PermissionLevel::new(
+                            PULSE_NAME.as_u64(),
+                            ACTIVE_NAME.as_u64(),
+                        )],
+                    )],
+                ),
+                vec![],
+                vec![],
+            )
+            .sign(&private_key, &chain_id)?,
+        )?;
+        let mut mempool = Mempool::new();
+        assert!(mempool.add_transaction(alice_create.clone()));
+
+        // Build block B2 containing `alice_create`, leaving `preferred_id` at B1.
+        let b2 = controller.build_block(&mut mempool).await?;
+        let b2_id = b2.id()?;
+        assert_eq!(b2.transactions.len(), 1);
+        assert!(!mempool.contains(alice_create.id()));
+        assert_ne!(controller.preferred_id, b2_id);
+
+        // Even while B2 is built-but-unpreferred, preflight for a dependent
+        // transaction by `alice` sees `alice_create` inside `verified_blocks`.
+        let alice_follow = call_contract_as(
+            &alice_key,
+            PULSE_NAME,
+            Name::from_str("nop")?,
+            &Vec::<u8>::new(),
+            Name::from_str("alice")?,
+            chain_id,
+        )?;
+        let ts = BlockTimestamp::new(b2.timestamp().slot() + 1);
+        controller.preflight_direct_for_mempool(&alice_follow, &ts)?;
+
+        // Discarding the unpublished built block unwinds it and restores `alice_create`.
+        assert!(controller.discard_unpublished_built_block(&b2_id, &mut mempool));
+        assert!(mempool.contains(alice_create.id()));
+        assert!(!controller.verified_blocks.contains_key(&b2_id));
         Ok(())
     }
 }

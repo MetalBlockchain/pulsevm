@@ -212,7 +212,8 @@ struct ApplyContextInner {
     arena_index256_cache: ArenaIteratorCache,
     arena_index_double_cache: ArenaIteratorCache,
     arena_index_long_double_cache: ArenaIteratorCache,
-    cpu_limit: i64, // CPU limit for the current action
+    #[allow(dead_code)]
+    cpu_limit: i64, // Initial CPU limit for the action; live execution queries remaining_cpu_limit
 }
 
 #[derive(Clone)]
@@ -406,13 +407,10 @@ impl ApplyContext {
             self.trx_context.add_cpu_usage(native_cpu)?;
             self.trx_context.checktime()?;
         } else if execution_code_hash != [0u8; 32] && (!is_system_setcode || forward_setcode) {
-            // Separate context here because we need to release the lock on inner before executing
-            // the Wasm code, which may call back into the context and cause deadlock if we hold the
-            // lock.
-            let cpu_limit = {
-                let inner = self.inner.read()?;
-                inner.cpu_limit
-            };
+            // Query the transaction's remaining CPU budget right before running
+            // WASM so earlier actions and earlier notifications in the same
+            // transaction reduce the meter budget for this invocation.
+            let cpu_limit = self.trx_context.remaining_cpu_limit()?;
 
             let wasm_result = self.wasm_runtime.run(
                 self.receiver.clone(),

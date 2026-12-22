@@ -21,6 +21,35 @@ use crate::chain::{
     transaction::PackedTransaction,
 };
 
+const SYSTEM_AND_TOKEN_CONTRACTS: [u64; 4] = [
+    pulsevm_name_macro::name!("eosio"),
+    pulsevm_name_macro::name!("pulse"),
+    pulsevm_name_macro::name!("eosio.token"),
+    pulsevm_name_macro::name!("pulse.token"),
+];
+
+const ACCOUNT_OR_AUTH_MUTATIONS: [u64; 5] = [
+    pulsevm_name_macro::name!("newaccount"),
+    pulsevm_name_macro::name!("updateauth"),
+    pulsevm_name_macro::name!("deleteauth"),
+    pulsevm_name_macro::name!("linkauth"),
+    pulsevm_name_macro::name!("unlinkauth"),
+];
+
+const ACTION_TRANSFER: u64 = pulsevm_name_macro::name!("transfer");
+const ACTION_NEWACCOUNT: u64 = pulsevm_name_macro::name!("newaccount");
+const ACTION_DELEGATEBW: u64 = pulsevm_name_macro::name!("delegatebw");
+const ACTION_UNDELEGATEBW: u64 = pulsevm_name_macro::name!("undelegatebw");
+const ACTION_BUYRAM: u64 = pulsevm_name_macro::name!("buyram");
+const ACTION_BUYRAMBYTES: u64 = pulsevm_name_macro::name!("buyrambytes");
+const ACTION_VOTEPRODUCER: u64 = pulsevm_name_macro::name!("voteproducer");
+const ACTION_VOTEPRODSYS: u64 = pulsevm_name_macro::name!("voteprodsys");
+const ACTION_OPEN: u64 = pulsevm_name_macro::name!("open");
+const ACTION_APPROVE: u64 = pulsevm_name_macro::name!("approve");
+const ACTION_EXEC: u64 = pulsevm_name_macro::name!("exec");
+const ACTION_CANCEL: u64 = pulsevm_name_macro::name!("cancel");
+const ACTION_PROPOSE: u64 = pulsevm_name_macro::name!("propose");
+
 #[derive(Debug, Clone)]
 pub enum MempoolError {
     InternalError(String),
@@ -35,6 +64,122 @@ impl std::fmt::Display for MempoolError {
             MempoolError::Full => write!(f, "mempool is full ({} transactions)", MAX_MEMPOOL_SIZE),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PendingPayerUsage {
+    pub tx_count: usize,
+    pub unprunable_bytes: u64,
+    pub prunable_bytes: u64,
+}
+
+impl PendingPayerUsage {
+    fn add(&mut self, unprunable: u64, prunable: u64) {
+        self.tx_count = self.tx_count.saturating_add(1);
+        self.unprunable_bytes = self.unprunable_bytes.saturating_add(unprunable);
+        self.prunable_bytes = self.prunable_bytes.saturating_add(prunable);
+    }
+
+    fn sub(&mut self, unprunable: u64, prunable: u64) {
+        self.tx_count = self.tx_count.saturating_sub(1);
+        self.unprunable_bytes = self.unprunable_bytes.saturating_sub(unprunable);
+        self.prunable_bytes = self.prunable_bytes.saturating_sub(prunable);
+    }
+}
+
+#[derive(Clone)]
+struct EntryMeta {
+    seq: i64,
+    tx: Arc<PackedTransaction>,
+    keys: Vec<u64>,
+    mutates_account_or_auth: bool,
+    payer: Option<u64>,
+    unprunable_bytes: u64,
+    prunable_bytes: u64,
+}
+
+#[derive(Clone)]
+struct DetachedBatchSnapshot {
+    batch_id: u64,
+    transactions_list: VecDeque<Arc<PackedTransaction>>,
+    meta_by_id: HashMap<Id, EntryMeta>,
+    key_index: HashMap<u64, VecDeque<Id>>,
+    payer_pending: HashMap<u64, PendingPayerUsage>,
+    account_or_auth_mutation_count: usize,
+}
+
+fn push_preflight_key(keys: &mut Vec<u64>, raw: u64) {
+    // Valid EOSIO/XPR account names start with `[a-z1-5]`, so the top 5 bits
+    // are always non-zero; this filters small integers, amounts, and flags.
+    if raw != 0
+        && (raw >> 59) != 0
+        && !SYSTEM_AND_TOKEN_CONTRACTS.contains(&raw)
+        && !keys.contains(&raw)
+    {
+        keys.push(raw);
+    }
+}
+
+fn extract_action_data_names(action_name: u64, data: &[u8], keys: &mut Vec<u64>) {
+    let read_u64 = |offset: usize| -> Option<u64> {
+        data.get(offset..offset + 8)
+            .and_then(|slice| slice.try_into().ok())
+            .map(u64::from_le_bytes)
+    };
+    if let Some(first) = read_u64(0) {
+        push_preflight_key(keys, first);
+    }
+    if matches!(
+        action_name,
+        ACTION_TRANSFER
+            | ACTION_NEWACCOUNT
+            | ACTION_DELEGATEBW
+            | ACTION_UNDELEGATEBW
+            | ACTION_BUYRAM
+            | ACTION_BUYRAMBYTES
+            | ACTION_VOTEPRODUCER
+            | ACTION_VOTEPRODSYS
+    ) {
+        if let Some(second) = read_u64(8) {
+            push_preflight_key(keys, second);
+        }
+    } else if matches!(
+        action_name,
+        ACTION_OPEN | ACTION_APPROVE | ACTION_EXEC | ACTION_CANCEL | ACTION_PROPOSE
+    ) && let Some(third) = read_u64(16)
+    {
+        push_preflight_key(keys, third);
+    }
+}
+
+pub fn extract_preflight_keys(packed: &PackedTransaction) -> (Vec<u64>, bool) {
+    let trx = packed.get_transaction();
+    let mut keys = Vec::with_capacity(8);
+    let mut mutates_account_or_auth = false;
+    for action in &trx.actions {
+        let contract = action.account().as_u64();
+        let action_name = action.name().as_u64();
+        push_preflight_key(&mut keys, contract);
+        if ACCOUNT_OR_AUTH_MUTATIONS.contains(&action_name) {
+            mutates_account_or_auth = true;
+        }
+        for auth in action.authorization() {
+            push_preflight_key(&mut keys, auth.actor());
+        }
+        extract_action_data_names(action_name, &action.data(), &mut keys);
+    }
+    for action in &trx.context_free_actions {
+        push_preflight_key(&mut keys, action.account().as_u64());
+    }
+    (keys, mutates_account_or_auth)
+}
+
+pub fn transaction_contains_account_or_auth_mutation(packed: &PackedTransaction) -> bool {
+    packed
+        .get_transaction()
+        .actions
+        .iter()
+        .any(|action| ACCOUNT_OR_AUTH_MUTATIONS.contains(&action.name().as_u64()))
 }
 
 pub struct Mempool {
@@ -62,10 +207,18 @@ pub struct Mempool {
     // Consecutive failed attempts per transaction, used to size the next
     // backoff. Cleared with the deadline.
     retry_failures: HashMap<Id, u32>,
+    // Per-entry metadata and inverted key index for O(1) preflight dependency
+    // matching without scanning unrelated pooled traffic.
+    meta_by_id: HashMap<Id, EntryMeta>,
+    key_index: HashMap<u64, VecDeque<Id>>,
+    payer_pending: HashMap<u64, PendingPayerUsage>,
+    account_or_auth_mutation_count: usize,
+    front_seq: i64,
+    back_seq: i64,
     // Monotonic id for detached batches so `transactions()` can include in-flight
     // batches in execution order while `finish_batch` removes only its own.
     next_batch_id: u64,
-    detached_batches: Vec<(u64, Vec<Arc<PackedTransaction>>)>,
+    detached_batches: Vec<DetachedBatchSnapshot>,
 }
 
 /// Transactions detached from the live pool for block construction or
@@ -106,6 +259,12 @@ impl Mempool {
             expiration_counts: BTreeMap::new(),
             retry_not_before: HashMap::new(),
             retry_failures: HashMap::new(),
+            meta_by_id: HashMap::new(),
+            key_index: HashMap::new(),
+            payer_pending: HashMap::new(),
+            account_or_auth_mutation_count: 0,
+            front_seq: 0,
+            back_seq: 0,
             next_batch_id: 0,
             detached_batches: Vec::new(),
         }
@@ -156,6 +315,81 @@ impl Mempool {
         self.try_insert_with_deadline(Arc::new(transaction), expiration)
     }
 
+    fn insert_entry_meta(&mut self, transaction: Arc<PackedTransaction>, push_front: bool) {
+        let id = *transaction.id();
+        let (keys, mutates_account_or_auth) = extract_preflight_keys(&transaction);
+        let payer = transaction.get_transaction().first_authorizer();
+        let unprunable_bytes = transaction.get_unprunable_size().unwrap_or(0);
+        let prunable_bytes = transaction.get_prunable_size().unwrap_or(0);
+        let seq = if push_front {
+            self.front_seq -= 1;
+            self.front_seq
+        } else {
+            let seq = self.back_seq;
+            self.back_seq += 1;
+            seq
+        };
+        for &key in &keys {
+            let bucket = self.key_index.entry(key).or_default();
+            if push_front {
+                bucket.push_front(id);
+            } else {
+                bucket.push_back(id);
+            }
+        }
+        if mutates_account_or_auth {
+            self.account_or_auth_mutation_count += 1;
+        }
+        if let Some(payer) = payer {
+            self.payer_pending
+                .entry(payer)
+                .or_default()
+                .add(unprunable_bytes, prunable_bytes);
+        }
+        self.meta_by_id.insert(
+            id,
+            EntryMeta {
+                seq,
+                tx: transaction,
+                keys,
+                mutates_account_or_auth,
+                payer,
+                unprunable_bytes,
+                prunable_bytes,
+            },
+        );
+    }
+
+    fn remove_entry_meta(&mut self, id: &Id, popped_from_front: bool) {
+        let Some(meta) = self.meta_by_id.remove(id) else {
+            return;
+        };
+        if popped_from_front {
+            for key in &meta.keys {
+                if let Some(bucket) = self.key_index.get_mut(key) {
+                    if bucket.front() == Some(id) {
+                        bucket.pop_front();
+                    }
+                    if bucket.is_empty() {
+                        self.key_index.remove(key);
+                    }
+                }
+            }
+        }
+        if meta.mutates_account_or_auth {
+            self.account_or_auth_mutation_count =
+                self.account_or_auth_mutation_count.saturating_sub(1);
+        }
+        if let Some(payer) = meta.payer
+            && let Some(usage) = self.payer_pending.get_mut(&payer)
+        {
+            usage.sub(meta.unprunable_bytes, meta.prunable_bytes);
+            if usage.tx_count == 0 {
+                self.payer_pending.remove(&payer);
+            }
+        }
+    }
+
     fn try_insert_with_deadline(
         &mut self,
         transaction: Arc<PackedTransaction>,
@@ -181,6 +415,7 @@ impl Mempool {
         let bounded_expiration = signed_expiration.min(expiration);
         self.expiration_by_id
             .insert(transaction.id().clone(), bounded_expiration);
+        self.insert_entry_meta(Arc::clone(&transaction), false);
         self.transactions_list.push_back(transaction);
         self.record_expiration(bounded_expiration);
         Ok(true)
@@ -195,8 +430,10 @@ impl Mempool {
     /// extending its local TTL.
     pub fn pop_transaction_with_deadline(&mut self) -> Option<(PackedTransaction, Option<u32>)> {
         if let Some(transaction) = self.transactions_list.pop_front() {
-            self.transactions_map.remove(transaction.id());
-            let expiration = self.expiration_by_id.remove(transaction.id());
+            let id = *transaction.id();
+            self.transactions_map.remove(&id);
+            self.remove_entry_meta(&id, true);
+            let expiration = self.expiration_by_id.remove(&id);
             if let Some(expiration) = expiration {
                 self.remove_expiration(expiration);
             }
@@ -227,6 +464,7 @@ impl Mempool {
         if let Some(index) = self.transactions_list.iter().position(|x| x.id() == tx_id) {
             let transaction = self.transactions_list.remove(index).unwrap();
             self.transactions_map.remove(tx_id);
+            self.remove_entry_meta(tx_id, index == 0);
             self.retry_not_before.remove(tx_id);
             self.retry_failures.remove(tx_id);
             let expiration = self.expiration_by_id.remove(transaction.id());
@@ -240,6 +478,32 @@ impl Mempool {
         self.transactions_list.len() > 0
     }
 
+    /// Whether any live or detached transaction creates an account or mutates an
+    /// authority (`newaccount`, `updateauth`, `deleteauth`, `linkauth`, `unlinkauth`).
+    pub fn has_account_or_auth_mutations(&self) -> bool {
+        self.account_or_auth_mutation_count > 0
+            || self
+                .detached_batches
+                .iter()
+                .any(|batch| batch.account_or_auth_mutation_count > 0)
+    }
+
+    /// Aggregate pending transaction count and packed NET byte totals currently
+    /// queued (live + detached) with `payer` as first authorizer.
+    pub fn payer_pending_usage(&self, payer: u64) -> PendingPayerUsage {
+        let mut total = self.payer_pending.get(&payer).copied().unwrap_or_default();
+        for batch in &self.detached_batches {
+            if let Some(usage) = batch.payer_pending.get(&payer) {
+                total.tx_count = total.tx_count.saturating_add(usage.tx_count);
+                total.unprunable_bytes = total
+                    .unprunable_bytes
+                    .saturating_add(usage.unprunable_bytes);
+                total.prunable_bytes = total.prunable_bytes.saturating_add(usage.prunable_bytes);
+            }
+        }
+        total
+    }
+
     /// The pooled transactions in execution order, including any currently
     /// detached build/verify batches ahead of live arrivals. Used by push
     /// preflight so a transaction that depends on one already admitted (even if
@@ -248,34 +512,25 @@ impl Mempool {
     pub fn transactions(&self) -> impl Iterator<Item = &PackedTransaction> {
         self.detached_batches
             .iter()
-            .flat_map(|(_, batch)| batch.iter().map(Arc::as_ref))
+            .flat_map(|batch| batch.transactions_list.iter().map(Arc::as_ref))
             .chain(self.transactions_list.iter().map(Arc::as_ref))
     }
 
-    /// Collect pooled transactions (newest-first scan up to `max_scan`, capped
-    /// at `max_matches` and a tight wall-clock budget) that may establish state
-    /// needed by `target`, returned in chronological execution order.
+    /// Collect pooled transactions (via O(1) inverted-index lookups, capped at
+    /// `max_scan` candidates inspected, `max_matches` matched, and a tight
+    /// wall-clock budget) that may establish state needed by `target`, returned
+    /// in chronological execution order.
     ///
     /// Unrelated transactions (for example, unrelated `eosio.token::transfer`
-    /// traffic) are skipped while matching actor/account/contract dependencies
-    /// are expanded transitively. An unrelated failing push therefore matches
-    /// nothing and pays zero pool replays, while a dependent pair stays visible
-    /// across hundreds of unrelated pooled transactions or a detached batch.
+    /// traffic) are never scanned, while matching actor/account/contract
+    /// dependencies (including `newaccount X` followed by `eosio.token::transfer`
+    /// to `X`) are expanded transitively across both live and detached batches.
     pub fn matching_pending_for_preflight(
         &self,
         target: &PackedTransaction,
         max_scan: usize,
         max_matches: usize,
     ) -> Vec<PackedTransaction> {
-        const SYSTEM_AND_TOKEN_CONTRACTS: [u64; 4] = [
-            pulsevm_name_macro::name!("eosio"),
-            pulsevm_name_macro::name!("pulse"),
-            pulsevm_name_macro::name!("eosio.token"),
-            pulsevm_name_macro::name!("pulse.token"),
-        ];
-        // Scan only the leading action-data window where target account/name
-        // parameters sit, avoiding large payloads such as 200 KB msig memos.
-        const DATA_SCAN_BYTES: usize = 512;
         const SCAN_BUDGET: Duration = Duration::from_millis(5);
 
         if max_scan == 0 || max_matches == 0 {
@@ -285,94 +540,92 @@ impl Mempool {
             return Vec::new();
         }
 
-        let target_trx = target.get_transaction();
-        let mut relevant_names: Vec<u64> = Vec::with_capacity(8);
-        let mut relevant_contracts: Vec<u64> = Vec::with_capacity(4);
-        let push_unique = |list: &mut Vec<u64>, val: u64| {
-            if !list.contains(&val) {
-                list.push(val);
-            }
-        };
-        for action in &target_trx.actions {
-            let contract = action.account().as_u64();
-            if !SYSTEM_AND_TOKEN_CONTRACTS.contains(&contract) {
-                push_unique(&mut relevant_names, contract);
-                push_unique(&mut relevant_contracts, contract);
-            }
-            for auth in action.authorization() {
-                push_unique(&mut relevant_names, auth.actor());
-            }
-        }
-        for action in &target_trx.context_free_actions {
-            let contract = action.account().as_u64();
-            if !SYSTEM_AND_TOKEN_CONTRACTS.contains(&contract) {
-                push_unique(&mut relevant_names, contract);
-                push_unique(&mut relevant_contracts, contract);
-            }
-        }
-        if relevant_names.is_empty() && relevant_contracts.is_empty() {
+        let (initial_keys, _) = extract_preflight_keys(target);
+        if initial_keys.is_empty() {
             return Vec::new();
         }
 
         let started = Instant::now();
-        let mut matched: Vec<Arc<PackedTransaction>> = Vec::new();
-        let mut scanned = 0usize;
-        let candidates = self.transactions_list.iter().rev().chain(
-            self.detached_batches
-                .iter()
-                .rev()
-                .flat_map(|(_, b)| b.iter().rev()),
-        );
-
-        for candidate in candidates {
-            if scanned >= max_scan
-                || matched.len() >= max_matches
-                || (scanned & 63 == 0 && scanned > 0 && started.elapsed() >= SCAN_BUDGET)
-            {
-                break;
-            }
-            scanned += 1;
-            if candidate.id() == target.id() {
-                continue;
-            }
-
-            let candidate_trx = candidate.get_transaction();
-            let matches = candidate_trx.actions.iter().any(|action| {
-                let contract = action.account().as_u64();
-                if relevant_contracts.contains(&contract) {
-                    return true;
-                }
-                if action
-                    .authorization()
-                    .iter()
-                    .any(|auth| relevant_names.contains(&auth.actor()))
-                {
-                    return true;
-                }
-                let data = action.data();
-                let prefix = &data[..data.len().min(DATA_SCAN_BYTES)];
-                prefix.windows(8).any(|chunk| {
-                    let raw = u64::from_le_bytes(chunk.try_into().expect("8-byte window"));
-                    relevant_names.contains(&raw)
-                })
-            });
-
-            if matches {
-                for action in &candidate_trx.actions {
-                    let contract = action.account().as_u64();
-                    if !SYSTEM_AND_TOKEN_CONTRACTS.contains(&contract) {
-                        push_unique(&mut relevant_contracts, contract);
-                    }
-                    for auth in action.authorization() {
-                        push_unique(&mut relevant_names, auth.actor());
-                    }
-                }
-                matched.push(Arc::clone(candidate));
+        let mut expanded_keys: HashSet<u64> = HashSet::with_capacity(initial_keys.len() * 2);
+        let mut key_queue: VecDeque<u64> = VecDeque::new();
+        for key in initial_keys {
+            if expanded_keys.insert(key) {
+                key_queue.push_back(key);
             }
         }
 
-        matched.reverse();
-        matched.into_iter().map(Arc::unwrap_or_clone).collect()
+        let mut matched_ids: HashSet<Id> = HashSet::new();
+        // Order key `(batch_rank, seq)` preserves exact chronological order
+        // across detached batches (ranks `0..detached_batches.len()`) and the
+        // live pool (`usize::MAX`).
+        let mut matched: Vec<((usize, i64), Arc<PackedTransaction>)> = Vec::new();
+        let mut inspected = 0usize;
+
+        while let Some(key) = key_queue.pop_front() {
+            if inspected >= max_scan
+                || matched.len() >= max_matches
+                || (inspected & 63 == 0 && inspected > 0 && started.elapsed() >= SCAN_BUDGET)
+            {
+                break;
+            }
+
+            // Search live pool newest-first, then detached batches newest-first.
+            if let Some(bucket) = self.key_index.get(&key) {
+                for candidate_id in bucket.iter().rev() {
+                    if inspected >= max_scan || matched.len() >= max_matches {
+                        break;
+                    }
+                    inspected += 1;
+                    if candidate_id == target.id() || matched_ids.contains(candidate_id) {
+                        continue;
+                    }
+                    let Some(meta) = self.meta_by_id.get(candidate_id) else {
+                        continue;
+                    };
+                    matched_ids.insert(*candidate_id);
+                    matched.push(((usize::MAX, meta.seq), Arc::clone(&meta.tx)));
+                    for &next_key in &meta.keys {
+                        if expanded_keys.insert(next_key) {
+                            key_queue.push_back(next_key);
+                        }
+                    }
+                }
+            }
+
+            for (batch_rank, batch) in self.detached_batches.iter().enumerate().rev() {
+                if inspected >= max_scan || matched.len() >= max_matches {
+                    break;
+                }
+                let Some(bucket) = batch.key_index.get(&key) else {
+                    continue;
+                };
+                for candidate_id in bucket.iter().rev() {
+                    if inspected >= max_scan || matched.len() >= max_matches {
+                        break;
+                    }
+                    inspected += 1;
+                    if candidate_id == target.id() || matched_ids.contains(candidate_id) {
+                        continue;
+                    }
+                    let Some(meta) = batch.meta_by_id.get(candidate_id) else {
+                        continue;
+                    };
+                    matched_ids.insert(*candidate_id);
+                    matched.push(((batch_rank, meta.seq), Arc::clone(&meta.tx)));
+                    for &next_key in &meta.keys {
+                        if expanded_keys.insert(next_key) {
+                            key_queue.push_back(next_key);
+                        }
+                    }
+                }
+            }
+        }
+
+        matched.sort_by_key(|(order, _)| *order);
+        matched
+            .into_iter()
+            .map(|(_, tx)| Arc::unwrap_or_clone(tx))
+            .collect()
     }
 
     /// Whether the pool holds a transaction that is due to be retried at
@@ -440,10 +693,15 @@ impl Mempool {
     pub fn take_all(&mut self) -> MempoolBatch {
         let batch_id = self.next_batch_id;
         self.next_batch_id = self.next_batch_id.wrapping_add(1);
-        let detached_snapshot: Vec<Arc<PackedTransaction>> =
-            self.transactions_list.iter().map(Arc::clone).collect();
-        if !detached_snapshot.is_empty() {
-            self.detached_batches.push((batch_id, detached_snapshot));
+        if !self.transactions_list.is_empty() {
+            self.detached_batches.push(DetachedBatchSnapshot {
+                batch_id,
+                transactions_list: self.transactions_list.iter().map(Arc::clone).collect(),
+                meta_by_id: self.meta_by_id.clone(),
+                key_index: self.key_index.clone(),
+                payer_pending: self.payer_pending.clone(),
+                account_or_auth_mutation_count: self.account_or_auth_mutation_count,
+            });
         }
         let transactions = Mempool {
             transactions_list: std::mem::take(&mut self.transactions_list),
@@ -453,6 +711,14 @@ impl Mempool {
             expiration_counts: std::mem::take(&mut self.expiration_counts),
             retry_not_before: std::mem::take(&mut self.retry_not_before),
             retry_failures: std::mem::take(&mut self.retry_failures),
+            meta_by_id: std::mem::take(&mut self.meta_by_id),
+            key_index: std::mem::take(&mut self.key_index),
+            payer_pending: std::mem::take(&mut self.payer_pending),
+            account_or_auth_mutation_count: std::mem::take(
+                &mut self.account_or_auth_mutation_count,
+            ),
+            front_seq: std::mem::take(&mut self.front_seq),
+            back_seq: std::mem::take(&mut self.back_seq),
             next_batch_id: 0,
             detached_batches: Vec::new(),
         };
@@ -472,7 +738,7 @@ impl Mempool {
     /// TTL or resetting its failure backoff on every merge.
     fn prepend_missing(&mut self, mut older: Self) {
         while let Some(transaction) = older.transactions_list.pop_back() {
-            let id = transaction.id().clone();
+            let id = *transaction.id();
             // A detached batch can race with block acceptance removing an
             // already-considered transaction. Do not let a stale auxiliary
             // expiry index panic the consensus worker; reconstruct a bounded
@@ -491,6 +757,8 @@ impl Mempool {
             if self.transactions_list.len() + self.reserved_ids.len() < MAX_MEMPOOL_SIZE
                 && self.transactions_map.insert(id)
             {
+                self.expiration_by_id.insert(id, expiration);
+                self.insert_entry_meta(Arc::clone(&transaction), true);
                 self.transactions_list.push_front(transaction);
                 self.record_expiration(expiration);
                 if let Some(not_before) = retry_not_before {
@@ -509,7 +777,7 @@ impl Mempool {
     /// during execution.
     pub fn finish_batch(&mut self, batch: MempoolBatch) {
         self.detached_batches
-            .retain(|(id, _)| *id != batch.batch_id);
+            .retain(|snapshot| snapshot.batch_id != batch.batch_id);
         for id in &batch.reservations {
             self.reserved_ids.remove(id);
         }
@@ -548,11 +816,7 @@ impl Mempool {
     }
 
     fn refresh_index(&mut self) {
-        self.transactions_map = self
-            .transactions_list
-            .iter()
-            .map(|tx| tx.id().clone())
-            .collect();
+        self.transactions_map = self.transactions_list.iter().map(|tx| *tx.id()).collect();
         self.expiration_by_id
             .retain(|id, _| self.transactions_map.contains(id));
         self.retry_not_before
@@ -563,6 +827,18 @@ impl Mempool {
         let expirations: Vec<u32> = self.expiration_by_id.values().copied().collect();
         for expiration in expirations {
             self.record_expiration(expiration);
+        }
+
+        self.meta_by_id.clear();
+        self.key_index.clear();
+        self.payer_pending.clear();
+        self.account_or_auth_mutation_count = 0;
+        self.front_seq = 0;
+        self.back_seq = 0;
+        let entries: Vec<Arc<PackedTransaction>> =
+            self.transactions_list.iter().map(Arc::clone).collect();
+        for tx in entries {
+            self.insert_entry_meta(tx, false);
         }
     }
 
@@ -992,5 +1268,113 @@ mod tests {
 
         assert!(!mempool.has_expired(&TimePoint::from(TimePointSec::new(expected_deadline))));
         assert!(mempool.has_expired(&TimePoint::from(TimePointSec::new(expected_deadline + 1))));
+    }
+
+    #[test]
+    fn newaccount_followed_by_token_transfer_matches_target_account_in_index() {
+        use crate::chain::{
+            authority::PermissionLevel,
+            name::Name,
+            transaction::Action,
+        };
+        use std::str::FromStr;
+
+        // eosio::newaccount(creator="eosio", name="newacct")
+        let mut newacct_data = Vec::new();
+        newacct_data.extend_from_slice(&Name::from_str("eosio").unwrap().as_u64().to_le_bytes());
+        newacct_data.extend_from_slice(&Name::from_str("newacct").unwrap().as_u64().to_le_bytes());
+        let newacct_action = Action::new(
+            Name::from_str("eosio").unwrap(),
+            Name::from_str("newaccount").unwrap(),
+            newacct_data,
+            vec![PermissionLevel::new(
+                Name::from_str("eosio").unwrap().as_u64(),
+                Name::from_str("active").unwrap().as_u64(),
+            )],
+        );
+        let newacct_tx = PackedTransaction::new(
+            Vec::new(),
+            TransactionCompression::None,
+            pulsevm_crypto::Bytes::default(),
+            Transaction::new(
+                TransactionHeader::new(TimePointSec::maximum(), 1, 0, 0u32.into(), 0, 0u32.into()),
+                vec![],
+                vec![newacct_action],
+            )
+            .pack()
+            .unwrap()
+            .into(),
+        )
+        .unwrap();
+
+        // eosio.token::transfer(from="funder", to="newacct", 1 XPR, "")
+        let mut transfer_data = Vec::new();
+        transfer_data.extend_from_slice(&Name::from_str("funder").unwrap().as_u64().to_le_bytes());
+        transfer_data.extend_from_slice(&Name::from_str("newacct").unwrap().as_u64().to_le_bytes());
+        transfer_data.extend_from_slice(&10_000i64.to_le_bytes());
+        transfer_data.extend_from_slice(&0x0000_0000_5250_5804u64.to_le_bytes());
+        let transfer_tx = action_tx("eosio.token", "funder", transfer_data, 2);
+
+        // Unrelated eosio.token::transfer traffic with the same asset symbol must
+        // neither match nor pollute the dependency lookup.
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(newacct_tx.clone());
+        for i in 0..250u16 {
+            let mut unrelated_data = Vec::new();
+            unrelated_data
+                .extend_from_slice(&Name::from_str("alice").unwrap().as_u64().to_le_bytes());
+            unrelated_data
+                .extend_from_slice(&Name::from_str("bob").unwrap().as_u64().to_le_bytes());
+            unrelated_data.extend_from_slice(&10_000i64.to_le_bytes());
+            unrelated_data.extend_from_slice(&0x0000_0000_5250_5804u64.to_le_bytes());
+            mempool.add_transaction(action_tx("eosio.token", "alice", unrelated_data, 100 + i));
+        }
+
+        let matched = mempool.matching_pending_for_preflight(&transfer_tx, 2_048, 64);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id(), newacct_tx.id());
+        assert!(mempool.has_account_or_auth_mutations());
+
+        // An unrelated transfer sharing the same `4,XPR` symbol matches nothing.
+        let mut other_data = Vec::new();
+        other_data.extend_from_slice(&Name::from_str("charlie").unwrap().as_u64().to_le_bytes());
+        other_data.extend_from_slice(&Name::from_str("dave").unwrap().as_u64().to_le_bytes());
+        other_data.extend_from_slice(&10_000i64.to_le_bytes());
+        other_data.extend_from_slice(&0x0000_0000_5250_5804u64.to_le_bytes());
+        let other = action_tx("eosio.token", "charlie", other_data, 999);
+        assert!(
+            mempool
+                .matching_pending_for_preflight(&other, 2_048, 64)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn payer_pending_usage_tracks_live_detached_and_removed_entries() {
+        use crate::chain::name::Name;
+        use std::str::FromStr;
+
+        let alice = Name::from_str("alice").unwrap().as_u64();
+        let mut mempool = Mempool::new();
+        let t1 = action_tx("eosio.token", "alice", vec![0; 16], 1);
+        let t2 = action_tx("eosio.token", "alice", vec![0; 16], 2);
+        mempool.add_transaction(t1.clone());
+        mempool.add_transaction(t2.clone());
+
+        let usage = mempool.payer_pending_usage(alice);
+        assert_eq!(usage.tx_count, 2);
+        assert!(usage.unprunable_bytes > 0);
+
+        let mut batch = mempool.take_all();
+        assert_eq!(mempool.payer_pending_usage(alice).tx_count, 2);
+        assert_eq!(
+            batch.transactions_mut().pop_transaction().unwrap().id(),
+            t1.id()
+        );
+        mempool.finish_batch(batch);
+
+        assert_eq!(mempool.payer_pending_usage(alice).tx_count, 1);
+        mempool.remove_transaction(t2.id());
+        assert_eq!(mempool.payer_pending_usage(alice).tx_count, 0);
     }
 }

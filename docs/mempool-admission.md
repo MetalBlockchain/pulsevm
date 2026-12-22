@@ -139,18 +139,20 @@ the synced block. Untested: transactions gossiped to a node while it is still
 syncing.
 
 These outcomes are node-local and held in a bounded in-memory cache of the last
-10,000 transactions (`MAX_TRACKED_TRANSACTION_STATUSES`), not a record.
+10,000 transactions (`MAX_TRACKED_TRANSACTION_STATUSES`), seeded at startup
+from the accepted `block_log` tail so recent `included` statuses survive clean
+restarts and `kill -9`.
 `included` ages out like every other status: in the rehearsal an `included`
 status read `unknown` 48 s later, during a ~220 tx/s flood, after ~10,500 later
-transactions had displaced it. A restart empties the cache. `included` means the
-node accepted a block containing the transaction. For durable proof read the block
-(`get_block` at the reported `block_num`, and find the id in it) or a history
-service fed by this chain's state history (`get_transaction` there; this node
-does not serve `/v1/history`); exchange-facing clients must confirm inclusion
-that way rather than rely on `get_transaction_status` indefinitely.
+transactions had displaced it. `included` means the node accepted a block
+containing the transaction. For durable proof read the block (`get_block` at
+the reported `block_num`, and find the id in it) or a history service fed by
+this chain's state history (`get_transaction` there; this node does not serve
+`/v1/history`); exchange-facing clients must confirm inclusion that way rather
+than rely on `get_transaction_status` indefinitely.
 `unknown` means this node has no record (it did not see the transaction, the
-status aged out, or the node restarted or state-synced); it is not "not
-executed" and not a reason to re-sign. The cache size is not raised here: a
+status aged out past the 10,000-entry window, or the node state-synced past it);
+it is not "not executed" and not a reason to re-sign. The cache size is not raised here: a
 larger one only moves the horizon (100,000 is about 7.5 minutes at the same
 rate) and admission rescans the cache's order list on every new transaction, so
 its cost grows with the size. A failed transaction has no block receipt, so

@@ -1130,6 +1130,10 @@ impl Vm for VirtualMachine {
             controller.mempool_admission_state()
         };
         self.rpc_service.set_admission_state(admission_state);
+        {
+            let controller = self.controller.read().await;
+            self.rpc_service.seed_statuses_from_controller(&controller);
+        }
         // A node that cannot keep summaries still runs; it just offers none.
         if let Err(error) = self.summaries.open(summaries_dir) {
             spdlog::warn!("this node will offer no state summaries: {error}");

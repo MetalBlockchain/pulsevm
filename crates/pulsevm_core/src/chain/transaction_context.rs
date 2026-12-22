@@ -70,7 +70,7 @@ use pulsevm_serialization::{
 // billing from every action authorizer to only the first authorizer. XPR has
 // this feature active; keeping the gate matters for replaying earlier history
 // and for chains that have not activated it yet.
-const ONLY_BILL_FIRST_AUTHORIZER_FEATURE_DIGEST: [u8; 32] = [
+pub(crate) const ONLY_BILL_FIRST_AUTHORIZER_FEATURE_DIGEST: [u8; 32] = [
     0x8b, 0xa5, 0x2f, 0xe7, 0xa3, 0x95, 0x6c, 0x5c, 0xd3, 0xa6, 0x56, 0xa3, 0x17, 0x4b, 0x93, 0x1d,
     0x3b, 0xb2, 0xab, 0xb4, 0x55, 0x78, 0xbe, 0xfc, 0x59, 0xf2, 0x83, 0xec, 0xd8, 0x16, 0xa4, 0x05,
 ];
@@ -1264,7 +1264,7 @@ impl TransactionContext {
             receiver.clone(),
             action_ordinal,
             recurse_depth,
-            self.get_cpu_limit()?,
+            self.remaining_cpu_limit()?,
             context_free,
         )?;
 
@@ -1688,15 +1688,28 @@ impl TransactionContext {
         Ok(self.inner.read()?.cpu_limit_due_to_block)
     }
 
-    /// Instruction-meter budget for the current action. Accepted-block replay
-    /// uses the producer's recorded bill and, like nodeos validation, does not
-    /// stop execution at this node's objective account/block CPU allowance.
+    /// Instruction-meter budget for the transaction as a whole. Accepted-block
+    /// replay uses the producer's recorded bill and, like nodeos validation,
+    /// does not stop execution at this node's objective account/block CPU
+    /// allowance.
     pub fn get_cpu_limit(&self) -> Result<i64, ChainError> {
         let inner = self.inner.read()?;
         Ok(Self::execution_cpu_limit(
             inner.explicit_billed_cpu_time,
             inner.cpu_limit,
         ))
+    }
+
+    /// Remaining instruction-meter budget after deducting CPU already spent by
+    /// prior actions and notifications in this transaction.
+    pub fn remaining_cpu_limit(&self) -> Result<i64, ChainError> {
+        let inner = self.inner.read()?;
+        let limit = Self::execution_cpu_limit(inner.explicit_billed_cpu_time, inner.cpu_limit);
+        if limit < 0 {
+            return Ok(-1);
+        }
+        let used = i64::from(inner.trace.receipt.cpu_usage_us);
+        Ok(limit.saturating_sub(used).max(0))
     }
 
     /// Override the objective CPU budget after initialization. Advisory
