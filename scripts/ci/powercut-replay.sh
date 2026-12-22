@@ -116,13 +116,15 @@ fi
 # ---- true cut-point mode (D10) ---------------------------------------------
 # Probe first, before any cluster work: a missing backend is BLOCKED (43).
 cutpoint_missing_dm() {
-    local missing=()
+    local missing=() sudo_cmd=""
     [[ "$(uname -s)" == Linux ]] || missing+=("Linux (running on $(uname -s))")
-    if [[ "$(id -u)" != 0 ]] && ! sudo -n true 2>/dev/null; then missing+=("root or passwordless sudo"); fi
+    if [[ "$(id -u)" != 0 ]]; then
+        if sudo -n true 2>/dev/null; then sudo_cmd="sudo -n"; else missing+=("root or passwordless sudo"); fi
+    fi
     command -v dmsetup >/dev/null 2>&1 || missing+=("dmsetup")
     command -v losetup >/dev/null 2>&1 || missing+=("losetup")
     command -v mkfs.ext4 >/dev/null 2>&1 || missing+=("mkfs.ext4")
-    if command -v dmsetup >/dev/null 2>&1 && ! grep -q '^log-writes' <<<"$(dmsetup targets 2>/dev/null)"; then
+    if command -v dmsetup >/dev/null 2>&1 && ! grep -q '^log-writes' <<<"$($sudo_cmd dmsetup targets 2>/dev/null)"; then
         missing+=("dm log-writes target (kernel module dm_log_writes not loaded/available)")
     fi
     local lw="${POWERCUT_LOG_WRITES_BIN:-}"
@@ -180,11 +182,14 @@ if [[ "${1:-}" == "--cutpoint-run" ]]; then
     mkdir -p "$MNT" "$WORK/evidence"
     DM_NAME="pulsevm-pcut-$$"; LOOP_DATA=""; LOOP_LOG=""
     cutpoint_cleanup() {
+        $SUDO umount "$WORK/cutpoint-img-mnt" 2>/dev/null || true
         $SUDO umount "$MNT" 2>/dev/null || true
         if [[ "$BACKEND" == dm ]]; then $SUDO dmsetup remove "$DM_NAME" 2>/dev/null || true; fi
+        [[ -n "${scratch_loop:-}" ]] && $SUDO losetup -d "$scratch_loop" 2>/dev/null || true
         [[ -n "$LOOP_DATA" ]] && $SUDO losetup -d "$LOOP_DATA" 2>/dev/null || true
         [[ -n "$LOOP_LOG" ]] && $SUDO losetup -d "$LOOP_LOG" 2>/dev/null || true
         cluster_teardown
+        return 0
     }
     trap cutpoint_cleanup EXIT
     cluster_boot "$PLUGIN_BIN"; wait_converged 180 "before cutpoint recording"
@@ -209,17 +214,43 @@ if [[ "${1:-}" == "--cutpoint-run" ]]; then
             mountpoint -q "$MNT" || fail "lazyfs did not mount at $MNT"
             ;;
     esac
-    # Move the victim's data onto the recording layer and link it back, so
-    # every write from here is recorded (dm) or droppable (lazyfs).
+    # Move BOTH MetalGo's db/ and the plugin's data dir onto the recording
+    # layer and link them back, so host proposervm/pebbledb writes and VM
+    # WAL/block_log writes share the exact same block-device barrier history.
+    vdb="$NETDIR/node$VICTIM/db"
     node_stop_clean "$VICTIM"
-    $SUDO mkdir -p "$MNT/victim"; $SUDO cp -a "$vdir/." "$MNT/victim/" || fail "copying the victim data onto the recording layer failed"
+    $SUDO mkdir -p "$MNT/victim" "$MNT/db"
+    $SUDO chown "$(id -un):$(id -gn)" "$MNT/victim" "$MNT/db" || true
+    cp -a "$vdir/." "$MNT/victim/" || fail "copying the victim data onto the recording layer failed"
+    cp -a "$vdb/." "$MNT/db/" || fail "copying the victim db onto the recording layer failed"
     mv "$vdir" "$parent/victim-data-orig"; ln -s "$MNT/victim" "$vdir"
+    mv "$vdb" "$NETDIR/node$VICTIM/db-orig"; ln -s "$MNT/db" "$vdb"
+    if [[ "$BACKEND" == dm ]]; then sync -f "$MNT"; fi
     node_start "$VICTIM"; wait_node_serving "$VICTIM" 180 || fail "the victim did not serve from the recording layer"
     start_head="$(node_head "$VICTIM")"; : >"$ACKED"
     for _ in $(seq 1 "${POWERCUT_TX_PER_CYCLE:-5}"); do
         tx="$(send_newaccount "$(node_url "$VICTIM")" pcut)" || fail "the victim refused a transaction during recording"
         echo "$tx" >>"$ACKED"
     done
+    # Wait until every acknowledged tx is included and synced, then emit a
+    # dm-log-writes mark (or read entry count) so cuts only start after ACKED.
+    acked_ok_deadline=$((SECONDS + 120))
+    while [[ $SECONDS -lt $acked_ok_deadline ]]; do
+        all_inc=1
+        while read -r tx; do
+            st="$(rpc "$(node_url "$VICTIM")" pulsevm.getTransactionStatus "{\"tx_id\":\"$tx\"}" 2>/dev/null | jq -r '.result.status // "error"' 2>/dev/null || echo error)"
+            if [[ "$st" != included ]]; then all_inc=0; break; fi
+        done <"$ACKED"
+        [[ "$all_inc" == 1 ]] && break
+        sleep 1
+    done
+    [[ "$all_inc" == 1 ]] || fail "acknowledged recording transactions did not reach included status"
+    post_tx_head="$(node_head "$VICTIM")"
+    while [[ $(node_head "$VICTIM") -le "$post_tx_head" ]]; do sleep 1; done
+    if [[ "$BACKEND" == dm ]]; then
+        sync -f "$MNT"
+        $SUDO dmsetup message "$DM_NAME" 0 mark acked_ready || fail "dmsetup mark acked_ready failed"
+    fi
     deadline=$((SECONDS + 1800))
     while [[ $(( $(node_head "$VICTIM") - start_head )) -lt "$ACCEPTED" ]]; do
         [[ $SECONDS -lt $deadline ]] || fail "recording did not reach $ACCEPTED accepted blocks in 30 min"
@@ -235,36 +266,84 @@ if [[ "${1:-}" == "--cutpoint-run" ]]; then
     node_kill9 "$VICTIM"
     cuts_file="$WORK/cutpoint-cuts.txt"
     if [[ "$BACKEND" == dm ]]; then
-        "$LW" --log "$LOOP_LOG" --find >"$WORK/log-writes-find.txt" 2>&1 || fail "log-writes could not read the recorded log"
-        grep -Eo 'entry [0-9]+' "$WORK/log-writes-find.txt" | awk '{print $2}' >"$cuts_file" || true
-        [[ -s "$cuts_file" ]] || fail "log-writes reported no entries: nothing to replay"
-        # Every flush/FUA mark, plus RANDOM_CUTS deterministic random entries.
-        { "$LW" --log "$LOOP_LOG" --find --next-flush 2>/dev/null | grep -Eo '[0-9]+' | sed 's/^/flush /' || true
-          "$LW" --log "$LOOP_LOG" --find --next-fua 2>/dev/null | grep -Eo '[0-9]+' | sed 's/^/fua /' || true
-          shuf -n "$RANDOM_CUTS" "$cuts_file" | sed 's/^/random /'; } >"$WORK/cutpoint-plan.txt"
+        # Unmount/teardown the live dm target before inspecting/replaying its
+        # log so every bio submitted before kill -9 is flushed to LOOP_LOG.
+        $SUDO umount "$MNT" 2>/dev/null || true
+        $SUDO dmsetup remove "$DM_NAME" 2>/dev/null || true
+        mark_out="$($SUDO "$LW" --log "$LOOP_LOG" --find --end-mark acked_ready 2>/dev/null || true)"
+        min_cut_entry="${mark_out%%@*}"
+        [[ "$min_cut_entry" =~ ^[0-9]+$ ]] || min_cut_entry=0
+        total_entries="$($SUDO "$LW" --log "$LOOP_LOG" --num-entries 2>/dev/null || echo 0)"
+        [[ "$total_entries" =~ ^[0-9]+$ && "$total_entries" -gt "$((min_cut_entry + 1))" ]] \
+            || fail "log-writes reported insufficient entries ($total_entries <= $min_cut_entry): nothing to replay"
+        seq "$((min_cut_entry + 1))" "$((total_entries - 1))" >"$cuts_file"
+        # Enumerate every flush/FUA mark after acked_ready via xfstests
+        # --find --next-flush/--next-fua --start-entry, plus RANDOM_CUTS random entries.
+        find_flags() {
+            local kind="$1" flag="$2" cur="$((min_cut_entry + 1))" out entry
+            while [[ "$cur" -lt "$total_entries" ]]; do
+                out="$($SUDO "$LW" --log "$LOOP_LOG" --find "$flag" --start-entry "$cur" 2>/dev/null || true)"
+                entry="${out%%@*}"
+                [[ "$entry" =~ ^[0-9]+$ ]] || break
+                echo "$kind $entry"
+                cur=$((entry + 1))
+            done
+        }
+        barriers_file="$WORK/cutpoint-barriers.txt"
+        { find_flags flush --next-flush; find_flags fua --next-fua; } >"$barriers_file"
+        max_barriers="${POWERCUT_MAX_BARRIER_CUTS:-0}"
+        if [[ "$max_barriers" -gt 0 ]] && [[ "$(wc -l <"$barriers_file")" -gt "$max_barriers" ]]; then
+            # Evenly stride across all barriers when bounded by a runtime budget.
+            total_b="$(wc -l <"$barriers_file")"
+            awk -v n="$max_barriers" -v tot="$total_b" 'NR==1 || int((NR-1)*(n-1)/(tot-1)) > int((NR-2)*(n-1)/(tot-1))' "$barriers_file" >"$WORK/cutpoint-plan.txt"
+        else
+            cat "$barriers_file" >"$WORK/cutpoint-plan.txt"
+        fi
+        shuf -n "$RANDOM_CUTS" "$cuts_file" | sed 's/^/random /' >>"$WORK/cutpoint-plan.txt"
+        # Sort chronologically so we can replay incrementally in a single pass.
+        sort -k2,2n "$WORK/cutpoint-plan.txt" -o "$WORK/cutpoint-plan.txt"
     else
         seq 1 "$RANDOM_CUTS" | sed 's/^/random /' >"$WORK/cutpoint-plan.txt"
         echo "flush 0" >>"$WORK/cutpoint-plan.txt"  # the final synced state is the barrier cut
     fi
+    if [[ "$BACKEND" == dm ]]; then
+        base_scratch="$WORK/cutpoint-scratch-base.img"
+        rm -f "$base_scratch"; truncate -s 4G "$base_scratch"
+        prev_limit=0
+    fi
     cut_id=0
     while read -r kind entry; do
         cut_id=$((cut_id + 1))
-        image="$WORK/cutpoint-image-$cut_id"; rm -rf "$image"; mkdir -p "$image"
+        image="$WORK/cutpoint-image-$cut_id"; rm -rf "$image"; mkdir -p "$image/victim" "$image/db"
         if [[ "$BACKEND" == dm ]]; then
-            scratch="$WORK/cutpoint-scratch.img"; truncate -s 4G "$scratch"
+            target_limit=$((entry + 1))
+            if [[ "$target_limit" -gt "$prev_limit" ]]; then
+                $SUDO "$LW" --log "$LOOP_LOG" --replay "$base_scratch" --start-entry "$prev_limit" --limit "$((target_limit - prev_limit))" >>"$WORK/log-writes-replay.log" 2>&1 \
+                    || fail "log-writes incremental replay from $prev_limit to $entry failed"
+                prev_limit="$target_limit"
+            fi
+            scratch="$WORK/cutpoint-scratch.img"; rm -f "$scratch"
+            cp --sparse=always --reflink=auto "$base_scratch" "$scratch"
             scratch_loop="$($SUDO losetup -f --show "$scratch")" || fail "losetup failed for a replay scratch device"
-            "$LW" --log "$LOOP_LOG" --replay "$scratch_loop" --end-entry "$entry" >>"$WORK/log-writes-replay.log" 2>&1 \
-                || { $SUDO losetup -d "$scratch_loop" || true; fail "log-writes replay to entry $entry failed"; }
             img_mnt="$WORK/cutpoint-img-mnt"; mkdir -p "$img_mnt"
-            $SUDO mount -o ro "$scratch_loop" "$img_mnt" || fail "mounting the replayed image at entry $entry failed"
-            $SUDO cp -a "$img_mnt/victim/." "$image/" || true
-            $SUDO umount "$img_mnt"; $SUDO losetup -d "$scratch_loop" || true
+            # Mount read-write so ext4 replays its journal exactly as Linux
+            # does on boot after a power cut, then copy victim/ and db/.
+            $SUDO mount "$scratch_loop" "$img_mnt" \
+                || { $SUDO losetup -d "$scratch_loop" || true; fail "mounting the replayed image at entry $entry failed"; }
+            $SUDO cp -a "$img_mnt/victim/." "$image/victim/" || true
+            $SUDO cp -a "$img_mnt/db/." "$image/db/" || true
+            $SUDO chown -R "$(id -un):$(id -gn)" "$image" || true
+            $SUDO umount "$img_mnt"; $SUDO losetup -d "$scratch_loop" || true; scratch_loop=""
         else
             # Drop everything not synced, then the underlay is the cut image.
             printf '%s\n' "${POWERCUT_LAZYFS_DROP_STRING:-clear-cache}" >"${POWERCUT_LAZYFS_FIFO:?}" || fail "writing the LazyFS drop command failed"
-            cp -a "$MNT/victim/." "$image/" || true
+            cp -a "$MNT/victim/." "$image/victim/" || true
+            cp -a "$MNT/db/." "$image/db/" || true
         fi
-        rm "$vdir"; mkdir -p "$vdir"; cp -a "$image/." "$vdir/" 2>/dev/null || true
+        rm -rf "$vdir" "$vdb"; mkdir -p "$vdir" "$vdb"
+        cp -a "$image/victim/." "$vdir/" 2>/dev/null || true
+        cp -a "$image/db/." "$vdb/" 2>/dev/null || true
+        rm -rf "$image"
         refusals_before="$(node_logs "$VICTIM" | grep -cE -- "$REFUSAL_RE" || true)"
         node_start "$VICTIM"; started=0; caught=0
         if wait_node_serving "$VICTIM" 120; then started=1; fi
@@ -274,14 +353,30 @@ if [[ "${1:-}" == "--cutpoint-run" ]]; then
         if [[ "$started" == 1 ]]; then
             while read -r tx; do
                 st="$(rpc "$(node_url "$VICTIM")" pulsevm.getTransactionStatus "{\"tx_id\":\"$tx\"}" 2>/dev/null | jq -r '.result.status // "error"' 2>/dev/null || echo error)"
+                if [[ "$st" != included ]]; then
+                    # Process-local status cache can be empty or trimmed after
+                    # a cutpoint restart; verify durable inclusion from the
+                    # recovered block history via peer block_num.
+                    bnum="$(rpc "$(node_url "$PEER")" pulsevm.getTransactionStatus "{\"tx_id\":\"$tx\"}" 2>/dev/null | jq -r '.result.block_num // empty' 2>/dev/null || true)"
+                    if [[ -n "$bnum" ]] && rpc "$(node_url "$VICTIM")" pulsevm.getBlock "{\"block_num\":$bnum}" 2>/dev/null | jq -e --arg tx "$tx" 'any(.result.transactions[]?; (.id // .trx?.id // empty) == $tx)' >/dev/null 2>&1; then
+                        st="included"
+                    fi
+                fi
                 [[ "$st" == included ]] || lost=$((lost + 1))
             done <"$ACKED"
-            mine="$(node_head "$VICTIM")"; best="$(best_head)"; [[ "$mine" -gt 0 && "$mine" -ge $((best - 2)) ]] && caught=1
+            mine="$(node_head "$VICTIM")"; best="$(best_head)"
+            catch_deadline=$((SECONDS + 60))
+            while [[ "$mine" -le 0 || "$mine" -lt $((best - 2)) ]] && [[ $SECONDS -lt $catch_deadline ]]; do
+                sleep 1
+                mine="$(node_head "$VICTIM")"; best="$(best_head)"
+            done
+            [[ "$mine" -gt 0 && "$mine" -ge $((best - 2)) ]] && caught=1
         fi
         echo "cut $cut_id kind=$kind started=$started refusal=$refusal caught_up=$caught acked_lost=$lost" >>"$RECORD"
         say "cut $cut_id ($kind entry $entry): started=$started refusal=$refusal caught_up=$caught acked_lost=$lost"
         node_stop_any "$VICTIM" || true
     done <"$WORK/cutpoint-plan.txt"
+    [[ "$BACKEND" == dm ]] && rm -f "$base_scratch" "$WORK/cutpoint-scratch.img" || true
     cp "$RECORD" "$ACKED" "$WORK/evidence/" 2>/dev/null || true
     status=0; durability_judge cutpoint "$RECORD" "$ACCEPTED" "$RANDOM_CUTS" || status=$?
     case "$status" in

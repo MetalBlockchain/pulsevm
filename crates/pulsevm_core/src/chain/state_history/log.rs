@@ -1006,6 +1006,17 @@ impl StateHistoryLog {
             &header == CHECKSUM_HEADER
         };
         if !header_ok {
+            // Only treat as an all-zero torn header when the file is at least
+            // header-sized and every byte is 0 (ext4 delayed allocation after
+            // create+extend). A shorter non-matching file (e.g. 3 bytes) stays
+            // SidecarDamaged.
+            if len >= header_len && header == [0u8; 8] && rest_is_zero(&mut file, header_len, len)?
+            {
+                return Ok(ChecksumSidecar::TornTail {
+                    records_end: 0,
+                    len,
+                });
+            }
             if len % OLD_CHECKSUM_RECORD_SIZE == 0
                 && !Self::has_self_consistent_records(&mut file, len)?
             {
@@ -1016,7 +1027,23 @@ impl StateHistoryLog {
             ));
         }
         let whole_records = (len - header_len) / CHECKSUM_RECORD_SIZE;
-        let records_end = header_len + whole_records * CHECKSUM_RECORD_SIZE;
+        let mut records_end = header_len + whole_records * CHECKSUM_RECORD_SIZE;
+        // On ext4 (delayed/journaled allocation without fsync), a power cut
+        // can commit the extended file size before the appended data blocks
+        // hit disk, leaving trailing zero-filled records on the grid. No valid
+        // record is all zeros (SHA-256([0; 52])[..8] != 0), so strip any
+        // all-zero trailing whole records as part of the torn tail.
+        let rec_size = CHECKSUM_RECORD_SIZE as usize;
+        let mut zero_check = vec![0u8; rec_size];
+        while records_end >= header_len + CHECKSUM_RECORD_SIZE {
+            file.seek(SeekFrom::Start(records_end - CHECKSUM_RECORD_SIZE))?;
+            file.read_exact(&mut zero_check)?;
+            if zero_check.iter().all(|&b| b == 0) {
+                records_end -= CHECKSUM_RECORD_SIZE;
+            } else {
+                break;
+            }
+        }
         self.read_checked_record_window(&mut file, records_end)
             .map_err(|error| match error {
                 ShLogError::SidecarDamaged { reason, .. } if records_end != len => self
@@ -2881,6 +2908,47 @@ mod tests {
             .set_len(3)
             .unwrap();
         assert_sidecar_blamed(log.verify_checksum(2, &[2u8; 40]), "cut into header");
+    }
+
+    // Power loss on ext4 can commit an extended i_size before appended data
+    // blocks reach disk, leaving whole zero-filled records at the tail of an
+    // un-fsynced sidecar (found via dm-log-writes cutpoint replay).
+    #[test]
+    fn zero_filled_trailing_records_on_the_sidecar_are_treated_as_a_torn_tail() {
+        let (_dir, log, sums) = two_entries_with_sidecar("sums_zero_tail");
+        let clean_len = std::fs::metadata(&sums).unwrap().len();
+        append_bytes(&sums, &vec![0u8; 3 * CHECKSUM_RECORD_SIZE as usize]);
+
+        let found = log.inspect_checksum_sidecar().unwrap();
+        assert_eq!(
+            found,
+            ChecksumSidecar::TornTail {
+                records_end: clean_len,
+                len: clean_len + 3 * CHECKSUM_RECORD_SIZE
+            }
+        );
+        assert!(log.verify_checksum_in(&found, 2, &[2u8; 40]).unwrap());
+        assert_eq!(
+            log.repair_checksum_sidecar(&found).unwrap(),
+            Some(ChecksumSidecarRepair::TruncatedTornTail {
+                from: clean_len + 3 * CHECKSUM_RECORD_SIZE,
+                to: clean_len
+            })
+        );
+        assert_eq!(std::fs::metadata(&sums).unwrap().len(), clean_len);
+
+        // An all-zero file left when create+extend committed before header write.
+        std::fs::write(&sums, vec![0u8; 8 + CHECKSUM_RECORD_SIZE as usize]).unwrap();
+        let found_zero = log.inspect_checksum_sidecar().unwrap();
+        assert_eq!(
+            found_zero,
+            ChecksumSidecar::TornTail {
+                records_end: 0,
+                len: 8 + CHECKSUM_RECORD_SIZE
+            }
+        );
+        log.repair_checksum_sidecar(&found_zero).unwrap();
+        assert_eq!(std::fs::metadata(&sums).unwrap().len(), 0);
     }
 
     // A crash after the log append but before the sidecar write leaves the
