@@ -295,6 +295,44 @@ newest_snapshot_bytes() { # node dir
   if [[ -n "$f" ]]; then wc -c <"$f" | tr -d ' '; else echo 0; fi
 }
 
+# Wait until all surviving peers have written a summary >= $1 AND advanced at
+# least state_summary_min_age blocks past it. `offer_latest(tip, min_age)` only
+# serves a summary once tip >= height + min_age; checking the summary file on
+# one peer plus a fixed sleep raced under heavy state when peers were only 1
+# block past the summary, causing peers to offer the previous summary instead.
+wait_for_offer_ready_summary() { # target_height timeout_secs context_msg
+  local target="$1" wait_secs="$2" context="${3:-}"
+  local chain_cfg min_age have=0 ready=0 peer_head peer_have min_peer_head
+  chain_cfg="$(find "$(dir_of "${PEER_NAMES[0]}")/configs/chains/$CHAIN_ID" -name config.json | head -1)"
+  min_age="$(jq -r '.state_summary_min_age // 8' "$chain_cfg" 2>/dev/null || echo 8)"
+  log "waiting for all ${#PEER_NAMES[@]} peers to hold a summary >= $target and reach height + $min_age ${context}"
+  local deadline=$((SECONDS + wait_secs))
+  while [[ "$SECONDS" -lt "$deadline" ]]; do
+    ready=1
+    have=0
+    min_peer_head=""
+    for i in "${!PEER_NAMES[@]}"; do
+      peer_have="$(newest_summary_height "$(dir_of "${PEER_NAMES[$i]}")")"
+      peer_head="$(scale_head_of "${PEER_RPCS[$i]}")"
+      if [[ "${peer_have:-0}" -lt "$target" ]]; then
+        ready=0
+        break
+      fi
+      if [[ "$have" -eq 0 || "$peer_have" -lt "$have" ]]; then
+        have="$peer_have"
+      fi
+      if [[ -z "$min_peer_head" || "${peer_head:-0}" -lt "$min_peer_head" ]]; then
+        min_peer_head="${peer_head:-0}"
+      fi
+    done
+    if [[ "$ready" -eq 1 && "$have" -ge "$target" && "${min_peer_head:-0}" -ge $((have + min_age)) ]]; then
+      return 0
+    fi
+    sleep 2
+  done
+  die "no offer-ready state summary >= $target (min_age $min_age) across peers within $((wait_secs / 60)) minutes (newest ${have:-none}, head ${min_peer_head:-0})"
+}
+
 prepare_validator_catchup() {
   local pid cmd behind_from target min_behind
   CATCHER_DIR="$(dir_of "$VICTIM")"; CATCHER_RPC="$(rpc_of "$VICTIM")"
@@ -308,22 +346,11 @@ prepare_validator_catchup() {
   kill -9 "$pid"
   if [[ "$KIND" == statesync ]]; then
     # Far enough behind that it installs a snapshot: a summary must exist more
-    # than state_sync_min_blocks_behind past where it stopped, on the peers.
+    # than state_sync_min_blocks_behind past where it stopped, on the peers,
+    # and peers must have advanced past summary + state_summary_min_age.
     min_behind="$(jq -r '.state_sync_min_blocks_behind // 1024' "$(find "$CATCHER_DIR/configs/chains/$CHAIN_ID" -name config.json | head -1)" 2>/dev/null || echo 1024)"
     target=$((behind_from + min_behind + 1))
-    local summary_wait_secs="${SCALE_SUMMARY_WAIT_SECS:-3600}"
-    log "waiting for a summary past height $target on ${PEER_NAMES[0]} (state_sync_min_blocks_behind $min_behind)"
-    # Keep transactions trickling with the rewriter? No: grow_state already
-    # left ~500 MB state; with 1 of 5 validators dead, 4/5 consensus runs ~0.7
-    # blocks/s, so 1,025 blocks + next 200-block summary takes ~25-35 min.
-    local have=0 deadline=$((SECONDS + summary_wait_secs))
-    while [[ "$SECONDS" -lt "$deadline" ]]; do
-      have="$(newest_summary_height "$(dir_of "${PEER_NAMES[0]}")")"
-      [[ "${have:-0}" -ge "$target" ]] && break
-      sleep 2
-    done
-    [[ "${have:-0}" -ge "$target" ]] || die "no state summary past $target appeared within $((summary_wait_secs / 60)) minutes (newest ${have:-none})"
-    sleep 5  # the summary's minimum age, in blocks, at the heartbeat
+    wait_for_offer_ready_summary "$target" "${SCALE_SUMMARY_WAIT_SECS:-3600}" "(state_sync_min_blocks_behind $min_behind)"
   else
     target=$((behind_from + REPLAY_BLOCKS))
     local produce_timeout="${SCALE_PRODUCE_TIMEOUT_SECS:-7200}"
@@ -384,15 +411,7 @@ prepare_removed_catchup() {
   if [[ "$KIND" == statesync ]]; then
     min_behind="$(jq -r '.state_sync_min_blocks_behind // 1024' "$(find "$CATCHER_DIR/configs/chains/$CHAIN_ID" -name config.json | head -1)" 2>/dev/null || echo 1024)"
     target=$((behind_from + min_behind + 1))
-    log "waiting for a summary past height $target on ${PEER_NAMES[0]} (state_sync_min_blocks_behind $min_behind; production legs pin 1024)"
-    local have=0
-    for _ in $(seq 1 600); do
-      have="$(newest_summary_height "$(dir_of "${PEER_NAMES[0]}")")"
-      [[ "${have:-0}" -ge "$target" ]] && break
-      sleep 2
-    done
-    [[ "${have:-0}" -ge "$target" ]] || die "no state summary past $target appeared within 20 minutes (newest ${have:-none})"
-    sleep 5
+    wait_for_offer_ready_summary "$target" "${SCALE_SUMMARY_WAIT_SECS:-3600}" "(state_sync_min_blocks_behind $min_behind; production legs pin 1024)"
   else
     target=$((behind_from + REPLAY_BLOCKS))
     log "peers produce $REPLAY_BLOCKS heavy blocks while removed $VICTIM is down (to $target)"
@@ -480,19 +499,11 @@ main() {
     # peers must first reach at least state_sync_min_blocks_behind + 1 and
     # publish a summary before the fresh observer joins — otherwise it joins
     # <1024 blocks behind and replays blocks instead of state-syncing.
-    local chain_cfg min_behind target have=0 summary_wait_secs="${SCALE_SUMMARY_WAIT_SECS:-3600}"
+    local chain_cfg min_behind target summary_wait_secs="${SCALE_SUMMARY_WAIT_SECS:-3600}"
     chain_cfg="$(find "$(dir_of "${PEER_NAMES[0]}")/configs/chains/$CHAIN_ID" -name config.json | head -1)"
     min_behind="$(jq -r '.state_sync_min_blocks_behind // 1024' "$chain_cfg" 2>/dev/null || echo 1024)"
     target=$((min_behind + 1))
-    log "waiting for a summary past height $target on ${PEER_NAMES[0]} before $OBSERVER joins (state_sync_min_blocks_behind $min_behind)"
-    local deadline=$((SECONDS + summary_wait_secs))
-    while [[ "$SECONDS" -lt "$deadline" ]]; do
-      have="$(newest_summary_height "$(dir_of "${PEER_NAMES[0]}")")"
-      [[ "${have:-0}" -ge "$target" ]] && break
-      sleep 2
-    done
-    [[ "${have:-0}" -ge "$target" ]] || die "no state summary past $target appeared within $((summary_wait_secs / 60)) minutes (newest ${have:-none})"
-    sleep 5
+    wait_for_offer_ready_summary "$target" "$summary_wait_secs" "before $OBSERVER joins (state_sync_min_blocks_behind $min_behind)"
   elif [[ "$KIND" == replay ]]; then
     # A fresh observer replays the whole chain; at least REPLAY_BLOCKS of it
     # are heavy blocks made from here on.

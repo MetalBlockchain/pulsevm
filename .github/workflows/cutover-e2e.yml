@@ -107,6 +107,10 @@ jobs:
       # One validator is dropped before H+1 in the chaos scenario, so H+1 must
       # finalize on four of five.
       CHAOS_KILL_NODE: ${{ matrix.scenario == 'chaos' && '1' || '0' }}
+      # Use the 500 ms heartbeat in chaos (as faults already does) so surviving
+      # validators build on their proposer slot instead of idling another 5 s
+      # across slots owned by the killed validator.
+      PULSEVM_EMPTY_BLOCK_INTERVAL_MS: ${{ (matrix.scenario == 'faults' || matrix.scenario == 'chaos') && '500' || '' }}
       # The faults scenario makes a node a few blocks behind and another far
       # behind within minutes, so the threshold at which a node state-syncs is
       # lowered from its production default (1024 blocks). Empty elsewhere.
@@ -127,8 +131,7 @@ jobs:
       # The peers are idle during the sync (the stage floods only the syncing node),
       # so a 3 s window sees a block only if the chain builds empty ones faster than
       # that. The production heartbeat is 5 s, which would make a healthy chain look
-      # stalled; 500 ms is the setting's minimum.
-      PULSEVM_EMPTY_BLOCK_INTERVAL_MS: ${{ matrix.scenario == 'faults' && '500' || '' }}
+      # stalled; 500 ms is the setting's minimum (chaos also uses 500 ms above).
       FAULTS_ALLOW_SHORT_SYNC: ${{ matrix.scenario == 'faults' && '1' || '' }}
 
     steps:

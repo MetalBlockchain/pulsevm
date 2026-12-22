@@ -503,14 +503,18 @@ if elected and case_name == "normal":
     print(f"post-cut liveness: B02 post-cut vote included ({change}); "
           "waiting for the schedule to re-evaluate")
 
-# Always-on sample: B18 protocol version + head rate over 20 s.
+# Always-on sample: B18 protocol version + head rate over 20 s (60 s under
+# CHAOS_KILL_NODE=1, where 1 of 5 validators is dead so a 5 s proposer slot
+# owned by the killed node can leave a 10-15 s gap between empty blocks; the
+# same >= 1 block per 10 s rate rule applies over the longer window).
 start = info()
 start_head, start_time = int(start["head_block_num"]), time.monotonic()
 if elected and case_name == "normal" and b02_initial_version is not None:
     versions = [b02_initial_version]
 else:
     versions = [v for v in [schedule_version(start_head)] if v is not None]
-minimum_observe = 20 if case_name != "normal" else 180
+chaos_mode = os.environ.get("CHAOS_KILL_NODE", "0") == "1"
+minimum_observe = (60 if chaos_mode else 20) if case_name != "normal" else 180
 max_observe = minimum_observe if case_name != "normal" else int(
     os.environ.get("POSTCUT_ELECTION_TIMEOUT_SECS", "300"))
 if max_observe < minimum_observe or max_observe > 7200:
