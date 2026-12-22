@@ -444,7 +444,7 @@ launch_observer() {
   # Same chain settings as the validators, but it never builds a block: it must
   # be a pure observer, or it would be a producer that happens to hold no stake.
   chain_cfgs="$(jq -c --arg id "$CHAIN_ID" '{($id): (. + {block_production_enabled: false} | tojson)}' "$chain_cfg")"
-  node_cfg="$(jq -cn --arg subnet "$SUBNET_ID" '{"track-subnets": $subnet, "db-type": "pebbledb"}')"
+  node_cfg="$(jq -cn --arg subnet "$SUBNET_ID" '{"track-subnets": $subnet, "db-type": "pebbledb", "throttler-inbound-bandwidth-refill-rate": 67108864, "throttler-inbound-bandwidth-max-burst-size": 4194304}')"
   log "adding $OBSERVER: tracks subnet $SUBNET_ID, holds no stake, never polled"
   "$METAL_NETWORK_RUNNER_PATH" control add-node "$OBSERVER" \
     --endpoint="${METAL_NETWORK_RUNNER_ENDPOINT:-localhost:8080}" \
@@ -503,9 +503,10 @@ main() {
     [[ "$(best_peer_head)" -ge $((from + REPLAY_BLOCKS)) ]] || die "the chain did not make $REPLAY_BLOCKS blocks within 40 minutes"
   fi
 
-  local finished_before=0 started_before=0 t_launch t_caught="" mine best sample_t
+  local finished_before=0 applied_before=0 started_before=0 t_launch t_caught="" mine best sample_t
   if [[ -n "$CATCHER_DIR" ]]; then
     finished_before="$(scale_log_count "$CATCHER_DIR" 'state sync finished')"
+    applied_before="$(scale_log_count "$CATCHER_DIR" 'state sync applied')"
     started_before="$(scale_log_count "$CATCHER_DIR" 'starting state sync')"
   fi
   # Peers keep producing heavy blocks during a replay, as they would on a live chain.
@@ -551,11 +552,12 @@ main() {
   stop_rewriter
 
   # What path the node took.
-  local finished_after started_after
+  local finished_after applied_after started_after
   finished_after="$(scale_log_count "$CATCHER_DIR" 'state sync finished')"
+  applied_after="$(scale_log_count "$CATCHER_DIR" 'state sync applied')"
   started_after="$(scale_log_count "$CATCHER_DIR" 'starting state sync')"
   if [[ "$KIND" == statesync ]]; then
-    [[ "$finished_after" -gt "$finished_before" ]] || die "the node caught up without a state sync ('state sync finished' never logged): it fetched blocks instead, so this measured the wrong thing"
+    [[ "$applied_after" -gt "$applied_before" && "$finished_after" -gt "$finished_before" ]] || die "the node caught up without applying a state sync ('state sync applied' never logged): it downloaded/replayed instead, so this measured the wrong thing"
   else
     [[ "$finished_after" -eq "$finished_before" ]] || die "the node state-synced instead of replaying: the cluster must be booted with state sync out of reach (PULSEVM_STATE_SYNC_MIN_BLOCKS_BEHIND)"
   fi

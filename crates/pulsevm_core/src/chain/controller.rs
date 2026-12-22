@@ -3154,7 +3154,7 @@ impl Controller {
             .values()
             .flat_map(|b| b.transactions.iter().map(|r| *r.transaction_id()))
             .collect();
-        let mut deferred: Vec<PackedTransaction> = Vec::new();
+        let mut deferred: Vec<(PackedTransaction, Option<u32>)> = Vec::new();
 
         // Build on top of preferred: reconcile the pending chain so the database
         // holds the preferred state, reusing any already-executed prefix.
@@ -3250,6 +3250,9 @@ impl Controller {
         action_receipt_digests.extend(onblock_digests);
         if let Some(trace) = onblock_trace {
             transaction_traces.push(trace);
+        }
+        if block_schedule.version != parent_schedule_state.active.version {
+            self.update_producers_authority(&block_schedule.producers)?;
         }
 
         // Scheduled transactions are selected from durable Arena state, never
@@ -3410,9 +3413,9 @@ impl Controller {
 
         // Get transactions from the mempool
         let mut rejected_input_transaction = false;
-        while let Some(transaction) = mempool.pop_transaction() {
+        while let Some((transaction, original_deadline)) = mempool.pop_transaction_with_deadline() {
             if pending_tx_ids.contains(transaction.id()) {
-                deferred.push(transaction);
+                deferred.push((transaction, original_deadline));
                 continue;
             }
             // A transaction that failed against unchanged state is not retried
@@ -3420,7 +3423,7 @@ impl Controller {
             // every block cost 250-305 attempts per transaction and a tenfold
             // block rate for ten minutes (Paul, 2026-12-16).
             if !mempool.is_retryable(transaction.id(), block_height) {
-                deferred.push(transaction);
+                deferred.push((transaction, original_deadline));
                 continue;
             }
 
@@ -3454,8 +3457,8 @@ impl Controller {
                 // hit the same wall, so drain the pool without running them.
                 Err(e) if e.is_block_resource_exhausted() => {
                     db.arena_undo();
-                    deferred.push(transaction);
-                    while let Some(rest) = mempool.pop_transaction() {
+                    deferred.push((transaction, original_deadline));
+                    while let Some(rest) = mempool.pop_transaction_with_deadline() {
                         deferred.push(rest);
                     }
                     break;
@@ -3481,14 +3484,15 @@ impl Controller {
                     // against has not changed yet, so the attempt would fail
                     // again and only cost the producer work.
                     mempool.defer_retry(transaction.id(), block_height);
-                    deferred.push(transaction);
+                    deferred.push((transaction, original_deadline));
                 }
             }
         }
 
-        // Return deferred transactions to the mempool for a later block.
-        for tx in deferred {
-            mempool.add_transaction(tx);
+        // Return deferred transactions to the mempool with their original local
+        // expiry deadline preserved.
+        for (tx, original_deadline) in deferred {
+            mempool.requeue_deferred(tx, original_deadline);
         }
 
         let rejected_batch_without_deferred = rejected_input_transaction;
@@ -5272,13 +5276,20 @@ impl Controller {
         // pooled replay or preflight execution panics.
         let mut outer_guard = ArenaUndoGuard::start(db.clone());
         self.prepare_protocol_execution()?;
-        // Replay the pooled transactions ahead of this one. Each runs in its
-        // own nested session so a pooled transaction that fails (it may be
-        // waiting on state that has not arrived) leaves no trace and does not
-        // stop the replay: only the new transaction's own failure is reported.
+        // Replay the pooled transactions ahead of this one under a bounded
+        // wall-clock budget. Each runs in its own nested session so a pooled
+        // transaction that fails (it may be waiting on state that has not
+        // arrived) leaves no trace and does not stop the replay: only the new
+        // transaction's own failure is reported.
+        const PREFLIGHT_POOL_REPLAY_BUDGET: std::time::Duration =
+            std::time::Duration::from_millis(50);
+        let replay_started = std::time::Instant::now();
         for pooled in pending {
             if pooled.id() == transaction.id() {
                 continue;
+            }
+            if replay_started.elapsed() >= PREFLIGHT_POOL_REPLAY_BUDGET {
+                break;
             }
             let mut inner_guard = ArenaUndoGuard::start(db.clone());
             let replayed = self.execute_transaction_with_protocol(
@@ -18802,7 +18813,23 @@ mod tests {
         )?);
         let activation = controller.build_block(&mut mempool).await?;
         assert_eq!(activation.signed_block_header.header.schedule_version, 1);
+
+        // Verify the exact same block sequence on an independent validator and
+        // confirm the builder's retained state root matches the verifier's
+        // state root when the producer schedule promotes (`update_producers_authority`).
+        let (mut validator, _, _, _validator_temp) = init_test_controller()?;
+        let mut validator_mempool = Mempool::new();
+        for blk in [&deployment, &election, &pending, &activation] {
+            validator.verify_block(blk, &mut validator_mempool).await?;
+            validator.accept_block(&blk.id()?, &mut validator_mempool)?;
+            validator.set_preferred_id(blk.id()?);
+        }
         controller.accept_block(&activation.id()?, &mut mempool)?;
+        assert_eq!(
+            controller.database().arena_state_root(),
+            validator.database().arena_state_root(),
+            "builder and verifier state roots must match across schedule promotion"
+        );
         assert_eq!(controller.active_schedule, header_schedule.clone());
         assert!(controller.pending_schedule.is_none());
         Ok(())

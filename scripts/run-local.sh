@@ -115,9 +115,13 @@ if [[ "$NODE_COUNT" -gt 5 ]]; then
   #     runners), which gives each of 21 validators 0.19 cores and stalls
   #     readMessages past the 30s socket deadline under startup burst load.
   GLOBAL_NODE_CONFIG="$(jq -cn --arg db "$NODE_DB_TYPE" --argjson ips "$((NODE_COUNT + 4))" --argjson cpu "$((NODE_COUNT * 2))" \
-    '{"db-type":$db,"network-peer-list-num-validator-ips":$ips,"network-peer-list-bloom-reset-frequency":"5s","network-inbound-connection-throttling-cooldown":"0s","network-ping-frequency":"5s","benchlist-duration":"20s","throttler-inbound-cpu-validator-alloc":$cpu}')"
+    '{"db-type":$db,"network-peer-list-num-validator-ips":$ips,"network-peer-list-bloom-reset-frequency":"5s","network-inbound-connection-throttling-cooldown":"0s","network-ping-frequency":"5s","benchlist-duration":"20s","throttler-inbound-cpu-validator-alloc":$cpu,"throttler-inbound-bandwidth-refill-rate":67108864,"throttler-inbound-bandwidth-max-burst-size":4194304}')"
 else
-  GLOBAL_NODE_CONFIG="{\"db-type\":\"${NODE_DB_TYPE}\"}"
+  # Raise MetalGo's default 512 KiB/s inbound bandwidth throttler on local
+  # multi-node test clusters so 512 MiB state sync transfers over AppRequest
+  # do not take 1,024 seconds and time out summary retention windows.
+  GLOBAL_NODE_CONFIG="$(jq -cn --arg db "$NODE_DB_TYPE" \
+    '{"db-type":$db,"throttler-inbound-bandwidth-refill-rate":67108864,"throttler-inbound-bandwidth-max-burst-size":4194304}')"
 fi
 RUNNER_START_ARGS+=(--global-node-config "$GLOBAL_NODE_CONFIG")
 # Space-separated extra flags appended to `control start` (e.g.
@@ -285,10 +289,19 @@ echo "==> Launching a $NODE_COUNT-node cluster running PulseVM"
 echo
 if [[ "${PULSEVM_VERIFY_FIVE_NODE:-true}" == "true" ]]; then
   echo "==> Verifying all $NODE_COUNT custom-chain RPCs and replaying the common head"
-  PULSEVM_FIVE_NODE_REPORT="${PULSEVM_FIVE_NODE_REPORT:-$BUILD_DIR/five-node-replay.json}" \
-  PULSEVM_EXPECTED_NODES="$NODE_COUNT" \
-    "$REPO/scripts/verify-five-node-replay.sh" \
-    "$RUNNER_ENDPOINT"
+  verified=0
+  for verify_attempt in 1 2 3 4 5; do
+    if PULSEVM_FIVE_NODE_REPORT="${PULSEVM_FIVE_NODE_REPORT:-$BUILD_DIR/five-node-replay.json}" \
+      PULSEVM_EXPECTED_NODES="$NODE_COUNT" \
+      "$REPO/scripts/verify-five-node-replay.sh" \
+      "$RUNNER_ENDPOINT"; then
+      verified=1
+      break
+    fi
+    echo "verify attempt $verify_attempt did not agree; retrying"
+    sleep 2
+  done
+  [[ "$verified" == 1 ]] || exit 1
 else
   echo "Cluster starting; node-count verification disabled (PULSEVM_VERIFY_FIVE_NODE=false)."
 fi

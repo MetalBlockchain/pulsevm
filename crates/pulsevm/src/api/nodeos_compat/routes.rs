@@ -471,6 +471,15 @@ fn raised_during_execution(error: &LeapError) -> bool {
     .any(|candidate| candidate.code == error.code)
 }
 
+/// Refusals decided by PulseVM's local admission gate before execution (a full
+/// mempool or an objective payer resource-window check) never executed and must
+/// stay errors rather than answering 202 with a synthetic execution failure trace.
+fn pre_execution_admission_refusal(error: &LeapError, detail: &str) -> bool {
+    (error.code == TRANSACTION_EXCEPTION.code && detail.starts_with("mempool refused transaction:"))
+        || ((error.code == TX_CPU_USAGE_EXCEEDED.code || error.code == TX_NET_USAGE_EXCEEDED.code)
+            && detail.contains("cannot afford the transaction:"))
+}
+
 #[derive(Deserialize)]
 struct SendTransaction2Request {
     // nodeos defaults this to true when the field is absent: a push with no
@@ -531,7 +540,10 @@ pub(super) async fn handle_send_transaction2(rpc: &RpcService, body: &str) -> (i
             // is the default when the field is absent. An explicit `false`
             // answers the typed error instead (Paul, 2026-12-16).
             let wants_trace = req.return_failure_trace.unwrap_or(true);
-            if wants_trace && raised_during_execution(typed) {
+            if wants_trace
+                && raised_during_execution(typed)
+                && !pre_execution_admission_refusal(typed, e.message())
+            {
                 let (block_num, block_time) = pending_block(rpc).await;
                 let except = except_value(typed, e.message());
                 return (

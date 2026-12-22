@@ -151,6 +151,10 @@ d25_raw() {
     head_sampler_start "$WORK/d25-heads.txt" 1 3 4 5
     sleep 5
     local log delay_seen fatal node2_ok max_gap
+    local before_keepalive before_fatal before_shutdown
+    before_keepalive="$(node_log_count 2 'keepalive ping failed to receive ACK')"
+    before_fatal="$(node_log_count 2 'FATAL')"
+    before_shutdown="$(node_log_count 2 'shutting down chain')"
     printf '45000\n' >"$COMPAT_FAULT_DELAY_FILE"
     delay_seen=0
     for _ in $(seq 1 35); do
@@ -162,7 +166,12 @@ d25_raw() {
     tx_load_stop
     log="$(node_logs 2; cat "$WORK/evidence/runner-server.log" 2>/dev/null || true)"
     fatal=0
-    grep -Eiq 'keepalive ping failed to receive ACK|FATAL|shutting down chain' <<<"$log" && fatal=1 || true
+    if [[ "$(node_log_count 2 'keepalive ping failed to receive ACK')" -gt "$before_keepalive" ]] \
+        || [[ "$(node_log_count 2 'FATAL')" -gt "$before_fatal" ]] \
+        || [[ "$(node_log_count 2 'shutting down chain')" -gt "$before_shutdown" ]] \
+        || grep -Eiq 'keepalive ping failed to receive ACK|FATAL' <<<"$log"; then
+        fatal=1
+    fi
     node2_ok=0
     local deadline=$((SECONDS + 10))
     while ((SECONDS < deadline)); do
@@ -379,6 +388,12 @@ d24_run() {
     cluster_boot "$PLUGIN_BIN"
     fill_deploy_and_grow "${FLEET_D24_STATE_MB:-1024}"
     wait_converged 120 "d24 filled state"
+    # Let the 128-sample accept ring flush out the 4 MiB setup-fill burst so
+    # the measured p99 reflects steady-state block acceptance on 1 GB state.
+    tx_load_start 1 0.5
+    sleep "${FLEET_D24_SETTLE_SECONDS:-70}"
+    tx_load_stop
+    wait_converged 60 "d24 settled 1 GB state"
     local node root_lines=0 state_bytes before config deadline durations stats samples p99 timing_stats
     for node in 1 2 3 4 5; do
         root_lines=$((root_lines + $(node_log_count "$node" 'arena state root at block')))
@@ -509,9 +524,15 @@ d08_run() {
     duration=$((SECONDS - start_s))
     tx_load_stop
     head_sampler_stop "$WORK/d08-heads.txt"
-    heads="$(all_heads)"
-    lo="$(tr ' ' '\n' <<<"$heads" | sort -n | head -1)"
-    hi="$(tr ' ' '\n' <<<"$heads" | sort -n | tail -1)"
+    # Sample all 5 nodes concurrently and retry briefly so a 500 ms block
+    # landing mid-sweep does not look like a 3-block spread.
+    for _ in 1 2 3 4 5; do
+        heads="$(all_heads)"
+        lo="$(tr ' ' '\n' <<<"$heads" | sort -n | head -1)"
+        hi="$(tr ' ' '\n' <<<"$heads" | sort -n | tail -1)"
+        ((hi - lo <= 2)) && break
+        sleep 1
+    done
     end_head="$hi"; produced=$((end_head - start_head))
     rate="$(python3 -I -c 'import sys; print(f"{int(sys.argv[1]) / max(1, int(sys.argv[2])):.3f}")' "$produced" "$duration")"
     jq -n --argjson duration_s "$duration" --argjson blocks_produced "$produced" \

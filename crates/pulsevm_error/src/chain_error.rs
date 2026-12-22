@@ -33,6 +33,8 @@ pub enum ChainError {
     SignatureRecoverError(String),
     #[error("transaction error: {0}")]
     TransactionError(String),
+    #[error("mempool refused transaction: {0}")]
+    MempoolFull(String),
     #[error("transaction error: {0}")]
     ExpiredTransaction(String),
     #[error("transaction error: {0}")]

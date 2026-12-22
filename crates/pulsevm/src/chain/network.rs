@@ -158,6 +158,7 @@ type PendingChunks = Arc<Mutex<HashMap<u32, oneshot::Sender<Result<Vec<u8>, Stri
 pub struct NetworkManager {
     connected_nodes: HashMap<NodeId, ConnectedNode>,
     server_address: String,
+    appsender_channel: Mutex<Option<(String, tonic::transport::Channel)>>,
     pending: PendingChunks,
     next_request_id: Arc<AtomicU32>,
 }
@@ -167,6 +168,7 @@ impl NetworkManager {
         Self {
             connected_nodes: HashMap::new(),
             server_address: String::new(),
+            appsender_channel: Mutex::new(None),
             pending: Arc::new(Mutex::new(HashMap::new())),
             next_request_id: Arc::new(AtomicU32::new(1)),
         }
@@ -183,6 +185,7 @@ impl NetworkManager {
 
     pub fn set_server_address(&mut self, address: String) {
         self.server_address = address;
+        *self.appsender_channel.lock().unwrap() = None;
     }
 
     pub fn connected_node_ids(&self) -> Vec<NodeId> {
@@ -217,17 +220,7 @@ impl NetworkManager {
         non_validators: u64,
         peers: u64,
     ) -> Result<(), ChainError> {
-        let server_address = network.read().await.server_address.clone();
-        let channel = tonic::transport::Endpoint::from_shared(format!("http://{server_address}"))
-            .map_err(|e| ChainError::NetworkError(format!("bad appsender address: {}", e)))?
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(5)) // applies to all requests on this channel
-            .connect()
-            .await
-            .map_err(|e| {
-                ChainError::NetworkError(format!("failed to connect to appsender: {}", e))
-            })?;
-        let mut client = AppSenderClient::new(channel);
+        let mut client = Self::appsender_client(network, Duration::from_secs(5)).await?;
         let msg = gossipable.pack().map_err(|e| {
             ChainError::NetworkError(format!("failed to serialize gossipable: {}", e))
         })?;
@@ -252,18 +245,37 @@ impl NetworkManager {
         Ok(())
     }
 
-    async fn connect_appsender(
-        server: &str,
+    async fn appsender_client(
+        net: &Arc<RwLock<Self>>,
+        timeout: Duration,
     ) -> Result<AppSenderClient<tonic::transport::Channel>, ChainError> {
+        let (server, cached) = {
+            let guard = net.read().await;
+            let cached = guard
+                .appsender_channel
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|(addr, _)| addr == &guard.server_address)
+                .map(|(_, ch)| ch.clone());
+            (guard.server_address.clone(), cached)
+        };
+        if let Some(channel) = cached {
+            return Ok(AppSenderClient::new(channel));
+        }
         let channel = tonic::transport::Endpoint::from_shared(format!("http://{}", server))
             .map_err(|e| ChainError::NetworkError(format!("bad appsender address: {}", e)))?
             .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(30))
+            .timeout(timeout)
             .connect()
             .await
             .map_err(|e| {
                 ChainError::NetworkError(format!("failed to connect to appsender: {}", e))
             })?;
+        let guard = net.read().await;
+        if guard.server_address == server {
+            *guard.appsender_channel.lock().unwrap() = Some((server, channel.clone()));
+        }
         Ok(AppSenderClient::new(channel))
     }
 
@@ -275,18 +287,14 @@ impl NetworkManager {
         peer: NodeId,
         req: &ChunkRequest,
     ) -> Result<Vec<u8>, ChainError> {
-        let (server, pending, next_id) = {
+        let (pending, next_id) = {
             let g = net.read().await;
-            (
-                g.server_address.clone(),
-                g.pending.clone(),
-                g.next_request_id.clone(),
-            )
+            (g.pending.clone(), g.next_request_id.clone())
         };
         let request_id = next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         pending.lock().unwrap().insert(request_id, tx);
-        let mut client = match Self::connect_appsender(&server).await {
+        let mut client = match Self::appsender_client(net, Duration::from_secs(30)).await {
             Ok(client) => client,
             Err(error) => {
                 pending.lock().unwrap().remove(&request_id);
@@ -331,8 +339,7 @@ impl NetworkManager {
         request_id: u32,
         response: Vec<u8>,
     ) -> Result<(), ChainError> {
-        let server = net.read().await.server_address.clone();
-        let mut client = Self::connect_appsender(&server).await?;
+        let mut client = Self::appsender_client(net, Duration::from_secs(30)).await?;
         client
             .send_app_response(Request::new(SendAppResponseMsg {
                 node_id: node_id.0.to_vec(),
@@ -352,8 +359,7 @@ impl NetworkManager {
         code: i32,
         message: String,
     ) -> Result<(), ChainError> {
-        let server = net.read().await.server_address.clone();
-        let mut client = Self::connect_appsender(&server).await?;
+        let mut client = Self::appsender_client(net, Duration::from_secs(30)).await?;
         client
             .send_app_error(Request::new(SendAppErrorMsg {
                 node_id: node_id.0.to_vec(),

@@ -290,7 +290,18 @@ rpc() { # url method [params-json]
         -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$2\",\"params\":$params}"
 }
 node_head() { rpc "$(node_url "$1")" pulsevm.getInfo 2>/dev/null | jq -er '.result.head_block_num' 2>/dev/null || echo 0; }
-all_heads() { local n out=""; for n in $(seq 1 "$NODE_COUNT"); do out="$out $(node_head "$n")"; done; echo "${out# }"; }
+all_heads() {
+    local n dir pids=() out=""
+    dir="$(mktemp -d "${TMPDIR:-/tmp}/all-heads.XXXXXX")"
+    for n in $(seq 1 "$NODE_COUNT"); do
+        node_head "$n" >"$dir/$n" &
+        pids+=("$!")
+    done
+    for n in "${pids[@]}"; do wait "$n" 2>/dev/null || true; done
+    for n in $(seq 1 "$NODE_COUNT"); do out="$out $(cat "$dir/$n" 2>/dev/null || echo 0)"; done
+    rm -rf -- "$dir"
+    echo "${out# }"
+}
 best_head() { all_heads | tr ' ' '\n' | sort -n | tail -1; }
 
 # The plugin's data directory for a node (holds block_log.log and the

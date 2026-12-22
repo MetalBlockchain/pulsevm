@@ -362,7 +362,7 @@ def judge_c13_nodes(doc):
             "single_node_opt_out": True}
 
 
-ERROR_LINE = re.compile(r"\bERROR\b")
+ERROR_LINE = re.compile(r"(?:^|\s|\[)(?:ERROR|error)(?:\]|\b)")
 
 
 def judge_wrong_key_log(text, producer):
@@ -607,9 +607,13 @@ def self_test():
 
     log = "INFO boot\nERROR producer pulse key does not match schedule; refusing to build\n"
     check("ERROR naming the producer passes", lambda: judge_wrong_key_log(log, "pulse"), True)
+    spdlog_err = "[2026-12-21 23:21:38.931] [error] configured producer_key for producer eosio does not match active schedule key\n"
+    check("spdlog [error] naming the producer passes", lambda: judge_wrong_key_log(spdlog_err, "eosio"), True)
     check("silent stall fails", lambda: judge_wrong_key_log("INFO boot\nINFO idle\n", "pulse"), False)
     check("DEBUG-only refusal fails",
           lambda: judge_wrong_key_log("DEBUG producer pulse not scheduled\n", "pulse"), False)
+    check("spdlog [debug] refusal fails",
+          lambda: judge_wrong_key_log("[debug] producer pulse not scheduled\n", "pulse"), False)
     check("ERROR naming another producer fails",
           lambda: judge_wrong_key_log("ERROR producer other refused\n", "pulse"), False)
     print("post-cut judge self-test passed")

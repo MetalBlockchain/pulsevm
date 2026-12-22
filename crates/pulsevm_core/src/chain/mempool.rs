@@ -1,8 +1,15 @@
-use std::collections::{
-    BTreeMap,
-    HashMap,
-    HashSet,
-    VecDeque,
+use std::{
+    collections::{
+        BTreeMap,
+        HashMap,
+        HashSet,
+        VecDeque,
+    },
+    sync::Arc,
+    time::{
+        Duration,
+        Instant,
+    },
 };
 
 use crate::chain::{
@@ -31,7 +38,7 @@ impl std::fmt::Display for MempoolError {
 }
 
 pub struct Mempool {
-    transactions_list: VecDeque<PackedTransaction>,
+    transactions_list: VecDeque<Arc<PackedTransaction>>,
     transactions_map: HashSet<Id>,
     // Ids currently owned by a detached build/verification batch. Reservations
     // keep the configured bound and duplicate suppression in force while the
@@ -58,7 +65,7 @@ pub struct Mempool {
     // Monotonic id for detached batches so `transactions()` can include in-flight
     // batches in execution order while `finish_batch` removes only its own.
     next_batch_id: u64,
-    detached_batches: Vec<(u64, Vec<PackedTransaction>)>,
+    detached_batches: Vec<(u64, Vec<Arc<PackedTransaction>>)>,
 }
 
 /// Transactions detached from the live pool for block construction or
@@ -136,6 +143,24 @@ impl Mempool {
         transaction: PackedTransaction,
         received_at: TimePointSec,
     ) -> Result<bool, MempoolError> {
+        let signed_expiration = transaction
+            .get_transaction()
+            .header
+            .expiration()
+            .sec_since_epoch();
+        let expiration = signed_expiration.min(
+            received_at
+                .sec_since_epoch()
+                .saturating_add(DEFAULT_MEMPOOL_TRANSACTION_TTL_SECS),
+        );
+        self.try_insert_with_deadline(Arc::new(transaction), expiration)
+    }
+
+    fn try_insert_with_deadline(
+        &mut self,
+        transaction: Arc<PackedTransaction>,
+        expiration: u32,
+    ) -> Result<bool, MempoolError> {
         // A transaction we already hold is "already present" whether or not
         // the pool is full: re-gossip of an in-flight transaction must never
         // surface as a refusal to the sender.
@@ -153,29 +178,49 @@ impl Mempool {
             .header
             .expiration()
             .sec_since_epoch();
-        let expiration = signed_expiration.min(
-            received_at
-                .sec_since_epoch()
-                .saturating_add(DEFAULT_MEMPOOL_TRANSACTION_TTL_SECS),
-        );
+        let bounded_expiration = signed_expiration.min(expiration);
         self.expiration_by_id
-            .insert(transaction.id().clone(), expiration);
+            .insert(transaction.id().clone(), bounded_expiration);
         self.transactions_list.push_back(transaction);
-        self.record_expiration(expiration);
+        self.record_expiration(bounded_expiration);
         Ok(true)
     }
 
     pub fn pop_transaction(&mut self) -> Option<PackedTransaction> {
+        self.pop_transaction_with_deadline().map(|(tx, _)| tx)
+    }
+
+    /// Pop the next queued transaction along with its original local removal
+    /// deadline so a block builder that defers it can re-enqueue it without
+    /// extending its local TTL.
+    pub fn pop_transaction_with_deadline(&mut self) -> Option<(PackedTransaction, Option<u32>)> {
         if let Some(transaction) = self.transactions_list.pop_front() {
             self.transactions_map.remove(transaction.id());
             let expiration = self.expiration_by_id.remove(transaction.id());
             if let Some(expiration) = expiration {
                 self.remove_expiration(expiration);
             }
-            return Some(transaction);
+            let packed = Arc::unwrap_or_clone(transaction);
+            return Some((packed, expiration));
         }
 
-        return None;
+        None
+    }
+
+    /// Re-insert a deferred transaction while preserving its prior local expiry
+    /// deadline instead of resetting the five-minute TTL on every build attempt.
+    pub fn requeue_deferred(
+        &mut self,
+        transaction: PackedTransaction,
+        original_expiration: Option<u32>,
+    ) -> bool {
+        let expiration = original_expiration.unwrap_or_else(|| {
+            TimePointSec::now()
+                .sec_since_epoch()
+                .saturating_add(DEFAULT_MEMPOOL_TRANSACTION_TTL_SECS)
+        });
+        self.try_insert_with_deadline(Arc::new(transaction), expiration)
+            .unwrap_or(false)
     }
 
     pub fn remove_transaction(&mut self, tx_id: &Id) {
@@ -203,13 +248,13 @@ impl Mempool {
     pub fn transactions(&self) -> impl Iterator<Item = &PackedTransaction> {
         self.detached_batches
             .iter()
-            .flat_map(|(_, batch)| batch.iter())
-            .chain(self.transactions_list.iter())
+            .flat_map(|(_, batch)| batch.iter().map(Arc::as_ref))
+            .chain(self.transactions_list.iter().map(Arc::as_ref))
     }
 
     /// Collect pooled transactions (newest-first scan up to `max_scan`, capped
-    /// at `max_matches`) that may establish state needed by `target`, returned
-    /// in chronological execution order.
+    /// at `max_matches` and a tight wall-clock budget) that may establish state
+    /// needed by `target`, returned in chronological execution order.
     ///
     /// Unrelated transactions (for example, unrelated `eosio.token::transfer`
     /// traffic) are skipped while matching actor/account/contract dependencies
@@ -231,36 +276,46 @@ impl Mempool {
         // Scan only the leading action-data window where target account/name
         // parameters sit, avoiding large payloads such as 200 KB msig memos.
         const DATA_SCAN_BYTES: usize = 512;
+        const SCAN_BUDGET: Duration = Duration::from_millis(5);
 
         if max_scan == 0 || max_matches == 0 {
             return Vec::new();
         }
+        if self.transactions_list.is_empty() && self.detached_batches.is_empty() {
+            return Vec::new();
+        }
 
         let target_trx = target.get_transaction();
-        let mut relevant_names: HashSet<u64> = HashSet::new();
-        let mut relevant_contracts: HashSet<u64> = HashSet::new();
+        let mut relevant_names: Vec<u64> = Vec::with_capacity(8);
+        let mut relevant_contracts: Vec<u64> = Vec::with_capacity(4);
+        let push_unique = |list: &mut Vec<u64>, val: u64| {
+            if !list.contains(&val) {
+                list.push(val);
+            }
+        };
         for action in &target_trx.actions {
             let contract = action.account().as_u64();
-            relevant_names.insert(contract);
             if !SYSTEM_AND_TOKEN_CONTRACTS.contains(&contract) {
-                relevant_contracts.insert(contract);
+                push_unique(&mut relevant_names, contract);
+                push_unique(&mut relevant_contracts, contract);
             }
             for auth in action.authorization() {
-                relevant_names.insert(auth.actor());
+                push_unique(&mut relevant_names, auth.actor());
             }
         }
         for action in &target_trx.context_free_actions {
             let contract = action.account().as_u64();
-            relevant_names.insert(contract);
             if !SYSTEM_AND_TOKEN_CONTRACTS.contains(&contract) {
-                relevant_contracts.insert(contract);
+                push_unique(&mut relevant_names, contract);
+                push_unique(&mut relevant_contracts, contract);
             }
         }
         if relevant_names.is_empty() && relevant_contracts.is_empty() {
             return Vec::new();
         }
 
-        let mut matched = Vec::new();
+        let started = Instant::now();
+        let mut matched: Vec<Arc<PackedTransaction>> = Vec::new();
         let mut scanned = 0usize;
         let candidates = self.transactions_list.iter().rev().chain(
             self.detached_batches
@@ -270,7 +325,10 @@ impl Mempool {
         );
 
         for candidate in candidates {
-            if scanned >= max_scan || matched.len() >= max_matches {
+            if scanned >= max_scan
+                || matched.len() >= max_matches
+                || (scanned & 63 == 0 && scanned > 0 && started.elapsed() >= SCAN_BUDGET)
+            {
                 break;
             }
             scanned += 1;
@@ -303,18 +361,18 @@ impl Mempool {
                 for action in &candidate_trx.actions {
                     let contract = action.account().as_u64();
                     if !SYSTEM_AND_TOKEN_CONTRACTS.contains(&contract) {
-                        relevant_contracts.insert(contract);
+                        push_unique(&mut relevant_contracts, contract);
                     }
                     for auth in action.authorization() {
-                        relevant_names.insert(auth.actor());
+                        push_unique(&mut relevant_names, auth.actor());
                     }
                 }
-                matched.push(candidate.clone());
+                matched.push(Arc::clone(candidate));
             }
         }
 
         matched.reverse();
-        matched
+        matched.into_iter().map(Arc::unwrap_or_clone).collect()
     }
 
     /// Whether the pool holds a transaction that is due to be retried at
@@ -382,8 +440,8 @@ impl Mempool {
     pub fn take_all(&mut self) -> MempoolBatch {
         let batch_id = self.next_batch_id;
         self.next_batch_id = self.next_batch_id.wrapping_add(1);
-        let detached_snapshot: Vec<PackedTransaction> =
-            self.transactions_list.iter().cloned().collect();
+        let detached_snapshot: Vec<Arc<PackedTransaction>> =
+            self.transactions_list.iter().map(Arc::clone).collect();
         if !detached_snapshot.is_empty() {
             self.detached_batches.push((batch_id, detached_snapshot));
         }
@@ -909,5 +967,30 @@ mod tests {
         );
 
         mempool.finish_batch(batch);
+    }
+
+    #[test]
+    fn requeue_deferred_preserves_original_local_expiry_deadline() {
+        let mut mempool = Mempool::new();
+        let t = tx(42);
+        let first_seen = TimePointSec::new(1_700_000_000);
+        assert!(
+            mempool
+                .try_add_transaction_at(t.clone(), first_seen)
+                .unwrap()
+        );
+        let expected_deadline = first_seen.sec_since_epoch() + DEFAULT_MEMPOOL_TRANSACTION_TTL_SECS;
+
+        let mut batch = mempool.take_all();
+        let (popped, deadline) = batch
+            .transactions_mut()
+            .pop_transaction_with_deadline()
+            .unwrap();
+        assert_eq!(deadline, Some(expected_deadline));
+        assert!(batch.transactions_mut().requeue_deferred(popped, deadline));
+        mempool.finish_batch(batch);
+
+        assert!(!mempool.has_expired(&TimePoint::from(TimePointSec::new(expected_deadline))));
+        assert!(mempool.has_expired(&TimePoint::from(TimePointSec::new(expected_deadline + 1))));
     }
 }

@@ -254,6 +254,7 @@ pub(crate) fn admission_error(error: ChainError) -> ErrorObjectOwned {
             Some(&TX_CPU_USAGE_EXCEEDED)
         }
         ChainError::TransactionError(_)
+        | ChainError::MempoolFull(_)
         | ChainError::ApplyError(_)
         | ChainError::WasmRuntimeError(_)
         | ChainError::ActionValidationError(_)
@@ -269,8 +270,9 @@ pub(crate) fn admission_error(error: ChainError) -> ErrorObjectOwned {
 /// Whether a direct preflight failure could plausibly succeed if replayed on
 /// top of earlier pooled transactions (e.g. an account/balance/stake created
 /// by a still-unbuilt transaction in the mempool). Static failures (expiry,
-/// duplicate, malformed encoding, deadline) can never become valid from pool
-/// state and must not trigger any pool scan or replay.
+/// duplicate, malformed encoding, deadline), resource exhaustion, existing-name
+/// collisions, and signature/authority failures that have no authority change in
+/// the pool must not trigger pool scans or replays.
 fn is_pool_recoverable_error(error: &ChainError) -> bool {
     match error {
         ChainError::ExpiredTransaction(_)
@@ -280,7 +282,12 @@ fn is_pool_recoverable_error(error: &ChainError) -> bool {
         | ChainError::DeadlineError(_)
         | ChainError::BlockError(_)
         | ChainError::InternalError(_)
-        | ChainError::FatalConsistency(_) => false,
+        | ChainError::FatalConsistency(_)
+        | ChainError::MempoolFull(_)
+        | ChainError::TxCpuUsageExceeded(_)
+        | ChainError::TxNetUsageExceeded(_)
+        | ChainError::AccountNameExists(_)
+        | ChainError::ActionValidationError(_) => false,
         ChainError::TransactionError(message) => {
             !message.starts_with("context-free actions cannot have authorizations")
                 && !message.starts_with("transaction must have at least one authorization")
@@ -290,6 +297,21 @@ fn is_pool_recoverable_error(error: &ChainError) -> bool {
         }
         _ => true,
     }
+}
+
+fn has_authority_mutation_action(tx: &PackedTransaction) -> bool {
+    static AUTH_MUTATIONS: std::sync::OnceLock<[u64; 3]> = std::sync::OnceLock::new();
+    let mutations = AUTH_MUTATIONS.get_or_init(|| {
+        [
+            Name::from_str("updateauth").expect("valid name").as_u64(),
+            Name::from_str("linkauth").expect("valid name").as_u64(),
+            Name::from_str("unlinkauth").expect("valid name").as_u64(),
+        ]
+    });
+    tx.get_transaction()
+        .actions
+        .iter()
+        .any(|action| mutations.contains(&action.name().as_u64()))
 }
 
 /// A `get_table_rows` failure as nodeos reports it: a request that names a
@@ -853,7 +875,12 @@ impl RpcService {
                         pulsevm_core::controller::MAX_PREFLIGHT_POOL_REPLAY,
                     )
                 };
-                if matching_pool.is_empty() {
+                if matching_pool.is_empty()
+                    || (matches!(
+                        direct_error,
+                        ChainError::AuthorizationError(_) | ChainError::MissingAuthError(_)
+                    ) && !matching_pool.iter().any(has_authority_mutation_action))
+                {
                     return Err(direct_error);
                 }
                 let controller = self.controller.clone();
@@ -896,9 +923,9 @@ impl RpcService {
         // `issueTx` used to answer it with a tx id it would never build.
         let tx_id = packed_trx.id().clone();
         let expiration: TimePoint = packed_trx.get_transaction().header.expiration().into();
-        let newly_added = mempool.try_add_transaction(packed_trx).map_err(|e| {
-            ChainError::TransactionError(format!("mempool refused transaction: {e}"))
-        })?;
+        let newly_added = mempool
+            .try_add_transaction(packed_trx)
+            .map_err(|e| ChainError::MempoolFull(e.to_string()))?;
         if newly_added {
             self.transaction_statuses
                 .write()
@@ -5093,6 +5120,15 @@ mod tests {
     #[tokio::test]
     async fn unrelated_failing_pushes_do_not_replay_occupied_pool() {
         let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+
+        let mallory_key = PrivateKey::random();
+        let mallory_create =
+            newaccount_tx_with_auth_key(&genesis_key, &mallory_key, "mallory", &chain_id);
+        assert!(service.admit_transaction(mallory_create).await.unwrap());
+        let _b = build_and_accept(&service, &mempool).await;
+
+        // Populate the pool AFTER build_and_accept so the pool is actually
+        // occupied while the failing pushes below run.
         for i in 0..20 {
             let suffix = char::from(b'a' + (i as u8));
             let tx = newaccount_tx(
@@ -5103,18 +5139,11 @@ mod tests {
             );
             assert!(service.admit_transaction(tx).await.unwrap());
         }
+        assert_eq!(mempool.read().await.transactions().count(), 20);
 
         // A failing push signed with `mallory` against `pulse`
         // (duplicate account `pulse` fails direct preflight) must match 0
-        // entries in `matching_pending_for_preflight`.
-        let mallory_key = PrivateKey::random();
-        let mallory_create =
-            newaccount_tx_with_auth_key(&genesis_key, &mallory_key, "mallory", &chain_id);
-        assert!(service.admit_transaction(mallory_create).await.unwrap());
-        let _b = build_and_accept(&service, &mempool).await;
-
-        // `mallory` has zero pooled dependencies; failing pushes from `mallory`
-        // (trying to create already-existing `pulse`) find 0 matches.
+        // entries and run zero pool replays.
         let failing = newaccount_tx_from_creator(
             &mallory_key,
             &mallory_key,
@@ -5147,6 +5176,113 @@ mod tests {
             service.admission_metrics().state_preflights,
             before_preflights + 1,
             "unrelated failing push must run exactly one validation pass"
+        );
+
+        // A bad-signature push signed with the wrong key for `pulse` must
+        // NOT scan or replay `pulse`'s 20 pending transactions in the pool.
+        let wrong_key = PrivateKey::random();
+        let bad_sig = newaccount_tx(&wrong_key, &wrong_key, "badsigx", &chain_id);
+        let (code, body) =
+            nodeos_response(&service, "/v1/chain/push_transaction", &push_body(&bad_sig)).await;
+        assert_typed(code, &body, 500, 3_090_003, "unsatisfied_authorization");
+    }
+
+    #[tokio::test]
+    async fn send_transaction2_keeps_mempool_full_and_unaffordable_payer_as_errors() {
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+
+        // Unaffordable payer (`cpu_weight=0`): refused at admission before
+        // execution, so send_transaction2 must return HTTP 500 (not 202).
+        let alice = Name::from_str("alice").unwrap();
+        let bob = Name::from_str("bob").unwrap();
+        let alice_key = PrivateKey::random();
+        assert!(
+            service
+                .admit_transaction(newaccount_tx_with_auth_key(
+                    &genesis_key,
+                    &alice_key,
+                    "alice",
+                    &chain_id
+                ))
+                .await
+                .unwrap()
+        );
+        assert!(
+            service
+                .admit_transaction(newaccount_tx(&genesis_key, &genesis_key, "bob", &chain_id))
+                .await
+                .unwrap()
+        );
+        let _block = build_and_accept(&service, &mempool).await;
+        {
+            let controller = service.controller.read().await;
+            let mut db = controller.database();
+            db.set_account_limits(bob.as_u64(), 8 * 1024, 1_000_000, 1_000_000)
+                .unwrap();
+            db.set_account_limits(alice.as_u64(), 8 * 1024, 1_000_000, 0)
+                .unwrap();
+            pulsevm_core::resource_limits::ResourceLimitsManager::process_account_limit_updates(
+                &mut db,
+            )
+            .unwrap();
+        }
+        let alice_tx =
+            newaccount_tx_from_creator(&alice_key, &alice_key, alice, "unafford", &chain_id);
+        let alice_body = format!(
+            r#"{{"return_failure_trace":true,"transaction":{}}}"#,
+            push_body(&alice_tx)
+        );
+        let (code, resp) =
+            nodeos_response(&service, "/v1/chain/send_transaction2", &alice_body).await;
+        assert_typed(code, &resp, 500, 3_080_004, "tx_cpu_usage_exceeded");
+        assert!(
+            resp["error"]["details"][0]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("cannot afford the transaction:"),
+            "unexpected unaffordable payer response: {resp}"
+        );
+
+        // Mempool full: fill the pool up to capacity, then send via
+        // send_transaction2 — must return HTTP 500 (not 202 failure trace).
+        {
+            let mut mp = mempool.write().await;
+            for i in 0..pulsevm_core::mempool::MAX_MEMPOOL_SIZE {
+                let trx = Transaction::new(
+                    TransactionHeader::new(
+                        TimePointSec::maximum(),
+                        i as u16,
+                        0,
+                        0u32.into(),
+                        0,
+                        0u32.into(),
+                    ),
+                    vec![],
+                    vec![],
+                );
+                let packed = PackedTransaction::new(
+                    Vec::new(),
+                    TransactionCompression::None,
+                    pulsevm_crypto::Bytes::default(),
+                    pulsevm_serialization::Write::pack(&trx).unwrap().into(),
+                )
+                .unwrap();
+                assert!(mp.add_transaction(packed));
+            }
+        }
+        let valid_tx = newaccount_tx(&genesis_key, &genesis_key, "fullpool", &chain_id);
+        let body = format!(
+            r#"{{"return_failure_trace":true,"transaction":{}}}"#,
+            push_body(&valid_tx)
+        );
+        let (code, resp) = nodeos_response(&service, "/v1/chain/send_transaction2", &body).await;
+        assert_typed(code, &resp, 500, 3_040_000, "transaction_exception");
+        assert!(
+            resp["error"]["details"][0]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("mempool is full"),
+            "unexpected mempool full response: {resp}"
         );
     }
 }
