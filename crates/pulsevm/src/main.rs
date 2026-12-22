@@ -997,6 +997,62 @@ fn ram_usage_metric_families(snapshot: pulsevm_core::RamUsageMonitorSnapshot) ->
     ]
 }
 
+fn admission_metric_families(snapshot: chain::AdmissionMetricsSnapshot) -> Vec<MetricFamily> {
+    vec![
+        metric_family(
+            "pulsevm_admission_state_preflights_total",
+            "Mempool admissions preflighted against the lock-free state handle since startup.",
+            MetricType::Counter,
+            vec![counter_metric(Vec::new(), snapshot.state_preflights as f64)],
+        ),
+        metric_family(
+            "pulsevm_admission_fallback_controller_preflights_total",
+            "Mempool admissions that fell back to the controller read lock since startup.",
+            MetricType::Counter,
+            vec![counter_metric(
+                Vec::new(),
+                snapshot.fallback_controller_preflights as f64,
+            )],
+        ),
+        metric_family(
+            "pulsevm_admission_controller_lock_wait_nanoseconds_total",
+            "Cumulative nanoseconds spent waiting on the fallback controller lock during admission.",
+            MetricType::Counter,
+            vec![counter_metric(
+                Vec::new(),
+                snapshot.controller_lock_wait_nanos as f64,
+            )],
+        ),
+        metric_family(
+            "pulsevm_admission_controller_lock_wait_max_nanoseconds",
+            "Maximum nanoseconds spent waiting on the fallback controller lock during a single admission.",
+            MetricType::Gauge,
+            vec![gauge_metric(
+                Vec::new(),
+                snapshot.max_controller_lock_wait_nanos as f64,
+            )],
+        ),
+        metric_family(
+            "pulsevm_admission_mempool_lock_wait_nanoseconds_total",
+            "Cumulative nanoseconds spent waiting on the mempool write lock during admission.",
+            MetricType::Counter,
+            vec![counter_metric(
+                Vec::new(),
+                snapshot.mempool_lock_wait_nanos as f64,
+            )],
+        ),
+        metric_family(
+            "pulsevm_admission_mempool_lock_wait_max_nanoseconds",
+            "Maximum nanoseconds spent waiting on the mempool write lock during a single admission.",
+            MetricType::Gauge,
+            vec![gauge_metric(
+                Vec::new(),
+                snapshot.max_mempool_lock_wait_nanos as f64,
+            )],
+        ),
+    ]
+}
+
 #[tonic::async_trait]
 impl Vm for VirtualMachine {
     async fn initialize(
@@ -1765,10 +1821,13 @@ impl Vm for VirtualMachine {
         _request: Request<()>,
     ) -> Result<tonic::Response<vm::GatherResponse>, Status> {
         let database = self.controller.read().await.database();
-        let metric_families = database
+        let mut metric_families = database
             .ram_usage_monitor_snapshot()
             .map(ram_usage_metric_families)
             .unwrap_or_default();
+        metric_families.extend(admission_metric_families(
+            self.rpc_service.admission_metrics(),
+        ));
         Ok(Response::new(vm::GatherResponse { metric_families }))
     }
 
@@ -2424,6 +2483,67 @@ mod ram_usage_metric_tests {
                 .iter()
                 .any(|label| label.name == "overflow" && label.value == "true")
         );
+    }
+
+    #[test]
+    fn exports_admission_metric_families_and_gather_includes_them() {
+        let families = admission_metric_families(chain::AdmissionMetricsSnapshot {
+            state_preflights: 17,
+            fallback_controller_preflights: 2,
+            controller_lock_wait_nanos: 1200,
+            max_controller_lock_wait_nanos: 900,
+            mempool_lock_wait_nanos: 3400,
+            max_mempool_lock_wait_nanos: 1500,
+        });
+
+        assert_eq!(families.len(), 6);
+        let state_preflights = families
+            .iter()
+            .find(|family| family.name == "pulsevm_admission_state_preflights_total")
+            .unwrap();
+        assert_eq!(state_preflights.r#type, MetricType::Counter as i32);
+        assert_eq!(
+            state_preflights.metric[0].counter.as_ref().unwrap().value,
+            17.0
+        );
+
+        let max_mempool = families
+            .iter()
+            .find(|family| family.name == "pulsevm_admission_mempool_lock_wait_max_nanoseconds")
+            .unwrap();
+        assert_eq!(max_mempool.r#type, MetricType::Gauge as i32);
+        assert_eq!(max_mempool.metric[0].gauge.as_ref().unwrap().value, 1500.0);
+    }
+
+    #[tokio::test]
+    async fn gather_includes_admission_metrics_after_initialize()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _logger = DEFAULT_LOGGER_LOCK.lock().await;
+        let config = serde_json::json!({
+            "producer_name": "pulse",
+            "producer_key": pulsevm_core::crypto::PrivateKey::random().to_string(),
+            "db_size": 64 * 1024 * 1024,
+        });
+        let dir = tempfile::tempdir()?;
+        let vm = VirtualMachine::new("127.0.0.1:1234".parse()?)?;
+        vm.initialize(Request::new(vm::InitializeRequest {
+            chain_id: vec![0; 32],
+            chain_data_dir: dir.path().display().to_string(),
+            config_bytes: serde_json::to_vec(&config)?,
+            genesis_bytes: include_bytes!("../../../genesis.json").to_vec(),
+            ..Default::default()
+        }))
+        .await?;
+
+        let response = vm.gather(Request::new(())).await?.into_inner();
+        assert!(
+            response
+                .metric_families
+                .iter()
+                .any(|family| family.name == "pulsevm_admission_state_preflights_total"),
+            "gather must export admission metrics"
+        );
+        Ok(())
     }
 
     #[tokio::test]

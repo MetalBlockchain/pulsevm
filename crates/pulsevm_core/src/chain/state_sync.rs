@@ -382,6 +382,11 @@ where
     Ok(buf)
 }
 
+/// Number of snapshot chunk requests kept in flight concurrently against a
+/// single peer during state sync. Keeps the P2P round-trip latency hidden while
+/// strictly bounding memory in flight (`8 * 256 KiB = 2 MiB`).
+const SNAPSHOT_DOWNLOAD_CONCURRENCY: usize = 8;
+
 /// Like [`download_snapshot`], but continues from whatever `buf` already holds.
 ///
 /// `buf` must contain only chunks that already passed their Merkle proof, in
@@ -400,6 +405,11 @@ where
     F: FnMut(u64, u32) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<u8>, ChainError>>,
 {
+    use futures_util::{
+        StreamExt,
+        stream::FuturesOrdered,
+    };
+
     if target.total_len > MAX_SNAPSHOT_LEN {
         return Err(ChainError::InternalError(format!(
             "snapshot length {} exceeds the maximum of {} bytes",
@@ -416,17 +426,29 @@ where
     }
     let total_chunks = chunk_count(target.total_len);
     let proof_len = chunk_tree_depth(total_chunks) * 32;
+    let mut next_offset = held;
+    let mut in_flight: FuturesOrdered<_> = FuturesOrdered::new();
+
     // Grow as bytes arrive rather than reserving the advertised size up front: a
     // peer only costs us the memory it actually delivers, and the length is
     // already bounded above.
-    while (buf.len() as u64) < target.total_len {
-        let offset = buf.len() as u64;
-        let index = offset / chunk_len;
-        // Compute the remaining length in u64 and clamp before narrowing: a plain
-        // `(total_len - offset) as u32` truncates, and lands on exactly 0 when the
-        // remainder is a multiple of 2^32, which would stall the loop forever.
-        let len = chunk_len.min(target.total_len - offset) as u32;
-        let data = fetch(offset, len).await?;
+    loop {
+        while in_flight.len() < SNAPSHOT_DOWNLOAD_CONCURRENCY && next_offset < target.total_len {
+            let offset = next_offset;
+            let index = offset / chunk_len;
+            // Compute the remaining length in u64 and clamp before narrowing: a plain
+            // `(total_len - offset) as u32` truncates, and lands on exactly 0 when the
+            // remainder is a multiple of 2^32, which would stall the loop forever.
+            let len = chunk_len.min(target.total_len - offset) as u32;
+            next_offset += u64::from(len);
+            let fut = fetch(offset, len);
+            in_flight.push_back(async move { (offset, index, len, fut.await) });
+        }
+
+        let Some((offset, index, len, result)) = in_flight.next().await else {
+            break;
+        };
+        let data = result?;
         if data.len() != len as usize + proof_len {
             return Err(ChainError::InternalError(format!(
                 "snapshot chunk at {offset}: expected {len} bytes plus a {proof_len}-byte proof, got {}",

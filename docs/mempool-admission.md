@@ -245,9 +245,14 @@ expiration or consensus validity.
 ## 7. Observability and validation
 
 `AdmissionMetrics` records state-backed versus fallback preflights and aggregate
-and maximum waits for the controller fallback and mempool locks. These metrics
-are currently in-process counters; they are not yet exported through a metrics
-endpoint.
+and maximum waits for the controller fallback and mempool locks. `VirtualMachine::gather`
+exports these counters and gauges through MetalGo's `/ext/metrics` endpoint as
+`pulsevm_admission_state_preflights_total`,
+`pulsevm_admission_fallback_controller_preflights_total`,
+`pulsevm_admission_controller_lock_wait_nanoseconds_total`,
+`pulsevm_admission_controller_lock_wait_max_nanoseconds`,
+`pulsevm_admission_mempool_lock_wait_nanoseconds_total`, and
+`pulsevm_admission_mempool_lock_wait_max_nanoseconds`.
 
 The test suite covers:
 
@@ -265,8 +270,8 @@ signature recovery, database reads, and scheduling.
 
 - The database mutex remains a contention point during execution.
 - Admission preflight has no atomic snapshot and can see speculative state.
-- Admission metrics need export and a database-mutex wait metric before they
-  can provide complete production lock attribution.
+- Admission metrics still lack a database-mutex wait metric for full production
+  lock attribution.
 - A longer release-build load test, with before/after baselines and multiple
   ingress nodes, is needed before making sustained-throughput claims.
 - The admission window check deducts the payer's outstanding node-local

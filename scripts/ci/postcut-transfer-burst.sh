@@ -147,28 +147,36 @@ try:
 except (KeyError, TypeError, ValueError) as error:
     fail(f"malformed get_info head: {error}")
 # Only send through nodes with the same chain and the exact reference block
-# used to sign this burst. A merely reachable but lagging validator can reject
-# a fresh TAPOS reference, so exclude it from ingress until it catches up.
+# used to sign this burst. A node may lag by one proposal interval right when
+# the aligned block is built on node 1, so wait briefly for consensus propagation
+# across at least two endpoints before giving up.
+required_endpoints = min(2, len(endpoints))
+endpoint_deadline = time.monotonic() + 5.0
 live_endpoints = []
-for endpoint in endpoints:
-    endpoint_status, endpoint_info = post("/v1/chain/get_info", {}, endpoint)
-    if endpoint_status != 200 or endpoint_info.get("chain_id", "").lower() != chain:
-        continue
-    try:
-        endpoint_head = int(endpoint_info["head_block_num"])
-    except (KeyError, TypeError, ValueError):
-        continue
-    if endpoint_head < head:
-        continue
-    reference_status, reference_block = post(
-        "/v1/chain/get_block", {"block_num_or_id": head}, endpoint)
-    reference_id = reference_block.get("id")
-    if (reference_status == 200 and isinstance(reference_id, str) and
-            reference_id.lower() == info["head_block_id"].lower()):
-        live_endpoints.append(endpoint)
-if len(live_endpoints) < min(2, len(endpoints)):
+while True:
+    live_endpoints = []
+    for endpoint in endpoints:
+        endpoint_status, endpoint_info = post("/v1/chain/get_info", {}, endpoint)
+        if endpoint_status != 200 or endpoint_info.get("chain_id", "").lower() != chain:
+            continue
+        try:
+            endpoint_head = int(endpoint_info["head_block_num"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if endpoint_head < head:
+            continue
+        reference_status, reference_block = post(
+            "/v1/chain/get_block", {"block_num_or_id": head}, endpoint)
+        reference_id = reference_block.get("id")
+        if (reference_status == 200 and isinstance(reference_id, str) and
+                reference_id.lower() == info["head_block_id"].lower()):
+            live_endpoints.append(endpoint)
+    if len(live_endpoints) >= required_endpoints or time.monotonic() >= endpoint_deadline:
+        break
+    time.sleep(0.1)
+if len(live_endpoints) < required_endpoints:
     fail(f"only {len(live_endpoints)} successor RPCs share the burst TAPOS block; "
-         f"need {min(2, len(endpoints))} before measuring block packing")
+         f"need {required_endpoints} before measuring block packing")
 expiration = int(time.time()) + 1800
 prepared = []
 for index in range(count):
