@@ -2454,7 +2454,20 @@ cmd_checkpoint() {
         # live handovers unless explicitly disabled (`PULSEVM_SEALED_START=0`).
         if [[ "${PULSEVM_SEALED_START:-1}" == "1" ]]; then
             local act_pub
-            act_pub="$("$PROBE_BIN" pubkey "$halt_key")" || fail "could not derive activation signer pubkey"
+            act_pub="$(python3 -c '
+import hashlib, sys
+B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+def b58encode(data):
+    n = int.from_bytes(data, "big")
+    s = ""
+    while n:
+        n, r = divmod(n, 58)
+        s = B58[r] + s
+    return "1" * (len(data) - len(data.lstrip(b"\x00"))) + s
+raw = bytes.fromhex(sys.argv[1])
+chk = hashlib.new("ripemd160", raw + b"K1").digest()[:4]
+print("PUB_K1_" + b58encode(raw + chk))
+' "$("$PROBE_BIN" pubkey "$halt_key")")" || fail "could not derive activation signer pubkey"
             export PULSEVM_ACTIVATION_SIGNERS="$act_pub"
             export PULSEVM_ACTIVATION_THRESHOLD="1"
         fi
