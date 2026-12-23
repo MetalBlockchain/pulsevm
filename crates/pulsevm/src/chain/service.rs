@@ -5901,17 +5901,12 @@ mod tests {
             let min_cpu = db.chain_config().unwrap().min_transaction_cpu_usage as u64;
             (measured, min_cpu, avail as u64)
         };
-        assert!(
-            measured_cpu > min_cpu * 2,
-            "heavy tx ({measured_cpu}) must cost > 2x min_cpu ({min_cpu})"
-        );
+        assert!(measured_cpu > min_cpu * 2);
 
         let expected_fit = (alice_limit / measured_cpu) as usize;
         let min_cpu_fit = (alice_limit / min_cpu) as usize;
-        assert!(
-            expected_fit >= 1 && min_cpu_fit > expected_fit,
-            "limit {alice_limit} should admit {expected_fit} heavy txs vs {min_cpu_fit} under min_cpu"
-        );
+        assert!(expected_fit >= 1);
+        assert!(min_cpu_fit > expected_fit);
 
         for i in 1..=expected_fit {
             assert!(
