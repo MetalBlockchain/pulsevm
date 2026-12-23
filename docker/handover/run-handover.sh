@@ -2452,9 +2452,18 @@ cmd_checkpoint() {
         source "$REPO_ROOT/scripts/lib/migration-genesis.sh"
         # Exercise the sealed-start COMMIT activation certificate (#113) in
         # live handovers unless explicitly disabled (`PULSEVM_SEALED_START=0`).
+        # Signers come from `ceremony_key_args` (4 BP keys in multikey mode,
+        # or the single rehearsal key in single-producer mode) so multikey
+        # runs exercise threshold >= 3 activation signers too!
         if [[ "${PULSEVM_SEALED_START:-1}" == "1" ]]; then
-            local act_pub
-            act_pub="$(python3 -c '
+            ceremony_key_args "$halt_key"
+            local act_pubs=() act_wif act_hex act_pub
+            local idx=0
+            while [[ $idx -lt ${#CEREMONY_KEY_ARGS[@]} ]]; do
+                if [[ "${CEREMONY_KEY_ARGS[$idx]}" == "--key" ]]; then
+                    act_wif="${CEREMONY_KEY_ARGS[$((idx + 1))]}"
+                    act_hex="$("$PROBE_BIN" pubkey "$act_wif")" || fail "could not derive activation signer pubkey"
+                    act_pub="$(python3 -c '
 import hashlib, sys
 B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 def b58encode(data):
@@ -2467,9 +2476,16 @@ def b58encode(data):
 raw = bytes.fromhex(sys.argv[1])
 chk = hashlib.new("ripemd160", raw + b"K1").digest()[:4]
 print("PUB_K1_" + b58encode(raw + chk))
-' "$("$PROBE_BIN" pubkey "$halt_key")")" || fail "could not derive activation signer pubkey"
-            export PULSEVM_ACTIVATION_SIGNERS="$act_pub"
-            export PULSEVM_ACTIVATION_THRESHOLD="1"
+' "$act_hex")" || fail "could not encode activation signer pubkey"
+                    act_pubs+=("$act_pub")
+                    idx=$((idx + 2))
+                else
+                    idx=$((idx + 1))
+                fi
+            done
+            [[ "${#act_pubs[@]}" -ge 1 ]] || fail "no activation signer keys found"
+            export PULSEVM_ACTIVATION_SIGNERS="$(IFS=,; printf '%s' "${act_pubs[*]}")"
+            export PULSEVM_ACTIVATION_THRESHOLD="${#act_pubs[@]}"
         fi
         build_migration_genesis "$GENESIS_BASE" "$WORK_DIR/migration.genesis.json" \
             "$CHECKPOINT_SHA256" "$SCHEDULE_SHA256" "$GENESIS_KEY" || fail "migration genesis build failed"
@@ -2477,7 +2493,6 @@ print("PUB_K1_" + b58encode(raw + chk))
             local state_root act_out
             state_root="$(tr -d '[:space:]' <"$WORK_DIR/state-root.sha256")"
             [[ "$state_root" =~ ^[0-9a-f]{64}$ ]] || fail "missing checkpoint state root for activation certificate"
-            ceremony_key_args "$halt_key"
             act_out="$("$CEREMONY_BIN" activate --genesis "$WORK_DIR/migration.genesis.json" --height "$H" --block-id "$H_ID" --state-root "$state_root" --checkpoint "$CHECKPOINT_SHA256" "${CEREMONY_KEY_ARGS[@]}" --out "$WORK_DIR/activation-certificate.json")" \
                 || fail "activation certificate signing failed"
             echo "handover: $act_out"
