@@ -256,7 +256,9 @@ if [[ -n "${PULSEVM_MIGRATION_CHECKPOINT:-}" ]]; then
     --arg producer_name "$PRODUCER_NAME" \
     --arg system_account "$SYSTEM_ACCOUNT" \
     --argjson native_system_contract "$NATIVE_SYSTEM_CONTRACT" \
-    '{system_account: $system_account, native_system_contract: $native_system_contract, producer_name: $producer_name, producer_key: $producer_key, migration_checkpoint: $checkpoint, migration_manifest: $manifest, migration_local_checkpoint_sha256: $local_sha}')"
+    --arg activation_cert "${PULSEVM_ACTIVATION_CERTIFICATE:-}" \
+    '{system_account: $system_account, native_system_contract: $native_system_contract, producer_name: $producer_name, producer_key: $producer_key, migration_checkpoint: $checkpoint, migration_manifest: $manifest, migration_local_checkpoint_sha256: $local_sha}
+     | if $activation_cert == "" then . else . + {migration_activation_certificate: $activation_cert} end')"
   CHAIN_CONFIG="$(add_vm_logging_config "$CHAIN_CONFIG")"
   BLOCKCHAIN_SPECS="$(jq -cn \
     --arg genesis "$MIGRATION_GENESIS" \

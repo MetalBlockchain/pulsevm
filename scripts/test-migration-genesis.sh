@@ -17,4 +17,10 @@ if build_migration_genesis "$work/base.json" "$work/c.json" checkpoint schedule 
   echo 'invalid signing ID was accepted' >&2
   exit 1
 fi
+PULSEVM_SIGNING_CHAIN_ID=''
+export PULSEVM_ACTIVATION_SIGNERS="PUB_K1_a, PUB_K1_b"
+export PULSEVM_ACTIVATION_THRESHOLD="2"
+build_migration_genesis "$work/base.json" "$work/d.json" checkpoint schedule ''
+jq -e '.activation_threshold == 2 and .activation_signers == ["PUB_K1_a", "PUB_K1_b"]' "$work/d.json" >/dev/null
+unset PULSEVM_ACTIVATION_SIGNERS PULSEVM_ACTIVATION_THRESHOLD
 printf 'migration genesis checks passed\n'

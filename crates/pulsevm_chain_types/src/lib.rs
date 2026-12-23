@@ -35,6 +35,7 @@ pub use elastic_limit_parameters::{
 };
 pub use genesis::GenesisState;
 pub use migration::{
+    ACTIVATION_CERTIFICATE_DOMAIN,
     CEREMONY_VOTE_WINDOW_US,
     HALT_CONFIRMATION_DOMAIN_V3,
     HALT_DECLARATION_DOMAIN,
@@ -50,6 +51,8 @@ pub use migration::{
     HaltRosterEntry,
     HaltSignature,
     HaltWeight,
+    MAX_ACTIVATION_CERT_BYTES,
+    MigrationActivationCertificate,
 };
 pub use time::{
     Microseconds,

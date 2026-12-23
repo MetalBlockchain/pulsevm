@@ -476,7 +476,9 @@ fn raised_during_execution(error: &LeapError) -> bool {
 /// mempool or an objective payer resource-window check) never executed and must
 /// stay errors rather than answering 202 with a synthetic execution failure trace.
 fn pre_execution_admission_refusal(error: &LeapError, detail: &str) -> bool {
-    (error.code == TRANSACTION_EXCEPTION.code && detail.starts_with("mempool refused transaction:"))
+    (error.code == TRANSACTION_EXCEPTION.code
+        && (detail.starts_with("mempool refused transaction:")
+            || detail.starts_with("migration chain is sealed at height ")))
         || ((error.code == TX_CPU_USAGE_EXCEEDED.code || error.code == TX_NET_USAGE_EXCEEDED.code)
             && detail.contains("cannot afford the transaction:"))
 }

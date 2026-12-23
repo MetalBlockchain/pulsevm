@@ -81,6 +81,33 @@ unverified. The rehearsal enforces this as an explicit pre-boot gate (a
 verification-pass marker the boot refuses to proceed without), not just
 phase ordering.
 
+When the migration genesis sets `activation_signers` and
+`activation_threshold` (#113), the flip is additionally enforced at consensus:
+
+- Until a valid threshold `COMMIT` activation certificate
+  (`MigrationActivationCertificate` binding the ceremony chain id, `H`, `H_ID`,
+  checkpoint `state_root`, and `checkpoint_sha256`) is loaded via
+  `migration_activation_certificate`, the node stays sealed at `H`: transaction
+  admission (`admit_transaction`) and block production refuse while read-only
+  APIs (`get_info`, `get_account`, `get_block`, table reads) continue serving.
+- Block `H+1` must carry that valid `COMMIT` certificate in header extension
+  `2` (`MIGRATION_ACTIVATION_CERT_EXTENSION_ID`). Every validator verifies it as
+  a block-validity rule; an `H+1` block without a valid threshold certificate
+  is rejected regardless of producer signature.
+- `xpr_halt_ceremony activate` signs and verifies the `COMMIT` certificate
+  against the migration genesis.
+
+## Decoupled DPoS elections on Avalanche consensus
+
+On imported migration chains running on Avalanche consensus (#122), in-VM DPoS
+elections (`eosio.system` `set_proposed_producers` / `new_producers` /
+`schedule_version` / `eosio.prods` authority updates) continue executing
+deterministically for governance, rewards, and `get_producer_schedule`, while
+block signing and block verification remain anchored to the Avalanche validator
+signing schedule (`genesis.initial_key`). A post-cut election or `unregprod` /
+`kickbp` that drops the validator's producer name from the DPoS schedule logs a
+warning without halting block production.
+
 ## The tally (proving the *set* committed)
 
 Per signature, in order: parse the claimed key → `recover(digest)` must

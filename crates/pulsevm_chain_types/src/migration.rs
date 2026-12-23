@@ -28,6 +28,11 @@ pub const HALT_DOMAIN: &[u8] = b"PULSEVM-XPR-HALT-v1";
 /// Domain separator for version 2, which additionally binds the migration
 /// checkpoint hash so a commitment cannot be replayed onto another export.
 pub const HALT_DOMAIN_V2: &[u8] = b"PULSEVM-XPR-HALT-v2";
+/// Domain separator for the sealed-start COMMIT activation certificate (#113).
+pub const ACTIVATION_CERTIFICATE_DOMAIN: &[u8] = b"PULSEVM-XPR-ACTIVATION-COMMIT-v1";
+/// Maximum packed size of a `MigrationActivationCertificate` carried in a
+/// block header extension. Bounds allocation on hostile blocks.
+pub const MAX_ACTIVATION_CERT_BYTES: usize = 64 * 1024;
 
 /// Cutover-ceremony vote window in microseconds: votes land within this of
 /// the freeze, afterwards the freeze expires and anyone may re-init (even
@@ -1295,6 +1300,315 @@ impl HaltContractCeremony {
     }
 }
 
+/// Sealed-start activation certificate (`COMMIT`) carried by block `H+1` when
+/// the migration genesis defines `activation_signers` and
+/// `activation_threshold` (#113). Binds the ceremony chain id, cutover height
+/// `H`, terminal block id `H_ID`, state root at `H`, and checkpoint hash, and
+/// carries threshold signatures from distinct per-validator activation signers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrationActivationCertificate {
+    pub version: u16,
+    /// 64-hex ceremony chain id (`genesis.compute_ceremony_chain_id()`).
+    pub ceremony_chain_id: String,
+    /// H: the terminal source block height.
+    pub halt_height: u32,
+    /// 64-hex id of the terminal source block H.
+    pub halt_block_id: String,
+    /// 64-hex canonical Arena state root at H.
+    pub state_root: String,
+    /// 64-hex SHA-256 of the migration checkpoint exported at H.
+    pub checkpoint_sha256: String,
+    pub signatures: Vec<HaltSignature>,
+}
+
+impl MigrationActivationCertificate {
+    pub const VERSION: u16 = 1;
+
+    pub fn message_bytes(
+        ceremony_chain_id: &[u8; 32],
+        halt_height: u32,
+        halt_block_id: &[u8; 32],
+        state_root: &[u8; 32],
+        checkpoint_sha256: &[u8; 32],
+    ) -> Vec<u8> {
+        let mut message = Vec::with_capacity(ACTIVATION_CERTIFICATE_DOMAIN.len() + 32 * 4 + 4);
+        message.extend_from_slice(ACTIVATION_CERTIFICATE_DOMAIN);
+        message.extend_from_slice(ceremony_chain_id);
+        message.extend_from_slice(&halt_height.to_be_bytes());
+        message.extend_from_slice(halt_block_id);
+        message.extend_from_slice(state_root);
+        message.extend_from_slice(checkpoint_sha256);
+        message
+    }
+
+    pub fn unsigned(
+        ceremony_chain_id_hex: &str,
+        halt_height: u32,
+        halt_block_id_hex: &str,
+        state_root_hex: &str,
+        checkpoint_sha256_hex: &str,
+    ) -> Result<(Self, [u8; 32]), ChainError> {
+        let cert = Self {
+            version: Self::VERSION,
+            ceremony_chain_id: ceremony_chain_id_hex.to_string(),
+            halt_height,
+            halt_block_id: halt_block_id_hex.to_string(),
+            state_root: state_root_hex.to_string(),
+            checkpoint_sha256: checkpoint_sha256_hex.to_string(),
+            signatures: Vec::new(),
+        };
+        let digest = cert.digest()?;
+        Ok((cert, digest))
+    }
+
+    pub fn digest(&self) -> Result<[u8; 32], ChainError> {
+        if self.version != Self::VERSION {
+            return Err(ChainError::InternalError(format!(
+                "unsupported activation certificate version {} (expected {})",
+                self.version,
+                Self::VERSION
+            )));
+        }
+        let ceremony_chain_id = decode_hex_32(&self.ceremony_chain_id).map_err(|e| {
+            ChainError::InternalError(format!(
+                "activation certificate ceremony chain id invalid: {e}"
+            ))
+        })?;
+        let halt_block_id = decode_hex_32(&self.halt_block_id).map_err(|e| {
+            ChainError::InternalError(format!("activation certificate halt block id invalid: {e}"))
+        })?;
+        let state_root = decode_hex_32(&self.state_root).map_err(|e| {
+            ChainError::InternalError(format!("activation certificate state root invalid: {e}"))
+        })?;
+        let checkpoint_sha256 = decode_hex_32(&self.checkpoint_sha256).map_err(|e| {
+            ChainError::InternalError(format!(
+                "activation certificate checkpoint hash invalid: {e}"
+            ))
+        })?;
+        let msg = Self::message_bytes(
+            &ceremony_chain_id,
+            self.halt_height,
+            &halt_block_id,
+            &state_root,
+            &checkpoint_sha256,
+        );
+        Ok(*Digest::hash(&msg).as_bytes())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify(
+        &self,
+        expected_ceremony_chain_id: &[u8; 32],
+        expected_halt_height: u32,
+        expected_halt_block_id: &[u8; 32],
+        expected_state_root: &[u8; 32],
+        expected_checkpoint_sha256: &[u8; 32],
+        signers: &[K1PublicKey],
+        threshold: u32,
+    ) -> Result<(), ChainError> {
+        if self.version != Self::VERSION {
+            return Err(ChainError::InternalError(format!(
+                "unsupported activation certificate version {} (expected {})",
+                self.version,
+                Self::VERSION
+            )));
+        }
+        let ceremony_chain_id = decode_hex_32(&self.ceremony_chain_id).map_err(|e| {
+            ChainError::InternalError(format!(
+                "activation certificate ceremony chain id invalid: {e}"
+            ))
+        })?;
+        if ceremony_chain_id != *expected_ceremony_chain_id {
+            return Err(ChainError::InternalError(
+                "activation certificate ceremony chain id does not match migration genesis".into(),
+            ));
+        }
+        if self.halt_height != expected_halt_height {
+            return Err(ChainError::InternalError(format!(
+                "activation certificate height {} does not match cutover height {}",
+                self.halt_height, expected_halt_height
+            )));
+        }
+        let halt_block_id = decode_hex_32(&self.halt_block_id).map_err(|e| {
+            ChainError::InternalError(format!("activation certificate halt block id invalid: {e}"))
+        })?;
+        if halt_block_id != *expected_halt_block_id {
+            return Err(ChainError::InternalError(
+                "activation certificate block id does not match terminal block H".into(),
+            ));
+        }
+        let state_root = decode_hex_32(&self.state_root).map_err(|e| {
+            ChainError::InternalError(format!("activation certificate state root invalid: {e}"))
+        })?;
+        if state_root != *expected_state_root {
+            return Err(ChainError::InternalError(
+                "activation certificate state root does not match checkpoint state at H".into(),
+            ));
+        }
+        let checkpoint_sha256 = decode_hex_32(&self.checkpoint_sha256).map_err(|e| {
+            ChainError::InternalError(format!(
+                "activation certificate checkpoint hash invalid: {e}"
+            ))
+        })?;
+        if checkpoint_sha256 != *expected_checkpoint_sha256 {
+            return Err(ChainError::InternalError(
+                "activation certificate checkpoint hash does not match migration genesis".into(),
+            ));
+        }
+        if signers.is_empty() || threshold == 0 || threshold as usize > signers.len() {
+            return Err(ChainError::InternalError(
+                "invalid activation signer set or threshold".into(),
+            ));
+        }
+        if self.signatures.len() > signers.len() {
+            return Err(ChainError::InternalError(format!(
+                "activation certificate carries {} signatures for a {}-signer set",
+                self.signatures.len(),
+                signers.len()
+            )));
+        }
+        let digest = self.digest()?;
+        let mut valid = std::collections::HashSet::new();
+        for entry in &self.signatures {
+            let Ok(claimed) = K1PublicKey::from_string(&entry.key) else {
+                continue;
+            };
+            if !signers.contains(&claimed) {
+                continue;
+            }
+            let Ok(signature) = K1Signature::from_string(&entry.signature) else {
+                continue;
+            };
+            match signature.recover(&digest) {
+                Ok(recovered) if recovered == claimed => {
+                    valid.insert(claimed);
+                }
+                _ => {}
+            }
+        }
+        if (valid.len() as u32) < threshold {
+            return Err(ChainError::InternalError(format!(
+                "activation certificate valid signatures {} below required threshold {threshold}",
+                valid.len()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Canonical compact wire encoding for block header extension 2:
+    /// version (u16 LE) | ceremony_chain_id (32) | halt_height (u32 LE) |
+    /// halt_block_id (32) | state_root (32) | checkpoint_sha256 (32) |
+    /// sig_count (u32 LE) | per sig (compressed_key (33) | compact65 (65)).
+    pub fn to_wire_bytes(&self) -> Result<Vec<u8>, ChainError> {
+        if self.version != Self::VERSION {
+            return Err(ChainError::SerializationError(format!(
+                "unsupported activation certificate version {}",
+                self.version
+            )));
+        }
+        let ceremony_chain_id = decode_hex_32(&self.ceremony_chain_id)
+            .map_err(|e| ChainError::SerializationError(format!("ceremony chain id: {e}")))?;
+        let halt_block_id = decode_hex_32(&self.halt_block_id)
+            .map_err(|e| ChainError::SerializationError(format!("halt block id: {e}")))?;
+        let state_root = decode_hex_32(&self.state_root)
+            .map_err(|e| ChainError::SerializationError(format!("state root: {e}")))?;
+        let checkpoint_sha256 = decode_hex_32(&self.checkpoint_sha256)
+            .map_err(|e| ChainError::SerializationError(format!("checkpoint sha256: {e}")))?;
+        let sig_count = u32::try_from(self.signatures.len())
+            .map_err(|_| ChainError::SerializationError("too many activation signatures".into()))?;
+        let total_len = 2 + 32 + 4 + 32 + 32 + 32 + 4 + self.signatures.len() * (33 + 65);
+        if total_len > MAX_ACTIVATION_CERT_BYTES {
+            return Err(ChainError::SerializationError(format!(
+                "activation certificate {total_len} bytes exceeds {MAX_ACTIVATION_CERT_BYTES} limit"
+            )));
+        }
+        let mut out = Vec::with_capacity(total_len);
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.extend_from_slice(&ceremony_chain_id);
+        out.extend_from_slice(&self.halt_height.to_le_bytes());
+        out.extend_from_slice(&halt_block_id);
+        out.extend_from_slice(&state_root);
+        out.extend_from_slice(&checkpoint_sha256);
+        out.extend_from_slice(&sig_count.to_le_bytes());
+        for entry in &self.signatures {
+            let key = K1PublicKey::from_string(&entry.key).map_err(|e| {
+                ChainError::SerializationError(format!("activation signature key invalid: {e:?}"))
+            })?;
+            let sig = K1Signature::from_string(&entry.signature).map_err(|e| {
+                ChainError::SerializationError(format!("activation signature malformed: {e:?}"))
+            })?;
+            out.extend_from_slice(&key.compressed());
+            out.extend_from_slice(&sig.compact65());
+        }
+        Ok(out)
+    }
+
+    pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, ChainError> {
+        const HEADER_LEN: usize = 2 + 32 + 4 + 32 + 32 + 32 + 4;
+        const ENTRY_LEN: usize = 33 + 65;
+        if bytes.len() > MAX_ACTIVATION_CERT_BYTES {
+            return Err(ChainError::BlockError(format!(
+                "activation certificate is {} bytes, over {MAX_ACTIVATION_CERT_BYTES} limit",
+                bytes.len()
+            )));
+        }
+        if bytes.len() < HEADER_LEN {
+            return Err(ChainError::BlockError(
+                "activation certificate header is truncated".into(),
+            ));
+        }
+        let version = u16::from_le_bytes(bytes[0..2].try_into().unwrap());
+        if version != Self::VERSION {
+            return Err(ChainError::BlockError(format!(
+                "unsupported activation certificate version {version}"
+            )));
+        }
+        let ceremony_chain_id = encode_hex(&bytes[2..34]);
+        let halt_height = u32::from_le_bytes(bytes[34..38].try_into().unwrap());
+        let halt_block_id = encode_hex(&bytes[38..70]);
+        let state_root = encode_hex(&bytes[70..102]);
+        let checkpoint_sha256 = encode_hex(&bytes[102..134]);
+        let sig_count = u32::from_le_bytes(bytes[134..138].try_into().unwrap()) as usize;
+        let expected_len = sig_count
+            .checked_mul(ENTRY_LEN)
+            .and_then(|n| HEADER_LEN.checked_add(n))
+            .ok_or_else(|| {
+                ChainError::BlockError("activation certificate signature count overflows".into())
+            })?;
+        if bytes.len() != expected_len {
+            return Err(ChainError::BlockError(format!(
+                "activation certificate expected {expected_len} bytes for {sig_count} signatures, got {}",
+                bytes.len()
+            )));
+        }
+        let mut signatures = Vec::with_capacity(sig_count);
+        let mut pos = HEADER_LEN;
+        for idx in 0..sig_count {
+            let key_bytes: [u8; 33] = bytes[pos..pos + 33].try_into().unwrap();
+            let sig_bytes: [u8; 65] = bytes[pos + 33..pos + ENTRY_LEN].try_into().unwrap();
+            pos += ENTRY_LEN;
+            let key = K1PublicKey::from_compressed(&key_bytes).map_err(|e| {
+                ChainError::BlockError(format!("activation certificate key invalid: {e:?}"))
+            })?;
+            let sig = K1Signature::from_compact65(&sig_bytes);
+            signatures.push(HaltSignature {
+                producer: format!("validator-{idx}"),
+                key: key.to_string(),
+                signature: sig.to_string(),
+            });
+        }
+        Ok(Self {
+            version,
+            ceremony_chain_id,
+            halt_height,
+            halt_block_id,
+            state_root,
+            checkpoint_sha256,
+            signatures,
+        })
+    }
+}
+
 /// Recover every signature over `digest` and return the rostered keys that
 /// validly signed, each counted once. A signature that is malformed, claims a
 /// key outside the roster, or does not recover to its claimed key is skipped
@@ -1364,6 +1678,15 @@ fn check_two_thirds_quorum(
     }
     Ok(())
 }
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
 fn decode_hex_32(value: &str) -> Result<[u8; 32], String> {
     if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("must be 64 hexadecimal characters".into());
@@ -2835,5 +3158,147 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("signatures for a 21-member set"), "{error}");
+    }
+
+    #[test]
+    fn activation_certificate_wire_round_trips_and_enforces_threshold() {
+        let k1 = key("act-cert-1");
+        let k2 = key("act-cert-2");
+        let k3 = key("act-cert-3");
+        let signers = vec![k1.public_key(), k2.public_key(), k3.public_key()];
+        let ceremony = [0x11; 32];
+        let halt_id = [0x22; 32];
+        let state_root = [0x33; 32];
+        let checkpoint_sha = [0x44; 32];
+        let (template, digest) = MigrationActivationCertificate::unsigned(
+            &hex32(&ceremony),
+            HEIGHT,
+            &hex32(&halt_id),
+            &hex32(&state_root),
+            &hex32(&checkpoint_sha),
+        )
+        .unwrap();
+
+        let sign_with = |privs: &[(&str, &K1PrivateKey)]| MigrationActivationCertificate {
+            signatures: privs
+                .iter()
+                .map(|(name, k)| HaltSignature {
+                    producer: (*name).to_string(),
+                    key: k.public_key().to_string(),
+                    signature: k.sign(&digest).to_string(),
+                })
+                .collect(),
+            ..template.clone()
+        };
+
+        let valid = sign_with(&[("validator-0", &k1), ("validator-1", &k2)]);
+        let packed = valid.to_wire_bytes().unwrap();
+        let unpacked = MigrationActivationCertificate::from_wire_bytes(&packed).unwrap();
+        assert_eq!(valid, unpacked);
+        unpacked
+            .verify(
+                &ceremony,
+                HEIGHT,
+                &halt_id,
+                &state_root,
+                &checkpoint_sha,
+                &signers,
+                2,
+            )
+            .expect("2-of-3 activation certificate must verify");
+
+        // Below threshold fails.
+        let short = sign_with(&[("v1", &k1)]);
+        assert!(
+            short
+                .verify(
+                    &ceremony,
+                    HEIGHT,
+                    &halt_id,
+                    &state_root,
+                    &checkpoint_sha,
+                    &signers,
+                    2
+                )
+                .is_err()
+        );
+
+        // Duplicate signer counted only once.
+        let dup = sign_with(&[("v1", &k1), ("v1-again", &k1)]);
+        assert!(
+            dup.verify(
+                &ceremony,
+                HEIGHT,
+                &halt_id,
+                &state_root,
+                &checkpoint_sha,
+                &signers,
+                2
+            )
+            .is_err()
+        );
+
+        // Outsider signer rejected/ignored -> threshold fails.
+        let outsider = key("act-cert-outsider");
+        let with_outsider = sign_with(&[("v1", &k1), ("mallory", &outsider)]);
+        assert!(
+            with_outsider
+                .verify(
+                    &ceremony,
+                    HEIGHT,
+                    &halt_id,
+                    &state_root,
+                    &checkpoint_sha,
+                    &signers,
+                    2
+                )
+                .is_err()
+        );
+
+        // Wrong state root / height / block id / ceremony id rejected.
+        assert!(
+            unpacked
+                .verify(
+                    &ceremony,
+                    HEIGHT,
+                    &halt_id,
+                    &[0x99; 32],
+                    &checkpoint_sha,
+                    &signers,
+                    2
+                )
+                .is_err()
+        );
+        assert!(
+            unpacked
+                .verify(
+                    &ceremony,
+                    HEIGHT + 1,
+                    &halt_id,
+                    &state_root,
+                    &checkpoint_sha,
+                    &signers,
+                    2
+                )
+                .is_err()
+        );
+        assert!(
+            unpacked
+                .verify(
+                    &[0x99; 32],
+                    HEIGHT,
+                    &halt_id,
+                    &state_root,
+                    &checkpoint_sha,
+                    &signers,
+                    2
+                )
+                .is_err()
+        );
+
+        // Trailing bytes rejected.
+        let mut trailing = packed.clone();
+        trailing.push(0);
+        assert!(MigrationActivationCertificate::from_wire_bytes(&trailing).is_err());
     }
 }

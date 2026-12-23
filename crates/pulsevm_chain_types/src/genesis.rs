@@ -12,6 +12,8 @@
 //!     omits `max_transaction_delay` / `deferred_trx_expiration_window` (both value-initialised to
 //!     0 in the `genesis_state` aggregate initialiser) leaves them 0.
 
+use std::collections::BTreeSet;
+
 use pulsevm_crypto::k1::K1PublicKey;
 use pulsevm_error::ChainError;
 use serde::Deserialize;
@@ -20,6 +22,8 @@ use crate::config::ChainConfigV0;
 
 /// The runtime default for `max_action_return_value_size` (config.hpp).
 const DEFAULT_MAX_ACTION_RETURN_VALUE_SIZE: u32 = 256;
+/// Upper bound on migration activation signers committed in genesis.
+const MAX_ACTIVATION_SIGNERS: usize = 1024;
 
 /// The subset of `genesis_state` the chain actually consumes at initialization.
 #[derive(Clone, Debug)]
@@ -57,6 +61,14 @@ pub struct GenesisState {
     /// id never lets a wrong state through the gate. Absent by default:
     /// derivation is bit-for-bit unchanged.
     pub chain_id_override: Option<[u8; 32]>,
+    /// Optional sealed-start validator activation signers (#113). When set
+    /// alongside `activation_threshold`, the successor stays sealed at H
+    /// (admitting no transactions and refusing H+1 blocks) until a threshold
+    /// COMMIT activation certificate is loaded and carried in H+1.
+    pub activation_signers: Option<Vec<K1PublicKey>>,
+    /// Minimum distinct signatures from `activation_signers` required to
+    /// unseal H+1 (#113).
+    pub activation_threshold: Option<u32>,
 }
 
 impl GenesisState {
@@ -102,6 +114,55 @@ impl GenesisState {
             .as_deref()
             .map(|value| decode_hex_32("chain_id", value))
             .transpose()?;
+        let activation_signers = match raw.activation_signers {
+            Some(values) => {
+                if migration_checkpoint_sha256.is_none() {
+                    return Err(ChainError::GenesisError(
+                        "activation_signers is only valid with migration_checkpoint_sha256".into(),
+                    ));
+                }
+                if values.is_empty() || values.len() > MAX_ACTIVATION_SIGNERS {
+                    return Err(ChainError::GenesisError(format!(
+                        "activation_signers count {} out of range [1, {MAX_ACTIVATION_SIGNERS}]",
+                        values.len()
+                    )));
+                }
+                let mut seen = BTreeSet::new();
+                let mut parsed = Vec::with_capacity(values.len());
+                for value in values {
+                    let key = K1PublicKey::from_string(&value).map_err(|e| {
+                        ChainError::GenesisError(format!("invalid activation signer key: {e:?}"))
+                    })?;
+                    if !seen.insert(key.compressed()) {
+                        return Err(ChainError::GenesisError(format!(
+                            "duplicate activation signer key {}",
+                            key
+                        )));
+                    }
+                    parsed.push(key);
+                }
+                Some(parsed)
+            }
+            None => None,
+        };
+        let activation_threshold = raw.activation_threshold;
+        match (&activation_signers, activation_threshold) {
+            (Some(signers), Some(threshold)) => {
+                if threshold == 0 || threshold as usize > signers.len() {
+                    return Err(ChainError::GenesisError(format!(
+                        "activation_threshold {threshold} out of range [1, {}]",
+                        signers.len()
+                    )));
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(ChainError::GenesisError(
+                    "activation_signers and activation_threshold must be configured together"
+                        .into(),
+                ));
+            }
+            (None, None) => {}
+        }
 
         Ok(GenesisState {
             initial_timestamp_micros,
@@ -112,6 +173,8 @@ impl GenesisState {
             migration_checkpoint_sha256,
             migration_schedule_sha256,
             chain_id_override,
+            activation_signers,
+            activation_threshold,
         })
     }
 
@@ -202,6 +265,19 @@ impl GenesisState {
             buf.push(0x02);
             buf.extend_from_slice(&pinned);
         }
+        // Sealed-start activation signers and threshold (#113): committed into
+        // the ceremony id so changing the gate signers or quorum changes the
+        // chain identity the cutover confirmation signs.
+        if let (Some(signers), Some(threshold)) =
+            (&self.activation_signers, self.activation_threshold)
+        {
+            buf.push(0x03);
+            buf.extend_from_slice(&threshold.to_le_bytes());
+            buf.extend_from_slice(&(signers.len() as u32).to_le_bytes());
+            for signer in signers {
+                buf.extend_from_slice(&signer.compressed());
+            }
+        }
 
         pulsevm_crypto::Digest::hash(&buf).0
     }
@@ -220,6 +296,10 @@ struct RawGenesis {
     /// pin names the chain early, the checkpoint still binds the state.
     #[serde(default)]
     chain_id: Option<String>,
+    #[serde(default)]
+    activation_signers: Option<Vec<String>>,
+    #[serde(default)]
+    activation_threshold: Option<u32>,
 }
 
 fn decode_hex_32(field: &str, value: &str) -> Result<[u8; 32], ChainError> {
@@ -722,5 +802,71 @@ mod tests {
         );
         // No override: unchanged from the plain derivation.
         assert_eq!(plain.compute_ceremony_chain_id(), plain.compute_chain_id());
+    }
+
+    #[test]
+    fn activation_signers_validate_bounds_and_commit_to_ceremony_chain_id() {
+        let mut base: serde_json::Value = serde_json::from_str(
+            r#"{
+            "initial_timestamp": "2023-01-01T00:00:00",
+            "initial_key": "PUB_K1_8fsJkG5ka4o1G1wBhySUavHuGqstcjtXMrquxiRWVcYw8ZvZLX",
+            "initial_configuration": {
+                "max_block_net_usage": 1048576, "target_block_net_usage_pct": 1000,
+                "max_transaction_net_usage": 524288, "base_per_transaction_net_usage": 12,
+                "net_usage_leeway": 500, "context_free_discount_net_usage_num": 20,
+                "context_free_discount_net_usage_den": 100, "max_block_cpu_usage": 3000000000,
+                "target_block_cpu_usage_pct": 2500, "max_transaction_cpu_usage": 1000000000,
+                "min_transaction_cpu_usage": 100000, "max_transaction_lifetime": 3600,
+                "deferred_trx_expiration_window": 600, "max_transaction_delay": 3888000,
+                "max_inline_action_size": 4096, "max_inline_action_depth": 6,
+                "max_authority_depth": 6, "max_action_return_value_size": 256
+            },
+            "migration_checkpoint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }"#,
+        )
+        .unwrap();
+        let without = GenesisState::from_json(&base.to_string()).unwrap();
+
+        let k1 = pulsevm_crypto::k1::K1PrivateKey::from_seed_string("act-1")
+            .unwrap()
+            .public_key()
+            .to_string();
+        let k2 = pulsevm_crypto::k1::K1PrivateKey::from_seed_string("act-2")
+            .unwrap()
+            .public_key()
+            .to_string();
+
+        // Missing threshold fails.
+        let mut missing_thresh = base.clone();
+        missing_thresh["activation_signers"] = serde_json::json!([k1]);
+        assert!(GenesisState::from_json(&missing_thresh.to_string()).is_err());
+
+        // Duplicate signer fails.
+        let mut dup = base.clone();
+        dup["activation_signers"] = serde_json::json!([k1, k1]);
+        dup["activation_threshold"] = serde_json::json!(1);
+        assert!(GenesisState::from_json(&dup.to_string()).is_err());
+
+        // Threshold 0 or > len fails.
+        let mut zero_t = base.clone();
+        zero_t["activation_signers"] = serde_json::json!([k1, k2]);
+        zero_t["activation_threshold"] = serde_json::json!(0);
+        assert!(GenesisState::from_json(&zero_t.to_string()).is_err());
+
+        let mut high_t = base.clone();
+        high_t["activation_signers"] = serde_json::json!([k1, k2]);
+        high_t["activation_threshold"] = serde_json::json!(3);
+        assert!(GenesisState::from_json(&high_t.to_string()).is_err());
+
+        // Valid configuration parses and commits to ceremony chain id.
+        base["activation_signers"] = serde_json::json!([k1, k2]);
+        base["activation_threshold"] = serde_json::json!(2);
+        let sealed = GenesisState::from_json(&base.to_string()).unwrap();
+        assert_eq!(sealed.activation_threshold, Some(2));
+        assert_eq!(sealed.activation_signers.as_ref().map(Vec::len), Some(2));
+        assert_ne!(
+            sealed.compute_ceremony_chain_id(),
+            without.compute_ceremony_chain_id()
+        );
     }
 }

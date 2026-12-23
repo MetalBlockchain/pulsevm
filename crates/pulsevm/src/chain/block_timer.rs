@@ -38,6 +38,10 @@ pub type HeadAgeProbe = Arc<dyn Fn() -> Option<Duration> + Send + Sync>;
 /// rather than risk never waking the builder.
 pub type NextBlockHeightProbe = Arc<dyn Fn() -> Option<u32> + Send + Sync>;
 
+/// Whether the node is currently sealed at H awaiting an activation COMMIT
+/// certificate (#113) and must not wake the block builder.
+pub type SealedStartProbe = Arc<dyn Fn() -> bool + Send + Sync>;
+
 #[derive(Clone)]
 pub struct BlockTimer {
     pub production_enabled: bool,
@@ -56,6 +60,8 @@ pub struct BlockTimer {
     /// The height the next build would produce, so the timer can skip waking
     /// the builder for transactions still backing off after a failed attempt.
     pub next_block_height: Option<NextBlockHeightProbe>,
+    /// Sealed-start gate probe: returns true while awaiting the COMMIT cert.
+    pub sealed_gate: Option<SealedStartProbe>,
 }
 
 impl BlockTimer {
@@ -70,7 +76,12 @@ impl BlockTimer {
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
             head_age: None,
             next_block_height: None,
+            sealed_gate: None,
         }
+    }
+
+    fn is_sealed(&self) -> bool {
+        self.sealed_gate.as_ref().is_some_and(|probe| probe())
     }
 
     /// Whether an empty build would pass the builder's interval check right
@@ -88,7 +99,7 @@ impl BlockTimer {
     /// only once the parent is old enough keeps the gap within one slot of
     /// the setting.
     async fn check_heartbeat(&self) {
-        if self.production_enabled && self.head_is_old_enough() == Some(true) {
+        if self.production_enabled && !self.is_sealed() && self.head_is_old_enough() == Some(true) {
             self.request_block_build().await;
         }
     }
@@ -135,7 +146,7 @@ impl BlockTimer {
             self.mempool.read().await.has_transactions()
         };
 
-        if has_transactions && self.has_retryable_transactions().await {
+        if has_transactions && !self.is_sealed() && self.has_retryable_transactions().await {
             self.request_transaction_build().await;
         }
     }

@@ -21,6 +21,7 @@ use std::{
     process::ExitCode,
 };
 
+use pulsevm_chain_types::MigrationActivationCertificate;
 use pulsevm_crypto::K1PrivateKey;
 use pulsevm_database::{
     HaltConfirmation,
@@ -56,6 +57,12 @@ fn usage() {
     eprintln!("  bytes the new network boots from), never typed by hand.");
     eprintln!("  --platform-chain-id (the MetalGo blockchain id wallets sign under) is bound");
     eprintln!("  into the confirmation digest; the restore gate fails closed without it.");
+    eprintln!(
+        "       xpr_halt_ceremony activate --genesis migration-genesis.json --height H --block-id HEX --state-root HEX --checkpoint HEX (--key-file PATH | --key WIF)... --out activation.json"
+    );
+    eprintln!(
+        "  Signs a sealed-start COMMIT activation certificate binding the ceremony genesis, H, H_ID, state_root@H, and checkpoint."
+    );
     eprintln!("       xpr_halt_ceremony chain-id --genesis migration-genesis.json");
     eprintln!("  Prints the genesis-derived successor chain id (the rehearsal platform id).");
 }
@@ -73,6 +80,9 @@ fn main() -> ExitCode {
     } else if command == "confirm" {
         let request = ConfirmRequest::parse(args);
         request.and_then(|request| confirm(&request))
+    } else if command == "activate" {
+        let request = ActivateRequest::parse(args);
+        request.and_then(|request| activate(&request))
     } else if command == "chain-id" {
         let mut genesis = None;
         while let Some(arg) = args.next() {
@@ -595,6 +605,147 @@ fn confirm(request: &ConfirmRequest) -> Result<String, String> {
         hex::encode(declaration_digest),
         confirmation.new_chain_id,
         confirmation.signatures.len()
+    ))
+}
+
+struct ActivateRequest {
+    genesis: String,
+    height: u32,
+    block_id: String,
+    state_root: String,
+    checkpoint: String,
+    keys: Vec<String>,
+    out: String,
+}
+
+impl ActivateRequest {
+    fn parse(mut args: env::ArgsOs) -> Result<Self, String> {
+        let mut genesis = None;
+        let mut height = None;
+        let mut block_id = None;
+        let mut state_root = None;
+        let mut checkpoint = None;
+        let mut keys = Vec::new();
+        let mut out = None;
+        while let Some(arg) = args.next() {
+            if arg == "--genesis" {
+                genesis = Some(take_value(&mut args, "--genesis")?);
+            } else if arg == "--height" {
+                height = Some(parse_height(&take_value(&mut args, "--height")?)?);
+            } else if arg == "--block-id" {
+                block_id = Some(take_value(&mut args, "--block-id")?);
+            } else if arg == "--state-root" {
+                state_root = Some(take_value(&mut args, "--state-root")?);
+            } else if arg == "--checkpoint" {
+                checkpoint = Some(take_value(&mut args, "--checkpoint")?);
+            } else if arg == "--key" {
+                eprintln!(
+                    "WARNING: --key puts a private key on the command line (visible in `ps` and shell history); use --key-file with an owner-only file"
+                );
+                keys.push(take_value(&mut args, "--key")?);
+            } else if arg == "--key-file" {
+                keys.push(read_key_file(&take_value(&mut args, "--key-file")?)?);
+            } else if arg == "--out" {
+                out = Some(take_value(&mut args, "--out")?);
+            } else {
+                return Err(format!("unknown activate flag {}", arg.to_string_lossy()));
+            }
+        }
+        Ok(Self {
+            genesis: genesis.ok_or_else(|| "activate needs --genesis".to_string())?,
+            height: height.ok_or_else(|| "activate needs --height".to_string())?,
+            block_id: block_id.ok_or_else(|| "activate needs --block-id".to_string())?,
+            state_root: state_root.ok_or_else(|| "activate needs --state-root".to_string())?,
+            checkpoint: checkpoint.ok_or_else(|| "activate needs --checkpoint".to_string())?,
+            keys,
+            out: out.ok_or_else(|| "activate needs --out".to_string())?,
+        })
+    }
+}
+
+fn activate(request: &ActivateRequest) -> Result<String, String> {
+    let bytes = fs::read(&request.genesis)
+        .map_err(|error| format!("read migration genesis {}: {error}", request.genesis))?;
+    let genesis = pulsevm_database::GenesisState::from_bytes(&bytes)
+        .map_err(|error| format!("parse migration genesis {}: {error}", request.genesis))?;
+    let Some(pinned) = genesis.migration_checkpoint_sha256 else {
+        return Err(format!(
+            "migration genesis {} carries no migration_checkpoint_sha256",
+            request.genesis
+        ));
+    };
+    let pinned_hex = hex::encode(pinned);
+    if !pinned_hex.eq_ignore_ascii_case(request.checkpoint.trim()) {
+        return Err(format!(
+            "--checkpoint {} is not the checkpoint the genesis pins ({pinned_hex})",
+            request.checkpoint
+        ));
+    }
+    let signers = genesis.activation_signers.as_ref().ok_or_else(|| {
+        format!(
+            "migration genesis {} carries no activation_signers",
+            request.genesis
+        )
+    })?;
+    let threshold = genesis.activation_threshold.ok_or_else(|| {
+        format!(
+            "migration genesis {} carries no activation_threshold",
+            request.genesis
+        )
+    })?;
+    let ceremony_id = genesis.compute_ceremony_chain_id();
+    let ceremony_hex = hex::encode(ceremony_id);
+    let (template, digest) = MigrationActivationCertificate::unsigned(
+        &ceremony_hex,
+        request.height,
+        request.block_id.trim(),
+        request.state_root.trim(),
+        request.checkpoint.trim(),
+    )
+    .map_err(|error| format!("activation certificate template: {error}"))?;
+
+    let mut signatures = Vec::new();
+    for (idx, signing) in signing_keys(&request.keys)?.into_iter().enumerate() {
+        let public = signing.public_key();
+        if !signers.contains(&public) {
+            return Err(format!(
+                "signing key {public} is not in genesis activation_signers"
+            ));
+        }
+        signatures.push(HaltSignature {
+            producer: format!("validator-{idx}"),
+            key: public.to_string(),
+            signature: signing.sign(&digest).to_string(),
+        });
+    }
+    let cert = MigrationActivationCertificate {
+        signatures,
+        ..template
+    };
+    let block_id_arr = pulsevm_crypto::parse_chain_id(request.block_id.trim())
+        .map_err(|e| format!("--block-id: {e}"))?;
+    let state_root_arr = pulsevm_crypto::parse_chain_id(request.state_root.trim())
+        .map_err(|e| format!("--state-root: {e}"))?;
+    let checkpoint_arr = pulsevm_crypto::parse_chain_id(request.checkpoint.trim())
+        .map_err(|e| format!("--checkpoint: {e}"))?;
+    cert.verify(
+        &ceremony_id,
+        request.height,
+        &block_id_arr,
+        &state_root_arr,
+        &checkpoint_arr,
+        signers,
+        threshold,
+    )
+    .map_err(|error| format!("activation certificate rejected: {error}"))?;
+
+    write_json(&request.out, &cert)?;
+    Ok(format!(
+        "activation {} height {} ceremony {} signers {}",
+        hex::encode(digest),
+        request.height,
+        ceremony_hex,
+        cert.signatures.len()
     ))
 }
 

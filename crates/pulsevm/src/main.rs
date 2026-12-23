@@ -1158,6 +1158,8 @@ impl Vm for VirtualMachine {
         block_timer.next_block_height = Some(Arc::new(move || {
             height_probe.try_read().ok().map(|c| c.next_block_height())
         }));
+        let sealed_gate = controller.sealed_start_gate_handle();
+        block_timer.sealed_gate = Some(Arc::new(move || sealed_gate.is_sealed()));
         block_timer.start(server_addr.clone()).await;
 
         let last_accepted_block_id = controller.last_accepted_block().id().map_err(|e| {

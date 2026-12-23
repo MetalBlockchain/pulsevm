@@ -266,6 +266,9 @@ fn main() -> ExitCode {
                         return ExitCode::from(1);
                     }
                 };
+                if let Some(state_root) = database.arena_state_root() {
+                    println!("state root: {}", hex::encode(state_root));
+                }
                 if let Err(error) = fs::write(&checkpoint_path, &checkpoint) {
                     eprintln!(
                         "cannot write migration checkpoint {}: {error}",

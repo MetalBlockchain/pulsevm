@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 
+use pulsevm_chain_types::MigrationActivationCertificate;
 use pulsevm_crypto::{
     Digest,
     FixedBytes,
@@ -40,6 +41,9 @@ use crate::{
 pub const PROTOCOL_FEATURE_ACTIVATION_EXTENSION_ID: u16 = 0;
 /// Leap's WTMSIG producer-authority schedule-change extension.
 pub const PRODUCER_SCHEDULE_CHANGE_EXTENSION_ID: u16 = 1;
+/// PulseVM's sealed-start activation certificate extension (#113), carried by
+/// the first successor block `H+1` when genesis specifies `activation_signers`.
+pub const MIGRATION_ACTIVATION_CERT_EXTENSION_ID: u16 = 2;
 
 /// Number of 500 ms slots a block may be ahead of a validator's local clock.
 /// Twenty slots (ten seconds) leaves room for normal clock and network jitter
@@ -137,7 +141,9 @@ impl BlockHeader {
     pub fn protocol_feature_activations(&self) -> Result<Vec<Digest>, ChainError> {
         let mut decoded = None;
         for (id, payload) in &self.header_extensions {
-            if *id == PRODUCER_SCHEDULE_CHANGE_EXTENSION_ID {
+            if *id == PRODUCER_SCHEDULE_CHANGE_EXTENSION_ID
+                || *id == MIGRATION_ACTIVATION_CERT_EXTENSION_ID
+            {
                 continue;
             }
             if *id != PROTOCOL_FEATURE_ACTIVATION_EXTENSION_ID {
@@ -176,20 +182,57 @@ impl BlockHeader {
     }
 
     /// Pack the protocol-feature activation extension from an ordered digest
-    /// list. The caller is responsible for ensuring the list is non-empty.
+    /// list while preserving any other recognized extensions (such as the
+    /// sealed-start activation certificate).
     pub fn set_protocol_feature_activations(
         &mut self,
         features: &[Digest],
     ) -> Result<(), ChainError> {
+        self.header_extensions
+            .retain(|(id, _)| *id != PROTOCOL_FEATURE_ACTIVATION_EXTENSION_ID);
         if features.is_empty() {
-            self.header_extensions.clear();
             return Ok(());
         }
         let payload = features
             .to_vec()
             .pack()
             .map_err(|error| ChainError::SerializationError(error.to_string()))?;
-        self.header_extensions = vec![(PROTOCOL_FEATURE_ACTIVATION_EXTENSION_ID, payload)];
+        self.header_extensions
+            .push((PROTOCOL_FEATURE_ACTIVATION_EXTENSION_ID, payload));
+        self.header_extensions.sort_by_key(|(id, _)| *id);
+        Ok(())
+    }
+
+    /// Decode the optional sealed-start activation certificate header extension.
+    pub fn activation_certificate(
+        &self,
+    ) -> Result<Option<MigrationActivationCertificate>, ChainError> {
+        let mut decoded = None;
+        for (id, payload) in &self.header_extensions {
+            if *id != MIGRATION_ACTIVATION_CERT_EXTENSION_ID {
+                continue;
+            }
+            if decoded.is_some() {
+                return Err(ChainError::BlockError(
+                    "duplicate migration activation certificate extension".into(),
+                ));
+            }
+            decoded = Some(MigrationActivationCertificate::from_wire_bytes(payload)?);
+        }
+        Ok(decoded)
+    }
+
+    /// Attach the sealed-start activation certificate to the header extensions.
+    pub fn set_activation_certificate(
+        &mut self,
+        cert: &MigrationActivationCertificate,
+    ) -> Result<(), ChainError> {
+        let payload = cert.to_wire_bytes()?;
+        self.header_extensions
+            .retain(|(id, _)| *id != MIGRATION_ACTIVATION_CERT_EXTENSION_ID);
+        self.header_extensions
+            .push((MIGRATION_ACTIVATION_CERT_EXTENSION_ID, payload));
+        self.header_extensions.sort_by_key(|(id, _)| *id);
         Ok(())
     }
 
@@ -274,6 +317,7 @@ impl BlockHeader {
             )?;
         }
         self.protocol_feature_activations()?;
+        self.activation_certificate()?;
         Ok(())
     }
 }

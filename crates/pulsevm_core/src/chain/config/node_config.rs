@@ -86,6 +86,12 @@ pub struct NodeConfig {
     /// Required for a migration restore.
     #[serde(default)]
     pub migration_local_checkpoint_sha256: Option<String>,
+    /// Path to the sealed-start COMMIT activation certificate JSON (#113).
+    /// Required before producing H+1 or admitting transactions when the
+    /// migration genesis defines `activation_signers` and
+    /// `activation_threshold`.
+    #[serde(default)]
+    pub migration_activation_certificate: Option<String>,
     // Wall-clock ceiling on how long a single transaction may spend executing
     // before it is abandoned, in milliseconds. This is a SUBJECTIVE, node-local
     // guard (it depends on this machine's speed, not the transaction's result), so

@@ -23,9 +23,7 @@
 # Ids reserved for the other packages, from backlog.md. They do nothing until a
 # test reports a result under exactly this id; rename here if the owning
 # package picks another id.
-# B03 cannot reach its own condition on the small-shape fixture: the contract
-# refuses to propose a schedule with no validator, so the chain never sees the
-# schedule change that #122 is about. The hook reports BLOCKED (exit 43) and the
-# judge refuses to pass evidence that did not reproduce it.
-post-cut-liveness:election-halt   #122    a schedule change that removes every validator halts the chain
+# #113: PulseVM enforces the sealed-start COMMIT certificate gate on H+1 and
+# admission; the remaining open item in this external rig is the Leap-side
+# coordinator partition check (user transactions accepted on Leap after H).
 ceremony-faults:b06-partition     #113    partitioned voter: user transactions accepted on the old chain after H

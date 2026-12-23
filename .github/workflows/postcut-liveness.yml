@@ -232,15 +232,9 @@ jobs:
           find /tmp -maxdepth 4 -path '*node[1-5]/logs/*.log' -exec cat {} + >> "$RUNNER_TEMP/wrong-key.log" 2>/dev/null || true
           python3 scripts/ci/lib/post_cut_judge.py wrong-key-log "$RUNNER_TEMP/wrong-key.log" "${PULSEVM_PRODUCER_NAME:-eosio}"
 
-      # Wait for the hook to observe the next actual schedule-version change
-      # after unregprod; the cadence can exceed three minutes at CI block
-      # rates. A reproduced halt makes the hook exit 42 and the rehearsal fail;
-      # the recorded evidence is re-judged through known-failing.txt
-      # (post-cut-liveness:election-halt, #122). Exit 43 means the fixture could
-      # not reach the #122 condition at all (the contract refuses to propose a
-      # schedule with no validator), which is recorded as the known-open bug
-      # rather than a pass — UNLESS the chain actually halted without reaching
-      # #122, which must fail the job directly.
+      # Wait for the hook to elect a 21-member DPoS committee excluding the
+      # successor validator (`eosio`) and verify the chain keeps producing
+      # after schedule promotion (#122). A regression or halt fails directly.
       - name: Election removing every validator
         if: ${{ matrix.case == 'election-halt' }}
         env:
@@ -250,19 +244,12 @@ jobs:
           XPR_CORE_DIR: ${{ github.workspace }}/antelope-leap
         run: |
           set -o pipefail
-          ./docker/handover/run-handover.sh start 2>&1 | tee "$RUNNER_TEMP/handover.log" || true
+          ./docker/handover/run-handover.sh start 2>&1 | tee "$RUNNER_TEMP/handover.log"
+          grep -q '^handover: PASS' "$RUNNER_TEMP/handover.log"
           election="$HANDOVER_WORK_DIR/hooks/post-live--20-liveness.sh.election.json"
-          if [ -f "$election" ]; then
-            python3 scripts/ci/lib/post_cut_judge.py election-not-halted-unreached "$election"
-            # B03 is a hard gate: schedule_versions must show a real election
-            # (max > min), so a schedule stuck at [0, 0] fails here.
-            bash scripts/ci/known-failing.sh run post-cut-liveness:election-halt -- \
-              python3 scripts/ci/lib/post_cut_judge.py election "$election"
-          else
-            echo "::error::no election evidence at $election (hook blocked or the rehearsal failed earlier); see handover.log"
-            grep -n 'BLOCKED' "$HANDOVER_WORK_DIR/hooks/"*.log || true
-            exit 1
-          fi
+          test -f "$election"
+          python3 scripts/ci/lib/post_cut_judge.py election-not-halted-unreached "$election"
+          python3 scripts/ci/lib/post_cut_judge.py election "$election"
 
       - name: Collect logs
         if: always()

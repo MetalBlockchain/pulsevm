@@ -2373,7 +2373,9 @@ cmd_checkpoint() {
         "$export_dir/arena" \
         "$export_dir/migration.snapshot" ${sidecar_arg[@]+"${sidecar_arg[@]}"} \
         --leap-snapshot "$(cat "$WORK_DIR/snapshot")" --schedule-sha256 "$SCHEDULE_SHA256" ${import_sidecar_args[@]+"${import_sidecar_args[@]}"} \
-        $DEFERRED_FLAG) || fail "checkpoint import failed"
+        $DEFERRED_FLAG) >"$WORK_DIR/import.log" 2>&1 || { cat "$WORK_DIR/import.log" >&2; fail "checkpoint import failed"; }
+    cat "$WORK_DIR/import.log"
+    sed -n 's/^state root: //p' "$WORK_DIR/import.log" >"$WORK_DIR/state-root.sha256"
     # Determinism on a REAL export: every BP converts its own export and the
     # fleet has to land on one checkpoint hash. Convert the same export a
     # second time in a separate process with a different working directory,
@@ -2448,8 +2450,26 @@ cmd_checkpoint() {
             fail "PULSEVM_SIGNING_CHAIN_ID must be 64 hexadecimal characters"
         fi
         source "$REPO_ROOT/scripts/lib/migration-genesis.sh"
+        # Exercise the sealed-start COMMIT activation certificate (#113) in
+        # live handovers unless explicitly disabled (`PULSEVM_SEALED_START=0`).
+        if [[ "${PULSEVM_SEALED_START:-1}" == "1" ]]; then
+            local act_pub
+            act_pub="$("$PROBE_BIN" pubkey "$halt_key")" || fail "could not derive activation signer pubkey"
+            export PULSEVM_ACTIVATION_SIGNERS="$act_pub"
+            export PULSEVM_ACTIVATION_THRESHOLD="1"
+        fi
         build_migration_genesis "$GENESIS_BASE" "$WORK_DIR/migration.genesis.json" \
             "$CHECKPOINT_SHA256" "$SCHEDULE_SHA256" "$GENESIS_KEY" || fail "migration genesis build failed"
+        if [[ "${PULSEVM_SEALED_START:-1}" == "1" ]]; then
+            local state_root act_out
+            state_root="$(tr -d '[:space:]' <"$WORK_DIR/state-root.sha256")"
+            [[ "$state_root" =~ ^[0-9a-f]{64}$ ]] || fail "missing checkpoint state root for activation certificate"
+            ceremony_key_args "$halt_key"
+            act_out="$("$CEREMONY_BIN" activate --genesis "$WORK_DIR/migration.genesis.json" --height "$H" --block-id "$H_ID" --state-root "$state_root" --checkpoint "$CHECKPOINT_SHA256" "${CEREMONY_KEY_ARGS[@]}" --out "$WORK_DIR/activation-certificate.json")" \
+                || fail "activation certificate signing failed"
+            echo "handover: $act_out"
+            export PULSEVM_ACTIVATION_CERTIFICATE="$WORK_DIR/activation-certificate.json"
+        fi
         if [[ -n "$signing_chain_id" ]]; then
             echo "handover: migration signing chain id pinned to $signing_chain_id"
         fi

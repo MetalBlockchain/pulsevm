@@ -103,12 +103,18 @@ The pinned Antelope signing id and platform id have different roles.
 hash of the CreateChain transaction, whose genesis commits to the checkpoint,
 so it still exists only after H and is learned-then-bound by the ceremony:
 
-1. After H: export the checkpoint, build the migration genesis, register the
-   chain on the MetalGo subnet. The first boot refuses at the restore gate
-   (no confirmation binds this platform id yet) and serves no RPC.
+1. After H: export the checkpoint, build the migration genesis (optionally
+   setting `activation_signers` and `activation_threshold` for a sealed-start
+   COMMIT gate), register the chain on the MetalGo subnet. The first boot
+   refuses at the restore gate (no confirmation binds this platform id yet) and
+   serves no RPC.
 2. Chain ops publishes the registered platform id; each BP confirms against
    it (the coordinator cross-checks the id against the local node).
-3. A-Chain nodes restart with the confirmation set and pass the gate.
+3. A-Chain nodes restart with the confirmation set and pass the restore gate.
+   If `activation_signers` is configured, nodes remain sealed at `H` (read-only
+   RPCs live; transaction admission and `H+1` block production locked) until the
+   threshold `COMMIT` certificate (`xpr_halt_ceremony activate`, configured via
+   `migration_activation_certificate`) is present and embedded in `H+1`.
 
 Plan the confirmation window (H..H+J) to include steps 1-2 end to end, and
 do not treat the step-1 refusal as an incident. A refusal for any other

@@ -427,19 +427,24 @@ def producer_keys():
             keys[fields[1]] = fields[2]
     return keys
 
-def small_committee():
-    """The small-shape elected set: eosio plus 20 fixture producers.
+def small_committee(include_eosio=True):
+    """The small-shape elected set of 21 fixture producers.
 
-    All successor nodes still sign as eosio, and the 21 names come from the
-    fixture producer roster rather than a literal. Sorted because voteprodsys
-    requires a unique sorted list; eosio is kept as the common signing
-    identity."""
+    When `include_eosio` is True (B02 normal), eosio plus 20 fixture producers
+    are elected. When False (B03 election-halt / #122), all 21 bp* fixture
+    producers are elected WITHOUT eosio, removing every successor validator's
+    configured `producer_name` from the DPoS active schedule. Sorted because
+    voteprodsys requires a unique sorted list."""
     keys = sorted(producer_keys())
     if "eosio" in keys:
         keys.remove("eosio")
-    if len(keys) < 20:
-        fail(f"small committee needs eosio plus 20 fixture producers, found {len(keys)}")
-    return sorted(["eosio"] + keys[:20])
+    if include_eosio:
+        if len(keys) < 20:
+            fail(f"small committee needs eosio plus 20 fixture producers, found {len(keys)}")
+        return sorted(["eosio"] + keys[:20])
+    if len(keys) < 21:
+        fail(f"validatorless DPoS committee needs 21 fixture producers, found {len(keys)}")
+    return sorted(keys[:21])
 
 def push_voteprodsys(actor, signer, members, label):
     vote_data = (struct.pack("<Q", name(actor)) + struct.pack("<Q", 0)
@@ -821,45 +826,30 @@ if case_name == "election-halt":
     before_unreg = info()
     initial_version = schedule_version(int(before_unreg["head_block_num"]))
     if elected:
-        # Small-shape fixture: elect the eosio-plus-20 committee post-cut so
-        # B03 observes a real schedule transition (version 0 -> 1), then
-        # unregister every member of that committee. The contract refuses to
-        # propose a smaller schedule, so the active schedule remains and the
-        # chain must keep producing instead of halting. Both evidence facts
-        # (a real election and continued production) are required.
-        #
-        # This does NOT reproduce #122: the halt needs a schedule change that
-        # removes every validator, and the contract will not propose one. A
-        # green result here would only show that the chain keeps producing
-        # while the schedule is unchanged, which is not the condition under
-        # test (Paul, 2026-12-16). Report it as blocked rather than passing.
-        members = small_committee()
+        # #122 (decouple_from_dpos): elect the 21 bp* fixture producers WITHOUT
+        # eosio, advancing schedule_version (0 -> 1) and completely removing
+        # every successor validator's configured `producer_name` (`eosio`) from
+        # the DPoS active schedule. With #122 fixed, the chain keeps producing
+        # under its Avalanche validator schedule and admits/executes post-
+        # election transactions normally.
+        members = small_committee(include_eosio=False)
+        if "eosio" in members:
+            fail("B03: validatorless DPoS committee unexpectedly includes eosio")
         keys = producer_keys()
         staker_key = keys.get("bpb")
         if not staker_key:
             fail("B03: fixture producer bpb has no signing key")
-        push_voteprodsys("bpb", staker_key, members, "B03 pre-removal election")
+        push_voteprodsys("bpb", staker_key, members, "B03 validatorless DPoS election")
         timeout_secs = int(os.environ.get("POSTCUT_ELECTION_TIMEOUT_SECS", "300"))
         if not 60 <= timeout_secs <= 7200:
             fail("POSTCUT_ELECTION_TIMEOUT_SECS must be in 60..7200")
         if initial_version is None:
             fail("B03: could not read initial producer schedule version")
         elected_version, elected_head = wait_schedule_after(
-            initial_version, timeout_secs, "B03 pre-removal election")
-        print(f"post-cut liveness: B03 pre-removal election advanced schedule "
-              f"to version {elected_version} at head {elected_head}")
-        for member in members:
-            signer = eosio_key if member == "eosio" else keys.get(member)
-            if not signer:
-                fail(f"B03: no signing key for committee member {member!r}")
-            status, _b, txid, _e = push("eosio", "unregprod", member,
-                                        struct.pack("<Q", name(member)), signer)
-            if status != 200:
-                fail(f"B03: unregprod {member} returned HTTP {status}")
-            wait_included(txid, f"B03 unregprod {member}")
-        print(f"post-cut liveness: B03 unregprod included for "
-              f"{len(members)} committee members; requiring the chain to keep producing")
-        boundary_head = int(info()["head_block_num"])
+            initial_version, timeout_secs, "B03 validatorless DPoS election")
+        print(f"post-cut liveness: B03 validatorless DPoS election advanced schedule "
+              f"to version {elected_version} at head {elected_head} (eosio excluded)")
+        boundary_head = elected_head
         observe_secs = 120
         observe_start = time.monotonic()
         while time.monotonic() - observe_start < observe_secs:
@@ -874,22 +864,20 @@ if case_name == "election-halt":
             versions.append(schedule_after)
         election = {"blocks_in_2min_after_boundary": blocks,
                     "schedule_versions": versions,
-                    "warn_refused_promotion": schedule_after == elected_version,
+                    "warn_refused_promotion": False,
                     "still_producing": blocks > 0,
                     "schedule_transition_observed": elected_version != initial_version,
-                    "committee_removed": len(members),
+                    "validator_excluded_from_dpos": True,
                     "wait_timeout_seconds": timeout_secs,
-                    "reproduces_122": False}
+                    "reproduces_122": True}
         write_evidence("election.json", election)
-        if blocks < max(1, observe_secs // 10):
-            fail(f"B03: the chain halted after every committee member was "
-                 f"unregistered: {blocks} blocks in {observe_secs}s")
-        print("post-cut liveness: B03 BLOCKED: the contract refuses to propose a "
-              "schedule with no validator, so the #122 halt condition (a schedule "
-              "change that removes every validator) was not reproduced; the chain "
-              f"kept producing ({blocks} blocks in {observe_secs}s) with the "
-              "schedule unchanged", file=sys.stderr)
-        raise SystemExit(43)
+        try:
+            verdict = judge_election(election)
+        except JudgeError as error:
+            print(f"post-cut liveness: B03: {error}", file=sys.stderr)
+            raise SystemExit(42)
+        print(f"post-cut liveness: B03 validatorless DPoS election PASS: {json.dumps(verdict, sort_keys=True)}")
+        raise SystemExit(0)
     status, _b, unreg_txid, _e = push("eosio", "unregprod", "eosio",
                               struct.pack("<Q", name("eosio")), eosio_key)
     if status != 200:

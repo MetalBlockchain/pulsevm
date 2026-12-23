@@ -107,6 +107,8 @@ use crate::{
     config::NodeConfig,
     transaction::Action,
 };
+use pulsevm_chain_types::MigrationActivationCertificate;
+use pulsevm_crypto::k1::K1PublicKey;
 
 use pulsevm_constants::{
     BLOCK_CPU_USAGE_AVERAGE_WINDOW_MS,
@@ -733,15 +735,34 @@ pub struct Controller {
     db_path: Option<String>,
 
     // Active block producers and their signing keys. A block validates only if
-    // signed by the key its producer holds here. Seeded from genesis, changed by
-    // a block whose header carries `new_producers`, and reconstructed from the
-    // block log on restart — it is never read from an out-of-band source.
+    // signed by the key its producer holds here on non-migration chains, or by
+    // `validator_schedule` when `validator_signing_decoupled` is true (imported
+    // chains running on Avalanche consensus where DPoS elections no longer
+    // control block signing). Seeded from genesis, changed by a block whose
+    // header carries `new_producers`, and reconstructed from the block log on
+    // restart — it is never read from an out-of-band source.
     active_schedule: ProducerSchedule,
 
     // A schedule carried by `new_producers` is pending until a later header's
     // `schedule_version` promotes it. Keeping it separate prevents the proposal
     // and pending phases from changing block authorization prematurely.
     pending_schedule: Option<ProducerSchedule>,
+
+    /// Fixed Avalanche/MetalGo validator block-signing schedule for imported
+    /// migration chains (#122). When `validator_signing_decoupled` is true,
+    /// block production and verification authenticate signatures against this
+    /// schedule while `active_schedule` / `pending_schedule` continue tracking
+    /// in-VM DPoS elections (`eosio.prods`, rewards, `get_producer_schedule`).
+    validator_schedule: ProducerSchedule,
+
+    /// Whether block signing/verification is decoupled from in-VM DPoS
+    /// elections (`set_proposed_producers`). Enabled on imported migration
+    /// chains that run on Avalanche consensus (not Antelope historical replay).
+    validator_signing_decoupled: bool,
+
+    /// Sealed-start activation gate (#113) when the migration genesis commits
+    /// `activation_signers` and `activation_threshold`.
+    migration_activation_gate: Option<MigrationActivationGate>,
 
     // Antelope header-signing state at `last_accepted_block_id`. Canonical XPR
     // signatures commit to this state in addition to the packed header.
@@ -775,6 +796,101 @@ pub struct Controller {
     subjective_billing: SharedSubjectiveBilling,
 }
 
+/// Sealed-start activation gate state derived from the migration genesis and
+/// checkpoint at H (#113).
+#[derive(Clone, Debug)]
+struct MigrationActivationGate {
+    ceremony_chain_id: [u8; 32],
+    halt_height: u32,
+    halt_block_id: [u8; 32],
+    checkpoint_sha256: [u8; 32],
+    checkpoint_state_root: [u8; 32],
+    signers: Vec<K1PublicKey>,
+    threshold: u32,
+    certificate_path: Option<String>,
+}
+
+impl MigrationActivationGate {
+    fn verify_certificate(&self, cert: &MigrationActivationCertificate) -> Result<(), ChainError> {
+        cert.verify(
+            &self.ceremony_chain_id,
+            self.halt_height,
+            &self.halt_block_id,
+            &self.checkpoint_state_root,
+            &self.checkpoint_sha256,
+            &self.signers,
+            self.threshold,
+        )
+    }
+
+    fn load_configured_certificate(&self) -> Result<MigrationActivationCertificate, ChainError> {
+        let path = self.certificate_path.as_deref().ok_or_else(|| {
+            ChainError::BlockError(
+                "migration chain is sealed awaiting activation COMMIT certificate (migration_activation_certificate is not configured)"
+                    .into(),
+            )
+        })?;
+        let meta = fs::metadata(path).map_err(|error| {
+            ChainError::BlockError(format!(
+                "migration chain is sealed awaiting activation COMMIT certificate at {path}: {error}"
+            ))
+        })?;
+        if meta.len() > pulsevm_chain_types::MAX_ACTIVATION_CERT_BYTES as u64 {
+            return Err(ChainError::BlockError(format!(
+                "migration activation certificate {path} is {} bytes, over {} byte limit",
+                meta.len(),
+                pulsevm_chain_types::MAX_ACTIVATION_CERT_BYTES
+            )));
+        }
+        let bytes = fs::read(path).map_err(|error| {
+            ChainError::BlockError(format!(
+                "cannot read migration activation certificate {path}: {error}"
+            ))
+        })?;
+        let cert: MigrationActivationCertificate =
+            serde_json::from_slice(&bytes).map_err(|error| {
+                ChainError::BlockError(format!(
+                    "invalid migration activation certificate JSON at {path}: {error}"
+                ))
+            })?;
+        self.verify_certificate(&cert)?;
+        Ok(cert)
+    }
+}
+
+/// Shared handle allowing `MempoolAdmissionState` and `BlockTimer` to check
+/// whether the chain is still sealed at H awaiting an activation COMMIT
+/// certificate (#113) without taking the controller write lock.
+#[derive(Clone, Default)]
+pub struct SealedStartGateHandle {
+    gate: Option<MigrationActivationGate>,
+    db: Database,
+}
+
+impl SealedStartGateHandle {
+    /// Returns `Ok(())` when transaction admission and block building may
+    /// proceed, or `Err(ChainError::TransactionError(...))` while sealed at H.
+    pub fn ensure_unsealed_for_admission(&self) -> Result<(), ChainError> {
+        let Some(gate) = &self.gate else {
+            return Ok(());
+        };
+        if self.db.revision() > i64::from(gate.halt_height) {
+            return Ok(());
+        }
+        if gate.load_configured_certificate().is_ok() {
+            return Ok(());
+        }
+        Err(ChainError::TransactionError(format!(
+            "migration chain is sealed at height {} awaiting activation COMMIT certificate",
+            gate.halt_height
+        )))
+    }
+
+    pub fn is_sealed(&self) -> bool {
+        self.ensure_unsealed_for_admission().is_err()
+    }
+}
+
 /// Read-only state required for mempool admission. See
 /// `docs/mempool-admission.md` §2–4 for its shared-live-state semantics.
 /// The database handle is
@@ -791,6 +907,9 @@ pub struct MempoolAdmissionState {
     /// The controller's own ledger, so admission applies the same node-local
     /// bill execution subtracts from the payer.
     subjective_billing: SharedSubjectiveBilling,
+    /// Sealed-start activation gate (#113): refuses transaction admission while
+    /// the chain sits at H without a valid COMMIT certificate.
+    sealed_gate: SealedStartGateHandle,
 }
 
 impl MempoolAdmissionState {
@@ -808,6 +927,7 @@ impl MempoolAdmissionState {
         pending_block_timestamp: &BlockTimestamp,
         pending_payer_usage: Option<crate::chain::mempool::PendingPayerUsage>,
     ) -> Result<(), ChainError> {
+        self.sealed_gate.ensure_unsealed_for_admission()?;
         let signed_transaction = packed_transaction.get_signed_transaction();
         let transaction = signed_transaction.transaction();
 
@@ -1571,6 +1691,9 @@ impl Controller {
             db_path: None,
             active_schedule: ProducerSchedule::default(),
             pending_schedule: None,
+            validator_schedule: ProducerSchedule::default(),
+            validator_signing_decoupled: false,
+            migration_activation_gate: None,
             header_signing_state: HeaderSigningState::default(),
             block_active_schedule: ProducerSchedule::default(),
             block_pending_schedule: None,
@@ -1931,6 +2054,12 @@ impl Controller {
             .node_config
             .as_ref()
             .and_then(|config| config.migration_manifest.as_ref());
+        self.validator_signing_decoupled = rust_genesis.migration_checkpoint_sha256.is_some()
+            && !self
+                .node_config
+                .as_ref()
+                .is_some_and(|config| config.antelope_block_signatures);
+        self.migration_activation_gate = None;
         let mut migration_source_block = None;
         let migration_roster: Option<Vec<pulsevm_database::HaltRosterEntry>>;
         if let (Some(checkpoint), Some(manifest_path)) = (migration_checkpoint, migration_manifest)
@@ -2394,13 +2523,14 @@ impl Controller {
         // initial key. On restart this is the base the block log is replayed onto
         // during the single-pass accepted-log reconstruction below.
         let initial_key = PublicKey::new(rust_genesis.initial_key);
-        self.active_schedule = ProducerSchedule {
+        self.validator_schedule = ProducerSchedule {
             version: 0,
             producers: vec![ProducerKey {
                 producer_name: self.node_config.as_ref().unwrap().producer_name,
                 block_signing_key: initial_key,
             }],
         };
+        self.active_schedule = self.validator_schedule.clone();
         self.block_log = Some(
             StateHistoryLog::open_with_magic(&db_path, "block_log", 0).map_err(|e| {
                 ChainError::InternalError(format!("failed to open block log: {}", e))
@@ -2826,6 +2956,66 @@ impl Controller {
         self.record_activation_lost_to_a_kill()?;
         self.validate_persisted_protocol_state(self.last_accepted_block.block_num(), false)?;
         self.ensure_protocol_version_supported(self.last_accepted_block.block_num())?;
+        if let (Some(signers), Some(threshold)) = (
+            rust_genesis.activation_signers.clone(),
+            rust_genesis.activation_threshold,
+        ) {
+            let checkpoint_sha256 = rust_genesis.migration_checkpoint_sha256.ok_or_else(|| {
+                ChainError::GenesisError(
+                    "activation_signers requires migration_checkpoint_sha256".into(),
+                )
+            })?;
+            let halt_block = self
+                .get_block_by_height(
+                    u32::try_from(self.db.revision())
+                        .unwrap_or_else(|_| self.last_accepted_block.block_num()),
+                )?
+                .unwrap_or_else(|| self.last_accepted_block.clone());
+            // Derive H and H_ID from block_log's earliest block (the migration
+            // anchor H) when already past H, or from `last_accepted_block` at H.
+            let anchor_block = match self.block_log.as_ref().and_then(|log| log.range()) {
+                Some((start, _)) if start < self.last_accepted_block.block_num() => self
+                    .get_block_by_height(start)?
+                    .unwrap_or_else(|| self.last_accepted_block.clone()),
+                _ => halt_block,
+            };
+            let halt_height = anchor_block.block_num();
+            let halt_block_id = anchor_block.id()?.0.0;
+            let checkpoint_state_root = if self.db.revision() == i64::from(halt_height) {
+                self.db.arena_state_root().ok_or_else(|| {
+                    ChainError::GenesisError(
+                        "migration sealed start requires checkpoint arena state root".into(),
+                    )
+                })?
+            } else {
+                [0u8; 32]
+            };
+            let certificate_path = self
+                .node_config
+                .as_ref()
+                .and_then(|c| c.migration_activation_certificate.clone());
+            let gate = MigrationActivationGate {
+                ceremony_chain_id: rust_genesis.compute_ceremony_chain_id(),
+                halt_height,
+                halt_block_id,
+                checkpoint_sha256,
+                checkpoint_state_root,
+                signers,
+                threshold,
+                certificate_path,
+            };
+            if self.db.revision() == i64::from(halt_height) {
+                match gate.load_configured_certificate() {
+                    Ok(_) => info!(
+                        "migration activation COMMIT certificate verified for cutover height {halt_height}"
+                    ),
+                    Err(error) => warn!(
+                        "migration node starting sealed at height {halt_height} awaiting activation COMMIT certificate: {error}"
+                    ),
+                }
+            }
+            self.migration_activation_gate = Some(gate);
+        }
         self.check_configured_producer_key_at_startup();
         self.prewarm_startup_contracts(system_account);
         let ram_usage_monitor_max_series = self
@@ -2861,18 +3051,23 @@ impl Controller {
         let producer = node_config.producer_name;
         let producer_key = node_config.producer_key.as_ref()?;
         let configured_pub = producer_key.get_public_key();
-        match self.active_schedule.block_signing_key(&producer) {
+        let signing_schedule = if self.validator_signing_decoupled {
+            &self.validator_schedule
+        } else {
+            &self.active_schedule
+        };
+        match signing_schedule.block_signing_key(&producer) {
             Some(scheduled) if *scheduled == configured_pub => {}
             Some(scheduled) => {
                 return Some(format!(
                     "configured producer_key ({configured_pub}) for producer {producer} does not match active schedule key ({scheduled}) in schedule version {}; this node will refuse to produce blocks",
-                    self.active_schedule.version
+                    signing_schedule.version
                 ));
             }
             None => {
                 return Some(format!(
                     "configured producer {producer} is not present in active schedule version {}; this node will refuse to produce blocks",
-                    self.active_schedule.version
+                    signing_schedule.version
                 ));
             }
         }
@@ -3157,6 +3352,22 @@ impl Controller {
             }
             _ => parent_schedule_state.active.clone(),
         };
+        // On imported migration chains running on Avalanche consensus (#122),
+        // DPoS contract elections (`eosio.system`) continue updating `block_schedule`
+        // (`eosio.prods`, rewards, `get_producer_schedule`), while block signing
+        // uses the Avalanche validator schedule (`validator_schedule`).
+        let signing_schedule = if self.validator_signing_decoupled {
+            &self.validator_schedule
+        } else {
+            &block_schedule
+        };
+        let activation_certificate = if let Some(gate) = &self.migration_activation_gate
+            && block_height == gate.halt_height + 1
+        {
+            Some(gate.load_configured_certificate()?)
+        } else {
+            None
+        };
 
         // Refuse to produce a block this node isn't authorized to sign: if our
         // key isn't that schedule's key for our producer, the block would fail
@@ -3174,7 +3385,7 @@ impl Controller {
                     "block production is enabled but producer_key is not configured".into(),
                 )
             })?;
-            match block_schedule.block_signing_key(&producer) {
+            match signing_schedule.block_signing_key(&producer) {
                 Some(scheduled) if *scheduled == producer_key.get_public_key() => {}
                 _ => {
                     return Err(ChainError::BlockError(format!(
@@ -3182,6 +3393,16 @@ impl Controller {
                         producer
                     )));
                 }
+            }
+            if self.validator_signing_decoupled
+                && block_schedule.version != parent_schedule_state.active.version
+                && block_schedule.block_signing_key(&producer)
+                    != Some(&producer_key.get_public_key())
+            {
+                warn!(
+                    "DPoS schedule version {} excluded or rotated validator producer {}; keeping Avalanche validator signing schedule active",
+                    block_schedule.version, producer
+                );
             }
         }
 
@@ -3583,6 +3804,12 @@ impl Controller {
             .signed_block_header
             .header
             .set_protocol_feature_activations(&protocol_feature_activations)?;
+        if let Some(cert) = &activation_certificate {
+            block
+                .signed_block_header
+                .header
+                .set_activation_certificate(cert)?;
+        }
 
         let node = self.node_config.as_ref().unwrap();
         let producer = node.producer_name;
@@ -3592,7 +3819,12 @@ impl Controller {
             )
         })?;
         let signing_key = producer_key.get_public_key();
-        match block_schedule.block_signing_key(&producer) {
+        let signing_schedule = if self.validator_signing_decoupled {
+            &self.validator_schedule
+        } else {
+            &block_schedule
+        };
+        match signing_schedule.block_signing_key(&producer) {
             Some(scheduled) if *scheduled == signing_key => {}
             _ => {
                 db.arena_undo(); // discard this block's session
@@ -3903,9 +4135,50 @@ impl Controller {
         // rather than whatever happens to be accepted right now, so two nodes
         // reach the same verdict regardless of accept timing.
         block.validate_syntactically(&self.db)?;
+        let header_cert = block.signed_block_header.header.activation_certificate()?;
+        if let Some(gate) = &self.migration_activation_gate {
+            if block.block_num() == gate.halt_height + 1 {
+                let cert = header_cert.as_ref().ok_or_else(|| {
+                    ChainError::BlockError(format!(
+                        "block {} is missing required migration activation COMMIT certificate",
+                        block.block_num()
+                    ))
+                })?;
+                gate.verify_certificate(cert)?;
+            } else if header_cert.is_some() {
+                return Err(ChainError::BlockError(format!(
+                    "block {} carries unexpected migration activation certificate (only allowed at {})",
+                    block.block_num(),
+                    gate.halt_height + 1
+                )));
+            }
+        } else if header_cert.is_some() {
+            return Err(ChainError::BlockError(
+                "block carries migration activation certificate on a chain without sealed start configured"
+                    .into(),
+            ));
+        }
         let mut block_schedule_state = self.schedule_state_for_parent(block.previous_id())?;
-        block_schedule_state.apply_header(&block.signed_block_header.header)?;
+        let schedule_promoted =
+            block_schedule_state.apply_header(&block.signed_block_header.header)?;
         let block_schedule = block_schedule_state.active;
+        let signing_schedule = if self.validator_signing_decoupled {
+            if schedule_promoted
+                && let Some(node) = self.node_config.as_ref()
+                && block_schedule.block_signing_key(&node.producer_name)
+                    != self
+                        .validator_schedule
+                        .block_signing_key(&node.producer_name)
+            {
+                warn!(
+                    "verified DPoS schedule version {} excluded or rotated validator producer {}; keeping Avalanche validator signing schedule active",
+                    block_schedule.version, node.producer_name
+                );
+            }
+            &self.validator_schedule
+        } else {
+            &block_schedule
+        };
         let parent_signing_state = self.header_signing_state_for_parent(block.previous_id())?;
         let parent_timestamp = self.timestamp_for_parent(block.previous_id())?;
         let now_timestamp: BlockTimestamp = TimePoint::now().into();
@@ -3916,9 +4189,9 @@ impl Controller {
                 .validate_timestamp(&parent_timestamp, &now_timestamp)?;
         }
         if let Some(signer) = recovered_signer {
-            Self::verify_block_signer(block, &block_schedule, signer)?;
+            Self::verify_block_signer(block, signing_schedule, signer)?;
         } else {
-            self.verify_block_signature(block, &block_schedule, &parent_signing_state)?;
+            self.verify_block_signature(block, signing_schedule, &parent_signing_state)?;
         }
         self.block_active_schedule = block_schedule;
         self.block_pending_schedule = block_schedule_state.pending;
@@ -5182,7 +5455,21 @@ impl Controller {
             chain_id: self.chain_id.clone(),
             protocol_upgrade_schedule: self.protocol_upgrade_schedule.clone(),
             subjective_billing: self.subjective_billing.clone(),
+            sealed_gate: self.sealed_start_gate_handle(),
         }
+    }
+
+    pub fn sealed_start_gate_handle(&self) -> SealedStartGateHandle {
+        SealedStartGateHandle {
+            gate: self.migration_activation_gate.clone(),
+            db: self.db.clone(),
+        }
+    }
+
+    /// True while a migration chain with `activation_signers` is still at H
+    /// without a verified COMMIT certificate (#113).
+    pub fn is_sealed_at_halt(&self) -> bool {
+        self.sealed_start_gate_handle().is_sealed()
     }
 
     // This function will execute a transaction and roll it back instantly.
@@ -20938,6 +21225,416 @@ mod tests {
                 .map(|r| *r.transaction_id())
                 .collect::<Vec<_>>(),
             vec![valid_id]
+        );
+        Ok(())
+    }
+
+    // #122: On an imported migration chain, in-VM DPoS schedule changes
+    // (`set_proposed_producers` / `new_producers` / `schedule_version`) still
+    // update `active_schedule` and `eosio.prods`, while block signing and
+    // verification stay anchored to the Avalanche validator signing schedule so
+    // an election removing every validator's producer never halts the chain.
+    #[tokio::test]
+    async fn migration_chain_keeps_producing_and_verifying_when_dpos_schedule_excludes_validator()
+    -> Result<(), ChainError> {
+        let schedule_key =
+            PrivateKey::from_str("PVT_K1_5G7JEG7CWZkGfnaQePCcJSNgocGFoeCxG1pU7r1B6rY2gueez")?;
+        let outsider_name = Name::from_str("outsider")?;
+        let outsider_key = PrivateKey::random();
+
+        let temp = get_temp_dir();
+        let (
+            checkpoint,
+            manifest_path,
+            mut migration_genesis,
+            chain_id,
+            source_block_id,
+            source_block_num,
+            _source_revision,
+            source_chain_id,
+        ) = migration_checkpoint_with_schedule_key(&temp, &schedule_key, &[]).await?;
+        let pair_key = pulsevm_crypto::K1PrivateKey::from_string(
+            "PVT_K1_5G7JEG7CWZkGfnaQePCcJSNgocGFoeCxG1pU7r1B6rY2gueez",
+        )
+        .map_err(|e| ChainError::InternalError(format!("bad fixture schedule key: {e:?}")))?;
+        attach_halt_pair(
+            &manifest_path,
+            &mut migration_genesis,
+            &source_chain_id,
+            source_block_num,
+            &source_block_id,
+            &[pair_key],
+            &["pulse"],
+            &[0],
+            &chain_id.0.0,
+        )?;
+        let config_bytes = json!({
+            "producer_name": "pulse",
+            "producer_key": schedule_key.to_string(),
+            "empty_block_interval_ms": 500,
+            "migration_checkpoint": checkpoint,
+            "migration_local_checkpoint_sha256": local_checkpoint_sha256(&checkpoint),
+            "migration_manifest": manifest_path,
+        })
+        .to_string()
+        .into_bytes();
+
+        let open_node = |dir: &str| -> Result<Controller, ChainError> {
+            let mut c = Controller::new();
+            c.initialize(&chain_id, &config_bytes, &migration_genesis, dir)?;
+            Ok(c)
+        };
+        let mut producer = open_node(temp.path().join("prod").to_str().unwrap())?;
+        let mut validator = open_node(temp.path().join("val").to_str().unwrap())?;
+        let mut p_mempool = Mempool::new();
+        let mut v_mempool = Mempool::new();
+
+        // Install a contract on `pulse` whose `onblock` proposes a DPoS
+        // schedule containing ONLY `outsider` (completely excluding `pulse`).
+        let proposed = vec![ProducerKey {
+            producer_name: outsider_name,
+            block_signing_key: outsider_key.get_public_key(),
+        }];
+        let packed = proposed.pack()?;
+        let data: String = packed
+            .iter()
+            .map(|byte| format!("\\{:02x}", byte))
+            .collect();
+        let proposer = format!(
+            r#"
+            (module
+              (import "env" "set_proposed_producers" (func $set (param i32 i32) (result i64)))
+              (memory (export "memory") 1)
+              (data (i32.const 0) "{data}")
+              (func (export "apply") (param i64 i64 i64)
+                (if (i64.eq (local.get 2) (i64.const {onblock}))
+                  (then (drop (call $set (i32.const 0) (i32.const {length})))))))
+            "#,
+            onblock = ONBLOCK_NAME.as_u64() as i64,
+            length = packed.len(),
+        );
+        let now = TimePointSec::now().sec_since_epoch();
+        let exp = TimePointSec::new(now + 1800);
+        p_mempool.add_transaction(create_account_with_expiration(
+            &schedule_key,
+            outsider_name,
+            chain_id,
+            exp,
+        )?);
+        p_mempool.add_transaction(set_code(
+            &schedule_key,
+            PULSE_NAME,
+            wat::parse_str(proposer).expect("valid proposer wasm"),
+            chain_id,
+        )?);
+
+        fn drive_block(producer: &mut Controller, mempool: &mut Mempool) -> SignedBlock {
+            let blk = producer
+                .build_block_with_outcomes_sync(mempool)
+                .unwrap()
+                .block;
+            let id = blk.id().unwrap();
+            producer.accept_block(&id, mempool).unwrap();
+            producer.set_preferred_id(id);
+            blk
+        }
+
+        // Block H+1: deploys `outsider` + proposer wasm (onblock runs before setcode).
+        let b1 = drive_block(&mut producer, &mut p_mempool);
+        // Block H+2: onblock calls set_proposed_producers([outsider]).
+        let b2 = drive_block(&mut producer, &mut p_mempool);
+        // Block H+3: carries `new_producers = [outsider]` (version 1) in header.
+        let b3 = drive_block(&mut producer, &mut p_mempool);
+        assert_eq!(
+            b3.signed_block_header
+                .header
+                .new_schedule()?
+                .expect("pending schedule emitted")
+                .producers,
+            proposed
+        );
+        // Block H+4: promotes DPoS schedule to version 1 (`[outsider]`), excluding `pulse`!
+        // Previously this halted permanently because `pulse` was dropped from `block_schedule`.
+        p_mempool.add_transaction(create_account_with_expiration(
+            &schedule_key,
+            Name::from_str("postelect")?,
+            chain_id,
+            exp,
+        )?);
+        let b4 = drive_block(&mut producer, &mut p_mempool);
+        assert_eq!(b4.signed_block_header.header.schedule_version, 1);
+        assert_eq!(producer.active_producer_schedule().version, 1);
+        assert_eq!(producer.active_producer_schedule().producers, proposed);
+        assert!(
+            producer
+                .database()
+                .arena_account_exists(Name::from_str("postelect")?.as_u64())
+        );
+
+        // Block H+5: continues producing after the DPoS election removed `pulse`.
+        p_mempool.add_transaction(create_account_with_expiration(
+            &schedule_key,
+            Name::from_str("stilllive")?,
+            chain_id,
+            exp,
+        )?);
+        let b5 = drive_block(&mut producer, &mut p_mempool);
+        assert_eq!(b5.block_num(), source_block_num + 5);
+        assert!(
+            producer
+                .database()
+                .arena_account_exists(Name::from_str("stilllive")?.as_u64())
+        );
+
+        // Independent validator verifies and accepts every block identically,
+        // and `pulse.prods@active` reflects the DPoS election (`[outsider]`).
+        for blk in [&b1, &b2, &b3, &b4, &b5] {
+            validator.verify_block(blk, &mut v_mempool).await?;
+            validator.accept_block(&blk.id()?, &mut v_mempool)?;
+            validator.set_preferred_id(blk.id()?);
+        }
+        assert_eq!(
+            validator.database().arena_state_root(),
+            producer.database().arena_state_root()
+        );
+        let prods_auth = validator
+            .database()
+            .read()?
+            .permission_authority(PRODS_NAME.into(), ACTIVE_NAME.into())?
+            .expect("pulse.prods@active must exist");
+        assert_eq!(
+            prods_auth.accounts,
+            vec![PermissionLevelWeight::new(
+                PermissionLevel::new(outsider_name.into(), ACTIVE_NAME.into()),
+                1
+            )]
+        );
+        Ok(())
+    }
+
+    // #113: When migration genesis configures `activation_signers` and
+    // `activation_threshold`, the successor stays sealed at H (refuses H+1
+    // build and peer H+1 blocks lacking a valid threshold COMMIT certificate)
+    // until the certificate is supplied, and then unseals and builds H+1.
+    #[tokio::test]
+    async fn sealed_start_requires_threshold_commit_certificate_for_h_plus_one()
+    -> Result<(), ChainError> {
+        let schedule_key =
+            PrivateKey::from_str("PVT_K1_5G7JEG7CWZkGfnaQePCcJSNgocGFoeCxG1pU7r1B6rY2gueez")?;
+        let s1 = pulsevm_crypto::K1PrivateKey::from_seed_string("sealed-s1").unwrap();
+        let s2 = pulsevm_crypto::K1PrivateKey::from_seed_string("sealed-s2").unwrap();
+        let s3 = pulsevm_crypto::K1PrivateKey::from_seed_string("sealed-s3").unwrap();
+
+        let temp = get_temp_dir();
+        let (
+            checkpoint,
+            manifest_path,
+            mut migration_genesis,
+            chain_id,
+            source_block_id,
+            source_block_num,
+            _source_revision,
+            source_chain_id,
+        ) = migration_checkpoint_with_schedule_key(&temp, &schedule_key, &[]).await?;
+        let pair_key = pulsevm_crypto::K1PrivateKey::from_string(
+            "PVT_K1_5G7JEG7CWZkGfnaQePCcJSNgocGFoeCxG1pU7r1B6rY2gueez",
+        )
+        .unwrap();
+
+        // Add 2-of-3 activation signers to migration genesis BEFORE building the
+        // confirmation (since ceremony_chain_id commits to activation_signers).
+        let mut g_json: serde_json::Value = serde_json::from_slice(&migration_genesis).unwrap();
+        g_json["activation_signers"] = json!([
+            s1.public_key().to_string(),
+            s2.public_key().to_string(),
+            s3.public_key().to_string(),
+        ]);
+        g_json["activation_threshold"] = json!(2);
+        migration_genesis = serde_json::to_vec(&g_json).unwrap();
+
+        attach_halt_pair(
+            &manifest_path,
+            &mut migration_genesis,
+            &source_chain_id,
+            source_block_num,
+            &source_block_id,
+            &[pair_key],
+            &["pulse"],
+            &[0],
+            &chain_id.0.0,
+        )?;
+
+        let parsed_genesis = pulsevm_database::GenesisState::from_bytes(&migration_genesis)?;
+        let ceremony_id = parsed_genesis.compute_ceremony_chain_id();
+        let checkpoint_sha = parsed_genesis.migration_checkpoint_sha256.unwrap();
+
+        // Boot sealed node without a certificate file.
+        let cert_path = temp.path().join("activation-cert.json");
+        let sealed_config = json!({
+            "producer_name": "pulse",
+            "producer_key": schedule_key.to_string(),
+            "migration_checkpoint": checkpoint,
+            "migration_local_checkpoint_sha256": local_checkpoint_sha256(&checkpoint),
+            "migration_manifest": manifest_path,
+            "migration_activation_certificate": cert_path,
+        })
+        .to_string()
+        .into_bytes();
+
+        let mut sealed_producer = Controller::new();
+        sealed_producer.initialize(
+            &chain_id,
+            &sealed_config,
+            &migration_genesis,
+            temp.path().join("sealed-prod").to_str().unwrap(),
+        )?;
+        assert!(sealed_producer.is_sealed_at_halt());
+
+        // Mempool admission refuses while sealed at H.
+        let now = TimePointSec::now().sec_since_epoch();
+        let tx = create_account_with_expiration(
+            &schedule_key,
+            Name::from_str("aftercert")?,
+            chain_id,
+            TimePointSec::new(now + 1800),
+        )?;
+        let ts = *sealed_producer.last_accepted_block().timestamp();
+        let admit_err = sealed_producer
+            .validate_transaction_for_mempool(&tx, &ts)
+            .unwrap_err();
+        assert!(admit_err.to_string().contains("sealed"), "{admit_err}");
+
+        // Building H+1 refuses while sealed.
+        let mut pool = Mempool::new();
+        let build_err = sealed_producer.build_block(&mut pool).await.unwrap_err();
+        assert!(build_err.to_string().contains("sealed"), "{build_err}");
+
+        // Even a rogue H+1 block signed by the producer key WITHOUT an
+        // activation certificate is rejected by every validator!
+        let mut rogue = SignedBlock::new(
+            source_block_id,
+            BlockTimestamp::new(ts.slot() + 1),
+            PULSE_NAME,
+            VecDeque::new(),
+            Digest::default(),
+            Digest::default(),
+        );
+        let sig_digest = rogue.signed_block_header.header.sig_digest()?;
+        rogue.signed_block_header.signature = schedule_key.sign(&sig_digest)?;
+        let mut v_pool = Mempool::new();
+        let verify_err = sealed_producer
+            .verify_block(&rogue, &mut v_pool)
+            .await
+            .unwrap_err();
+        assert!(
+            verify_err
+                .to_string()
+                .contains("migration activation COMMIT certificate"),
+            "{verify_err}"
+        );
+
+        // Now mint an insufficient 1-of-3 cert -> still refused.
+        let state_root = sealed_producer.database().arena_state_root().unwrap();
+        let (template, digest) = pulsevm_chain_types::MigrationActivationCertificate::unsigned(
+            &hex::encode(ceremony_id),
+            source_block_num,
+            &hex::encode(source_block_id.as_bytes()),
+            &hex::encode(state_root),
+            &hex::encode(checkpoint_sha),
+        )?;
+        let short_cert = pulsevm_chain_types::MigrationActivationCertificate {
+            signatures: vec![pulsevm_database::HaltSignature {
+                producer: "v0".into(),
+                key: s1.public_key().to_string(),
+                signature: s1.sign(&digest).to_string(),
+            }],
+            ..template.clone()
+        };
+        fs::write(&cert_path, serde_json::to_vec(&short_cert).unwrap()).unwrap();
+        assert!(sealed_producer.is_sealed_at_halt());
+        assert!(sealed_producer.build_block(&mut pool).await.is_err());
+
+        // Mint valid 2-of-3 COMMIT cert -> unseals, admits, builds H+1 with cert,
+        // and an independent validator verifies and accepts H+1 + H+2!
+        let valid_cert = pulsevm_chain_types::MigrationActivationCertificate {
+            signatures: vec![
+                pulsevm_database::HaltSignature {
+                    producer: "v0".into(),
+                    key: s1.public_key().to_string(),
+                    signature: s1.sign(&digest).to_string(),
+                },
+                pulsevm_database::HaltSignature {
+                    producer: "v1".into(),
+                    key: s2.public_key().to_string(),
+                    signature: s2.sign(&digest).to_string(),
+                },
+            ],
+            ..template
+        };
+        fs::write(&cert_path, serde_json::to_vec(&valid_cert).unwrap()).unwrap();
+        assert!(!sealed_producer.is_sealed_at_halt());
+        sealed_producer.validate_transaction_for_mempool(&tx, &ts)?;
+        pool.add_transaction(tx);
+        let h_plus_1 = sealed_producer.build_block(&mut pool).await?;
+        assert_eq!(h_plus_1.block_num(), source_block_num + 1);
+        assert!(
+            h_plus_1
+                .signed_block_header
+                .header
+                .activation_certificate()?
+                .is_some()
+        );
+        sealed_producer.accept_block(&h_plus_1.id()?, &mut pool)?;
+        sealed_producer.set_preferred_id(h_plus_1.id()?);
+
+        // Validator without its own cert file still verifies H+1 from the
+        // embedded header certificate!
+        let val_config = json!({
+            "producer_name": "pulse",
+            "producer_key": schedule_key.to_string(),
+            "migration_checkpoint": checkpoint,
+            "migration_local_checkpoint_sha256": local_checkpoint_sha256(&checkpoint),
+            "migration_manifest": manifest_path,
+        })
+        .to_string()
+        .into_bytes();
+        let mut validator = Controller::new();
+        validator.initialize(
+            &chain_id,
+            &val_config,
+            &migration_genesis,
+            temp.path().join("sealed-val").to_str().unwrap(),
+        )?;
+        assert!(validator.is_sealed_at_halt());
+        validator.verify_block(&h_plus_1, &mut v_pool).await?;
+        validator.accept_block(&h_plus_1.id()?, &mut v_pool)?;
+        assert!(!validator.is_sealed_at_halt());
+        assert_eq!(
+            validator.database().arena_state_root(),
+            sealed_producer.database().arena_state_root()
+        );
+
+        // H+2 builds and verifies without needing the cert extension again.
+        let tx2 = create_account_with_expiration(
+            &schedule_key,
+            Name::from_str("postunseal")?,
+            chain_id,
+            TimePointSec::new(now + 1800),
+        )?;
+        pool.add_transaction(tx2);
+        let h_plus_2 = sealed_producer.build_block(&mut pool).await?;
+        assert!(
+            h_plus_2
+                .signed_block_header
+                .header
+                .activation_certificate()?
+                .is_none()
+        );
+        validator.verify_block(&h_plus_2, &mut v_pool).await?;
+        validator.accept_block(&h_plus_2.id()?, &mut v_pool)?;
+        assert_eq!(
+            validator.database().arena_state_root(),
+            sealed_producer.database().arena_state_root()
         );
         Ok(())
     }
