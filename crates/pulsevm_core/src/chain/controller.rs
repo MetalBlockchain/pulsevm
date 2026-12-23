@@ -2582,8 +2582,8 @@ impl Controller {
         }
         self.last_accepted_block_id = self.last_accepted_block.id()?;
         self.preferred_id = self.last_accepted_block.id()?;
-        if let Some(source_block) = migration_source_block {
-            self.last_accepted_block = source_block;
+        if let Some(source_block) = migration_source_block.as_ref() {
+            self.last_accepted_block = source_block.clone();
             self.last_accepted_block_id = self.last_accepted_block.id()?;
             self.preferred_id = self.last_accepted_block_id;
         }
@@ -2971,13 +2971,19 @@ impl Controller {
                         .unwrap_or_else(|_| self.last_accepted_block.block_num()),
                 )?
                 .unwrap_or_else(|| self.last_accepted_block.clone());
-            // Derive H and H_ID from block_log's earliest block (the migration
-            // anchor H) when already past H, or from `last_accepted_block` at H.
-            let anchor_block = match self.block_log.as_ref().and_then(|log| log.range()) {
-                Some((start, _)) if start < self.last_accepted_block.block_num() => self
-                    .get_block_by_height(start)?
-                    .unwrap_or_else(|| self.last_accepted_block.clone()),
-                _ => halt_block,
+            // Derive H and H_ID from the manifest's `source_block` when
+            // present so a node that state-synced past H (whose rebased
+            // `block_log` starts at `S > H`) still anchors the gate at H
+            // across restarts instead of re-sealing at S.
+            let anchor_block = if let Some(source_block) = migration_source_block.as_ref() {
+                source_block.clone()
+            } else {
+                match self.block_log.as_ref().and_then(|log| log.range()) {
+                    Some((start, _)) if start < self.last_accepted_block.block_num() => self
+                        .get_block_by_height(start)?
+                        .unwrap_or_else(|| self.last_accepted_block.clone()),
+                    _ => halt_block,
+                }
             };
             let halt_height = anchor_block.block_num();
             let halt_block_id = anchor_block.id()?.0.0;
@@ -21635,6 +21641,47 @@ mod tests {
         assert_eq!(
             validator.database().arena_state_root(),
             sealed_producer.database().arena_state_root()
+        );
+
+        // If a node state-syncs past H and restarts without a certificate file
+        // (its rebased block_log starts at S > H), the gate must stay unsealed
+        // because H came from the manifest source_block (< S).
+        let synced_dir = temp.path().join("sealed-synced-restart");
+        let synced_snapshot = sealed_producer.database().snapshot_bytes()?;
+        let synced_root = sealed_producer.database().arena_state_root().unwrap();
+        let synced_schedule = sealed_producer.active_producer_schedule().clone();
+        {
+            let mut synced = Controller::new();
+            synced.initialize(
+                &chain_id,
+                &val_config,
+                &migration_genesis,
+                synced_dir.to_str().unwrap(),
+            )?;
+            synced.apply_state_snapshot(
+                h_plus_2.clone(),
+                synced_schedule,
+                Some(
+                    synced
+                        .protocol_upgrade_schedule
+                        .commitment(h_plus_2.block_num()),
+                ),
+                synced_root,
+                &synced_snapshot,
+            )?;
+            assert!(!synced.is_sealed_at_halt());
+            synced.shutdown()?;
+        }
+        let mut reopened = Controller::new();
+        reopened.initialize(
+            &chain_id,
+            &val_config,
+            &migration_genesis,
+            synced_dir.to_str().unwrap(),
+        )?;
+        assert!(
+            !reopened.is_sealed_at_halt(),
+            "node that state-synced past H must not re-seal at the rebased summary height on restart"
         );
         Ok(())
     }
