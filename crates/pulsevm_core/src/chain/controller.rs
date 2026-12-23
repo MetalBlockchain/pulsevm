@@ -3510,6 +3510,12 @@ impl Controller {
                     }
                     break;
                 }
+                Err(ChainError::DuplicateTransaction(_)) => {
+                    // Already included in an accepted block since admission:
+                    // drop silently from the pool rather than warning or
+                    // backing off a transaction that can never run again.
+                    db.arena_undo();
+                }
                 Err(e) => {
                     rejected_input_transaction = true;
                     failed_transactions.push(TransactionExecutionFailure {
@@ -20893,6 +20899,46 @@ mod tests {
         assert!(controller.discard_unpublished_built_block(&b2_id, &mut mempool));
         assert!(mempool.contains(alice_create.id()));
         assert!(!controller.verified_blocks.contains_key(&b2_id));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn duplicate_transaction_in_build_block_is_dropped_without_deferral()
+    -> Result<(), ChainError> {
+        let (mut controller, private_key, chain_id, _temp) = init_test_controller()?;
+        let dup_tx = create_account(&private_key, Name::from_str("dupbuild")?, chain_id)?;
+        let dup_id = *dup_tx.id();
+
+        let mut mempool = Mempool::new();
+        assert!(mempool.add_transaction(dup_tx.clone()));
+        let block = controller.build_block(&mut mempool).await?;
+        controller.accept_block(&block.id()?, &mut mempool)?;
+
+        // Simulate a stale re-admitted copy reaching `build_block_with_outcomes_sync`
+        // alongside a valid transaction: the duplicate is dropped silently
+        // without failing or deferring, and the valid transaction still lands.
+        let valid_tx = create_account(&private_key, Name::from_str("dupvalid")?, chain_id)?;
+        let valid_id = *valid_tx.id();
+        assert!(mempool.add_transaction(dup_tx));
+        assert!(mempool.add_transaction(valid_tx));
+        let outcome = controller.build_block_with_outcomes_sync(&mut mempool)?;
+        assert!(
+            outcome.failed_transactions.is_empty(),
+            "already-included duplicate must be dropped silently, not recorded as an execution failure"
+        );
+        assert!(
+            !mempool.contains(&dup_id),
+            "already-included duplicate must not be kept pooled or deferred for retry"
+        );
+        assert_eq!(
+            outcome
+                .block
+                .transactions
+                .iter()
+                .map(|r| *r.transaction_id())
+                .collect::<Vec<_>>(),
+            vec![valid_id]
+        );
         Ok(())
     }
 }

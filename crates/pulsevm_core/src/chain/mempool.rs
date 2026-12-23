@@ -159,14 +159,21 @@ pub fn extract_preflight_keys(packed: &PackedTransaction) -> (Vec<u64>, bool) {
     for action in &trx.actions {
         let contract = action.account().as_u64();
         let action_name = action.name().as_u64();
-        push_preflight_key(&mut keys, contract);
+        let data = action.data();
+        // Token `transfer`/`open` and system actions share one contract across
+        // unrelated users: indexing the contract name for those would bucket
+        // unrelated transfers on any custom token contract together and hit the
+        // 64-match replay cap, just as indexing `eosio.token` once did.
+        if !matches!(action_name, ACTION_TRANSFER | ACTION_OPEN) {
+            push_preflight_key(&mut keys, contract);
+        }
         if ACCOUNT_OR_AUTH_MUTATIONS.contains(&action_name) {
             mutates_account_or_auth = true;
         }
         for auth in action.authorization() {
             push_preflight_key(&mut keys, auth.actor());
         }
-        extract_action_data_names(action_name, &action.data(), &mut keys);
+        extract_action_data_names(action_name, &data, &mut keys);
     }
     for action in &trx.context_free_actions {
         push_preflight_key(&mut keys, action.account().as_u64());
@@ -1350,6 +1357,45 @@ mod tests {
     }
 
     #[test]
+    fn custom_token_transfers_between_unrelated_accounts_do_not_exhaust_pair_cap() {
+        use crate::chain::name::Name;
+        use std::str::FromStr;
+
+        // Paul, 2026-12-21 #3: 200 unrelated transfers on a non-system token
+        // contract between pair A -> B must not share a key with A -> B.
+        let funder_to_a_data = Name::from_str("alice")
+            .unwrap()
+            .as_u64()
+            .to_le_bytes()
+            .into_iter()
+            .chain(Name::from_str("bob").unwrap().as_u64().to_le_bytes())
+            .collect::<Vec<_>>();
+        let tx_a = action_tx("my.token", "alice", funder_to_a_data, 1);
+
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(tx_a.clone());
+        for i in 0..200u16 {
+            let mut unrelated = Vec::new();
+            unrelated.extend_from_slice(&Name::from_str("charlie").unwrap().as_u64().to_le_bytes());
+            unrelated.extend_from_slice(&Name::from_str("dave").unwrap().as_u64().to_le_bytes());
+            mempool.add_transaction(action_tx("my.token", "charlie", unrelated, 100 + i));
+        }
+
+        let b_to_eve = Name::from_str("bob")
+            .unwrap()
+            .as_u64()
+            .to_le_bytes()
+            .into_iter()
+            .chain(Name::from_str("eve").unwrap().as_u64().to_le_bytes())
+            .collect::<Vec<_>>();
+        let tx_b = action_tx("my.token", "bob", b_to_eve, 2);
+
+        let matched = mempool.matching_pending_for_preflight(&tx_b, 2_048, 64);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id(), tx_a.id());
+    }
+
+    #[test]
     fn payer_pending_usage_tracks_live_detached_and_removed_entries() {
         use crate::chain::name::Name;
         use std::str::FromStr;
@@ -1376,5 +1422,40 @@ mod tests {
         assert_eq!(mempool.payer_pending_usage(alice).tx_count, 1);
         mempool.remove_transaction(t2.id());
         assert_eq!(mempool.payer_pending_usage(alice).tx_count, 0);
+    }
+
+    #[test]
+    fn extract_preflight_keys_still_indexes_non_transfer_contract_accounts() {
+        use crate::chain::{
+            authority::PermissionLevel,
+            name::Name,
+            transaction::Action,
+        };
+        use std::str::FromStr;
+
+        let action = Action::new(
+            Name::from_str("my.contract").unwrap(),
+            Name::from_str("setconfig").unwrap(),
+            vec![],
+            vec![PermissionLevel::new(
+                Name::from_str("alice").unwrap().as_u64(),
+                Name::from_str("active").unwrap().as_u64(),
+            )],
+        );
+        let trx = Transaction::new(
+            TransactionHeader::new(TimePointSec::maximum(), 9, 0, 0u32.into(), 0, 0u32.into()),
+            vec![],
+            vec![action],
+        );
+        let packed = PackedTransaction::new(
+            Vec::new(),
+            TransactionCompression::None,
+            pulsevm_crypto::Bytes::default(),
+            trx.pack().unwrap().into(),
+        )
+        .unwrap();
+        let (keys, _) = extract_preflight_keys(&packed);
+        assert!(keys.contains(&Name::from_str("my.contract").unwrap().as_u64()));
+        assert!(keys.contains(&Name::from_str("alice").unwrap().as_u64()));
     }
 }
