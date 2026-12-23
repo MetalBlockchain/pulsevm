@@ -544,13 +544,20 @@ async fn handle_get_block_info(rpc_service: &RpcService, body: &str) -> (i32, St
         Err(_) => return invalid_request(),
     };
 
-    let block = match rpc_service
-        .get_block_compat(req.block_num.to_string())
-        .await
-    {
-        Ok(b) => b,
-        Err(e) => return rpc_failure(&e),
+    let block = match req.block_num {
+        Some(block_num) => match rpc_service.get_block_compat(block_num.to_string()).await {
+            Ok(b) => b,
+            Err(e) => return rpc_failure(&e),
+        },
+        None => {
+            return rpc_failure(
+                &crate::api::leap_error::UNKNOWN_BLOCK
+                    .rpc_error(format!("Could not find block: {}", req.raw_block_num)),
+            );
+        }
     };
+
+    let block_num = block.block_num();
 
     let block_id = match block.id() {
         Ok(id) => id,
@@ -573,8 +580,8 @@ async fn handle_get_block_info(rpc_service: &RpcService, body: &str) -> (i32, St
     let action_mroot = &header.action_mroot;
 
     let block_info = json!({
-        "block_num": req.block_num,
-        "ref_block_num": (req.block_num & 0xffff) as u16,
+        "block_num": block_num,
+        "ref_block_num": (block_num & 0xffff) as u16,
         "id": block_id.to_string(),
         "timestamp": block.timestamp(),
         "producer": producer.to_string(),
@@ -887,10 +894,60 @@ struct BlockRequest {
     block_num_or_id: StringFlex,
 }
 
-#[derive(serde::Deserialize)]
 struct BlockInfoRequest {
-    #[serde(deserialize_with = "u32_flex")]
-    block_num: u32,
+    block_num: Option<u32>,
+    raw_block_num: String,
+}
+
+impl<'de> serde::Deserialize<'de> for BlockInfoRequest {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct Raw {
+            block_num: Value,
+        }
+        let raw = Raw::deserialize(de)?;
+        match raw.block_num {
+            Value::Number(n) => {
+                if let Some(u) = n.as_u64() {
+                    if let Ok(num) = u32::try_from(u) {
+                        return Ok(Self {
+                            block_num: Some(num),
+                            raw_block_num: u.to_string(),
+                        });
+                    }
+                    // nodeos's fc::to_uint64 parses any integer and narrows to
+                    // uint32 (or fails to find the huge wrapped height).
+                    return Ok(Self {
+                        block_num: None,
+                        raw_block_num: u.to_string(),
+                    });
+                }
+                if let Some(i) = n.as_i64() {
+                    return Ok(Self {
+                        block_num: None,
+                        raw_block_num: i.to_string(),
+                    });
+                }
+                Err(D::Error::custom("expected a uint32 block_num"))
+            }
+            Value::String(s) => {
+                if let Ok(num) = s.parse::<u32>() {
+                    return Ok(Self {
+                        block_num: Some(num),
+                        raw_block_num: s,
+                    });
+                }
+                if s.parse::<i64>().is_ok() || s.parse::<u64>().is_ok() {
+                    return Ok(Self {
+                        block_num: None,
+                        raw_block_num: s,
+                    });
+                }
+                Err(D::Error::custom("expected a uint32 block_num"))
+            }
+            _ => Err(D::Error::custom("expected a uint32 block_num")),
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -987,10 +1044,6 @@ struct PushTransactionRequest {
 
 fn default_compression() -> TransactionCompression {
     TransactionCompression::None
-}
-
-fn u32_flex<'de, D: Deserializer<'de>>(de: D) -> Result<u32, D::Error> {
-    opt_u32_flex(de)?.ok_or_else(|| D::Error::custom("expected an unsigned integer"))
 }
 
 fn opt_u32_flex<'de, D: Deserializer<'de>>(de: D) -> Result<Option<u32>, D::Error> {
@@ -1160,15 +1213,24 @@ mod tests {
     fn block_info_block_num_accepts_number_and_numeric_string() {
         for body in [r#"{"block_num":403625033}"#, r#"{"block_num":"403625033"}"#] {
             let req: BlockInfoRequest = parse(body).unwrap();
-            assert_eq!(req.block_num, 403_625_033, "{body}");
+            assert_eq!(req.block_num, Some(403_625_033), "{body}");
         }
-        // nodeos's get_block_info_params.block_num is a uint32: no block ids,
-        // negatives or out-of-range values.
+        // Negative or out-of-range integers wrap in fc::to_uint64 and miss
+        // any block (400 unknown_block_exception on nodeos).
+        for (body, raw) in [
+            (r#"{"block_num":-1}"#, "-1"),
+            (r#"{"block_num":"-1"}"#, "-1"),
+            (r#"{"block_num":4294967296}"#, "4294967296"),
+        ] {
+            let req: BlockInfoRequest = parse(body).unwrap();
+            assert_eq!(req.block_num, None, "{body}");
+            assert_eq!(req.raw_block_num, raw, "{body}");
+        }
+        // Non-numeric strings (such as block ids) or missing fields are still
+        // invalid_http_request.
         for body in [
             r#"{"block_num":"0000000164b0f0ba1d6e7c3a35b2b3c62e5f1bdc6e8b8c06a0d3cab5a0f1e6d1"}"#,
             r#"{"block_num":"abc"}"#,
-            r#"{"block_num":-1}"#,
-            r#"{"block_num":4294967296}"#,
             r#"{}"#,
         ] {
             assert!(parse::<BlockInfoRequest>(body).is_err(), "{body}");

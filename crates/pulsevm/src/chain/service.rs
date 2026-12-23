@@ -872,9 +872,13 @@ impl RpcService {
             // valid but does not fit the pending block is admitted: it belongs
             // in a later block.
             let mut controller = controller.blocking_write();
-            match controller.preflight_direct_for_mempool(&trx_for_exec, &pending_block_timestamp) {
-                Ok(()) => Ok(()),
-                Err(error) if error.is_block_resource_exhausted() => Ok(()),
+            match controller.preflight_direct_for_mempool_with_usage(
+                &trx_for_exec,
+                &pending_block_timestamp,
+                pending_payer_usage,
+            ) {
+                Ok(cpu) => Ok(cpu),
+                Err(error) if error.is_block_resource_exhausted() => Ok(0),
                 Err(error) => Err(error),
             }
         })
@@ -882,8 +886,8 @@ impl RpcService {
         .map_err(|e| {
             ChainError::InternalError(format!("transaction execution task failed: {e}"))
         })?;
-        match direct_execution {
-            Ok(()) => {}
+        let preflight_cpu_points = match direct_execution {
+            Ok(cpu) => cpu,
             Err(error) if error.is_fatal_consistency() => {
                 crate::abort_on_fatal_consistency("transaction admission", &error)
             }
@@ -924,13 +928,14 @@ impl RpcService {
                 let pool_execution = tokio::task::spawn_blocking(move || {
                     let pending_block_timestamp = TimePoint::now().into();
                     let mut controller = controller.blocking_write();
-                    match controller.preflight_with_pending_for_mempool(
+                    match controller.preflight_with_pending_for_mempool_with_usage(
                         &trx_for_exec,
                         &pending_block_timestamp,
                         &matching_pool,
+                        pending_payer_usage,
                     ) {
-                        Ok(()) => Ok(()),
-                        Err(error) if error.is_block_resource_exhausted() => Ok(()),
+                        Ok(cpu) => Ok(cpu),
+                        Err(error) if error.is_block_resource_exhausted() => Ok(0),
                         Err(_) => Err(direct_error),
                     }
                 })
@@ -939,14 +944,14 @@ impl RpcService {
                     ChainError::InternalError(format!("transaction execution task failed: {e}"))
                 })?;
                 match pool_execution {
-                    Ok(()) => {}
+                    Ok(cpu) => cpu,
                     Err(error) if error.is_fatal_consistency() => {
                         crate::abort_on_fatal_consistency("transaction admission", &error)
                     }
                     Err(error) => return Err(error),
                 }
             }
-        }
+        };
 
         let lock_started = Instant::now();
         let mut mempool = self.mempool.write().await;
@@ -960,7 +965,7 @@ impl RpcService {
         let tx_id = packed_trx.id().clone();
         let expiration: TimePoint = packed_trx.get_transaction().header.expiration().into();
         let newly_added = mempool
-            .try_add_transaction(packed_trx)
+            .try_add_transaction_with_cpu(packed_trx, preflight_cpu_points)
             .map_err(|e| ChainError::MempoolFull(e.to_string()))?;
         if newly_added {
             self.transaction_statuses
@@ -1338,7 +1343,7 @@ impl RpcServer for RpcService {
         let head_block_id = head_block.id()?;
 
         Ok(GetInfoResponse {
-            server_version: "d133c641".to_owned(),
+            server_version: env!("PULSEVM_BUILD_ID").to_owned(),
             protocol_version: controller.protocol_version(head_block.block_num()),
             supported_protocol_version: PROTOCOL_VERSION,
             protocol_upgrade_schedule_hash: hex::encode(
@@ -1369,8 +1374,7 @@ impl RpcServer for RpcService {
             server_version_string: format!("v5.0.3-{}", env!("PULSEVM_BUILD_ID")),
             fork_db_head_block_id: head_block_id,
             fork_db_head_block_num: head_block.block_num(),
-            server_full_version_string: "v5.0.3-d133c6413ce8ce2e96096a0513ec25b4a8dbe837"
-                .to_owned(), // Mimic EOS here
+            server_full_version_string: format!("v5.0.3-{}", env!("PULSEVM_BUILD_FULL_ID")),
             total_cpu_weight: db.get_total_cpu_weight()?,
             total_net_weight: db.get_total_net_weight()?,
             earliest_available_block_num: controller.earliest_available_block_num(),
@@ -2186,6 +2190,11 @@ mod tests {
                 .server_version_string
                 .contains(env!("PULSEVM_BUILD_ID"))
         );
+        assert_eq!(
+            response.server_full_version_string,
+            format!("v5.0.3-{}", env!("PULSEVM_BUILD_FULL_ID"))
+        );
+        assert_eq!(response.server_version, env!("PULSEVM_BUILD_ID"));
 
         let json = serde_json::to_value(&response).unwrap();
         assert_eq!(json["protocol_version"], json!(1));
@@ -4766,8 +4775,17 @@ mod tests {
                 assert_typed(code, &body, 400, 3_100_002, "unknown_block_exception");
             }
         }
-        // get_block_info takes a uint32, so an id never reaches a block lookup:
-        // nodeos fails to parse the body.
+        // Negative or out-of-range numeric `block_num` in `get_block_info`
+        // wraps in nodeos's fc::to_uint64 and misses any block -> 400
+        // unknown_block_exception, while non-numeric strings still fail parsing.
+        for request in [
+            r#"{"block_num":-1}"#,
+            r#"{"block_num":"-1"}"#,
+            r#"{"block_num":4294967296}"#,
+        ] {
+            let (code, body) = nodeos_response(&service, "/v1/chain/get_block_info", request).await;
+            assert_typed(code, &body, 400, 3_100_002, "unknown_block_exception");
+        }
         for request in [r#"{"block_num":"zz"}"#, r#"{"block_num":"abcd"}"#] {
             let (code, body) = nodeos_response(&service, "/v1/chain/get_block_info", request).await;
             assert_typed(code, &body, 400, 3_200_006, "invalid_http_request");
@@ -5747,6 +5765,170 @@ mod tests {
             &service,
             "/v1/chain/push_transaction",
             &push_body(&PackedTransaction::from_signed_transaction(overflow_tx).unwrap()),
+        )
+        .await;
+        assert_typed(code, &body, 500, 3_080_004, "tx_cpu_usage_exceeded");
+    }
+
+    // Paul, 2026-12-21 #3: a payer whose CPU window is tight against the
+    // actual measured CPU cost of its transactions (higher than min_cpu)
+    // must be refused at push once queued measured CPU reaches the cap,
+    // rather than admitting extra transactions that expire unincluded.
+    #[tokio::test]
+    async fn near_limit_payer_measured_cpu_is_reserved_across_mempool_pushes() {
+        use pulsevm_core::pulse_contract::SetCode;
+
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let contract = Name::from_str("cpumeter").unwrap();
+        let alice = Name::from_str("alice").unwrap();
+        let bob = Name::from_str("bob").unwrap();
+        let alice_key = PrivateKey::random();
+
+        for (name, key) in [
+            ("cpumeter", &genesis_key),
+            ("alice", &alice_key),
+            ("bob", &genesis_key),
+        ] {
+            assert!(
+                service
+                    .admit_transaction(newaccount_tx_with_auth_key(
+                        &genesis_key,
+                        key,
+                        name,
+                        &chain_id
+                    ))
+                    .await
+                    .unwrap()
+            );
+        }
+        let _block = build_and_accept(&service, &mempool).await;
+
+        // Deploy a contract that burns > 2x `min_transaction_cpu_usage` (100_000).
+        let wat = r#"(module
+            (import "env" "sha256" (func $sha256 (param i32 i32 i32)))
+            (memory (export "memory") 1)
+            (func (export "apply") (param i64 i64 i64)
+                (local $i i32)
+                (loop $l
+                    (call $sha256 (i32.const 0) (i32.const 64) (i32.const 64))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br_if $l (i32.lt_u (local.get $i) (i32.const 80)))
+                )
+            )
+        )"#;
+        let wasm = pulsevm_core::wat2wasm(wat).unwrap();
+        let exp = TimePointSec::new(TimePoint::now().sec_since_epoch() + 60);
+        let setcode_trx = SignedTransaction::new(
+            Transaction::new(
+                TransactionHeader::new(exp, 0, 0, 0u32.into(), 0, 0u32.into()),
+                vec![],
+                vec![Action::new(
+                    PULSE_NAME,
+                    Name::from_str("setcode").unwrap(),
+                    SetCode {
+                        account: contract,
+                        vm_type: 0,
+                        vm_version: 0,
+                        code: std::sync::Arc::new(wasm.into()),
+                    }
+                    .pack()
+                    .unwrap(),
+                    vec![PermissionLevel::new(
+                        contract.as_u64(),
+                        ACTIVE_NAME.as_u64(),
+                    )],
+                )],
+            ),
+            vec![],
+            vec![],
+        )
+        .sign(&genesis_key, &chain_id)
+        .unwrap();
+        assert!(
+            service
+                .admit_transaction(PackedTransaction::from_signed_transaction(setcode_trx).unwrap())
+                .await
+                .unwrap()
+        );
+        let _block = build_and_accept(&service, &mempool).await;
+
+        let make_heavy_tx = |nonce: u16| {
+            let trx = SignedTransaction::new(
+                Transaction::new(
+                    TransactionHeader::new(exp, nonce, 0, 0u32.into(), 0, 0u32.into()),
+                    vec![],
+                    vec![Action::new(
+                        contract,
+                        Name::from_str("work").unwrap(),
+                        vec![],
+                        vec![PermissionLevel::new(alice.as_u64(), ACTIVE_NAME.as_u64())],
+                    )],
+                ),
+                vec![],
+                vec![],
+            )
+            .sign(&alice_key, &chain_id)
+            .unwrap();
+            PackedTransaction::from_signed_transaction(trx).unwrap()
+        };
+
+        // Measure the exact execution CPU cost of one `work` tx via preflight.
+        let (measured_cpu, min_cpu, alice_limit) = {
+            let mut controller = service.controller.write().await;
+            let mut db = controller.database();
+            db.set_account_limits(bob.as_u64(), 8 * 1024, 1_000_000, 1_000_000)
+                .unwrap();
+            db.set_account_limits(alice.as_u64(), 8 * 1024, 1_000_000, 1)
+                .unwrap();
+            pulsevm_core::resource_limits::ResourceLimitsManager::process_account_limit_updates(
+                &mut db,
+            )
+            .unwrap();
+            let measured = controller
+                .preflight_direct_for_mempool_with_usage(
+                    &make_heavy_tx(0),
+                    &TimePoint::now().into(),
+                    None,
+                )
+                .unwrap();
+            let (avail, _) =
+                pulsevm_core::resource_limits::ResourceLimitsManager::get_account_cpu_limit(
+                    &db,
+                    &alice,
+                    Some(pulsevm_constants::MAXIMUM_ELASTIC_RESOURCE_MULTIPLIER),
+                )
+                .unwrap();
+            let min_cpu = db.chain_config().unwrap().min_transaction_cpu_usage as u64;
+            (measured, min_cpu, avail as u64)
+        };
+        assert!(
+            measured_cpu > min_cpu * 2,
+            "heavy tx ({measured_cpu}) must cost > 2x min_cpu ({min_cpu})"
+        );
+
+        let expected_fit = (alice_limit / measured_cpu) as usize;
+        let min_cpu_fit = (alice_limit / min_cpu) as usize;
+        assert!(
+            expected_fit >= 1 && min_cpu_fit > expected_fit,
+            "limit {alice_limit} should admit {expected_fit} heavy txs vs {min_cpu_fit} under min_cpu"
+        );
+
+        for i in 1..=expected_fit {
+            assert!(
+                service
+                    .admit_transaction(make_heavy_tx(i as u16))
+                    .await
+                    .unwrap(),
+                "push {i}/{expected_fit} within measured CPU window must be admitted"
+            );
+        }
+
+        // The next push would pass a `min_cpu`-only reservation check, but
+        // must be refused because queued measured CPU exhausts `alice`'s window.
+        let (code, body) = nodeos_response(
+            &service,
+            "/v1/chain/push_transaction",
+            &push_body(&make_heavy_tx((expected_fit + 1) as u16)),
         )
         .await;
         assert_typed(code, &body, 500, 3_080_004, "tx_cpu_usage_exceeded");

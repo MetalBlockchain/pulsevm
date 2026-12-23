@@ -185,9 +185,9 @@ failure and a body `code` equal to it:
 | Empty body on a route that takes parameters (every route except `get_info`, `get_activated_protocol_features`, `get_consensus_parameters`, `get_producer_schedule`): nothing, or `{}` with only spaces or tabs inside, after trimming spaces. `get_transaction_id` and `get_transaction_status` count only a zero-length body | 400 | `invalid_http_request` (3200006), "A Request body is required" |
 | Unknown account (`get_account`, `get_abi`, `get_raw_abi`, `get_code_hash`, a token or table contract) | 400 | `account_query_exception` (3060002) |
 | Block not held by this node (below the first block it has, or in the future) | 400 | `unknown_block_exception` (3100002) |
-| `get_block`, `get_block_header`, `get_raw_block`: `block_num_or_id` that is a number past 2^32, a negative number (as Leap, which wraps it to a block number nobody has), or hex shorter than a block id | 400 | `unknown_block_exception` (3100002) |
+| `get_block`, `get_block_header`, `get_raw_block`, `get_block_info`: numeric `block_num` / `block_num_or_id` past 2^32 or negative (wraps in fc to a block nobody has), or hex shorter than a block id | 400 | `unknown_block_exception` (3100002) |
 | `get_block`, `get_block_header`, `get_raw_block`: `block_num_or_id` that is empty, longer than 64 characters, or neither a number nor hex | 500 | `block_id_type_exception` (3010008) |
-| `get_block_info` with a `block_num` that is not a number (a block id, say) | 400 | `invalid_http_request` (3200006) |
+| `get_block_info` with a `block_num` that is not a numeric integer (a block id or non-numeric text, say) | 400 | `invalid_http_request` (3200006) |
 | Keys do not satisfy the declared authorization (`get_required_keys`) | 401 | `unsatisfied_authorization` (3090003) |
 | Keys do not satisfy the declared authorization (a push route) | 500 | `unsatisfied_authorization` (3090003) |
 | Contract `eosio_assert` failure | 500 | `eosio_assert_message_exception` (3050003) |

@@ -1111,7 +1111,13 @@ impl MempoolAdmissionState {
                 && let Some(pending) = pending_payer_usage
                 && pending.tx_count > 0
             {
-                let p_cpu = (pending.tx_count as u64).saturating_mul(min_cpu);
+                let p_cpu = if pending.cpu_points > 0 {
+                    pending
+                        .cpu_points
+                        .max((pending.tx_count as u64).saturating_mul(min_cpu))
+                } else {
+                    (pending.tx_count as u64).saturating_mul(min_cpu)
+                };
                 let p_net = (pending.tx_count as u64)
                     .saturating_mul(chain_config.base_per_transaction_net_usage as u64)
                     .saturating_add(pending.unprunable_bytes)
@@ -4199,6 +4205,23 @@ impl Controller {
         } else {
             self.verify_block_signature(block, signing_schedule, &parent_signing_state)?;
         }
+        // Surface duplicate-producer misconfiguration: if a peer block carries
+        // our configured `producer_name` (and is not a block this node already
+        // built/verified), warn loudly so operators spot two validators sharing
+        // one producer name immediately instead of silently rotating turns.
+        if let Some(node) = self.node_config.as_ref()
+            && node.block_production_enabled
+            && block.signed_block_header.header.producer == node.producer_name
+            && let Ok(block_id) = block.id()
+            && !self.verified_blocks.contains_key(&block_id)
+        {
+            error!(
+                "duplicate producer name detected: verified peer block {} (id {}) signed as our configured producer {}; ensure each validator uses a distinct producer_name",
+                block.block_num(),
+                block_id,
+                node.producer_name
+            );
+        }
         self.block_active_schedule = block_schedule;
         self.block_pending_schedule = block_schedule_state.pending;
 
@@ -5541,21 +5564,41 @@ impl Controller {
         transaction: &PackedTransaction,
         pending_block_timestamp: &BlockTimestamp,
     ) -> Result<(), ChainError> {
-        let direct = self.preflight_against_state(transaction, pending_block_timestamp, &[]);
+        self.preflight_direct_for_mempool_with_usage(transaction, pending_block_timestamp, None)
+            .map(|_| ())
+    }
+
+    /// Execute `transaction` speculatively against the preferred committed state
+    /// (with fallback to unpreferred verified blocks) and return the measured
+    /// billed CPU points so mempool admission can reserve the transaction's
+    /// actual expected CPU cost against `pending_payer_usage`.
+    pub fn preflight_direct_for_mempool_with_usage(
+        &mut self,
+        transaction: &PackedTransaction,
+        pending_block_timestamp: &BlockTimestamp,
+        pending_payer_usage: Option<crate::chain::mempool::PendingPayerUsage>,
+    ) -> Result<u64, ChainError> {
+        let direct = self.preflight_against_state(
+            transaction,
+            pending_block_timestamp,
+            &[],
+            pending_payer_usage,
+        );
         match direct {
-            Ok(()) => Ok(()),
+            Ok(cpu) => Ok(cpu),
             Err(error) if error.is_block_resource_exhausted() => Err(error),
             Err(direct_error) => {
                 let unpreferred = self.matching_unpreferred_verified_transactions(transaction);
                 if unpreferred.is_empty() {
                     return Err(direct_error);
                 }
-                match self.preflight_with_pending_for_mempool(
+                match self.preflight_with_pending_for_mempool_with_usage(
                     transaction,
                     pending_block_timestamp,
                     &unpreferred,
+                    pending_payer_usage,
                 ) {
-                    Ok(()) => Ok(()),
+                    Ok(cpu) => Ok(cpu),
                     Err(_) => Err(direct_error),
                 }
             }
@@ -5617,8 +5660,29 @@ impl Controller {
         pending_block_timestamp: &BlockTimestamp,
         pending: &[PackedTransaction],
     ) -> Result<(), ChainError> {
+        self.preflight_with_pending_for_mempool_with_usage(
+            transaction,
+            pending_block_timestamp,
+            pending,
+            None,
+        )
+        .map(|_| ())
+    }
+
+    pub fn preflight_with_pending_for_mempool_with_usage(
+        &mut self,
+        transaction: &PackedTransaction,
+        pending_block_timestamp: &BlockTimestamp,
+        pending: &[PackedTransaction],
+        pending_payer_usage: Option<crate::chain::mempool::PendingPayerUsage>,
+    ) -> Result<u64, ChainError> {
         let start = pending.len().saturating_sub(MAX_PREFLIGHT_POOL_REPLAY);
-        self.preflight_against_state(transaction, pending_block_timestamp, &pending[start..])
+        self.preflight_against_state(
+            transaction,
+            pending_block_timestamp,
+            &pending[start..],
+            pending_payer_usage,
+        )
     }
 
     /// Speculatively execute a transaction at push against the current state
@@ -5670,7 +5734,8 @@ impl Controller {
         transaction: &PackedTransaction,
         pending_block_timestamp: &BlockTimestamp,
         pending: &[PackedTransaction],
-    ) -> Result<(), ChainError> {
+        pending_payer_usage: Option<crate::chain::mempool::PendingPayerUsage>,
+    ) -> Result<u64, ChainError> {
         struct ArenaUndoGuard(Option<Database>);
         impl ArenaUndoGuard {
             fn start(db: Database) -> Self {
@@ -5749,7 +5814,52 @@ impl Controller {
             None,
         );
         outer_guard.undo();
-        result.map(|_| ())
+        // Enforce after rolling back the speculative session so `get_account_cpu_limit`
+        // reflects the pre-transaction quota without double-counting `measured_cpu`
+        // that `finalize()` recorded inside the rolled-back session.
+        result.and_then(|res| {
+            let measured_cpu = u64::from(res.billed_cpu_time_us);
+            if let Some(pending_usage) = pending_payer_usage
+                && pending_usage.tx_count > 0
+                && let Some(first_authorizer) = transaction.get_transaction().first_authorizer()
+            {
+                let payer = Name::new(first_authorizer);
+                let (cpu_limit, _) = ResourceLimitsManager::get_account_cpu_limit(
+                    &self.db,
+                    &payer,
+                    Some(MAXIMUM_ELASTIC_RESOURCE_MULTIPLIER),
+                )?;
+                if cpu_limit >= 0 {
+                    let chain_config = self.db.chain_config()?;
+                    let min_cpu = chain_config.min_transaction_cpu_usage as u64;
+                    let cpu_window = self.db.get_account_cpu_usage_average_window()?;
+                    let net_window = self.db.get_account_net_usage_average_window()?;
+                    let bill = self.subjective_billing.get_bill(
+                        payer.as_u64(),
+                        pending_block_timestamp.slot(),
+                        cpu_window,
+                        net_window,
+                    );
+                    let queued_cpu = if pending_usage.cpu_points > 0 {
+                        pending_usage
+                            .cpu_points
+                            .max((pending_usage.tx_count as u64).saturating_mul(min_cpu))
+                    } else {
+                        (pending_usage.tx_count as u64).saturating_mul(min_cpu)
+                    };
+                    let remaining_cpu = (cpu_limit as u64)
+                        .saturating_sub(bill.cpu)
+                        .saturating_sub(queued_cpu);
+                    if remaining_cpu < measured_cpu {
+                        return Err(ChainError::TxCpuUsageExceeded(format!(
+                            "payer {} cannot afford the transaction: available CPU {} after queued mempool usage is below its {} cost",
+                            payer, remaining_cpu, measured_cpu
+                        )));
+                    }
+                }
+            }
+            Ok(measured_cpu)
+        })
     }
 
     /// Advisory execution with an explicit CPU budget in metering points.

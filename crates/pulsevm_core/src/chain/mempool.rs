@@ -71,19 +71,22 @@ pub struct PendingPayerUsage {
     pub tx_count: usize,
     pub unprunable_bytes: u64,
     pub prunable_bytes: u64,
+    pub cpu_points: u64,
 }
 
 impl PendingPayerUsage {
-    fn add(&mut self, unprunable: u64, prunable: u64) {
+    fn add(&mut self, unprunable: u64, prunable: u64, cpu_points: u64) {
         self.tx_count = self.tx_count.saturating_add(1);
         self.unprunable_bytes = self.unprunable_bytes.saturating_add(unprunable);
         self.prunable_bytes = self.prunable_bytes.saturating_add(prunable);
+        self.cpu_points = self.cpu_points.saturating_add(cpu_points);
     }
 
-    fn sub(&mut self, unprunable: u64, prunable: u64) {
+    fn sub(&mut self, unprunable: u64, prunable: u64, cpu_points: u64) {
         self.tx_count = self.tx_count.saturating_sub(1);
         self.unprunable_bytes = self.unprunable_bytes.saturating_sub(unprunable);
         self.prunable_bytes = self.prunable_bytes.saturating_sub(prunable);
+        self.cpu_points = self.cpu_points.saturating_sub(cpu_points);
     }
 }
 
@@ -96,6 +99,7 @@ struct EntryMeta {
     payer: Option<u64>,
     unprunable_bytes: u64,
     prunable_bytes: u64,
+    cpu_points: u64,
 }
 
 #[derive(Clone)]
@@ -292,7 +296,18 @@ impl Mempool {
         &mut self,
         transaction: PackedTransaction,
     ) -> Result<bool, MempoolError> {
-        self.try_add_transaction_at(transaction, TimePointSec::now())
+        self.try_add_transaction_at_with_cpu(transaction, TimePointSec::now(), 0)
+    }
+
+    /// Admit a transaction along with its preflighted CPU cost so the mempool
+    /// payer window reserves the transaction's actual expected CPU instead of
+    /// only the minimum floor.
+    pub fn try_add_transaction_with_cpu(
+        &mut self,
+        transaction: PackedTransaction,
+        cpu_points: u64,
+    ) -> Result<bool, MempoolError> {
+        self.try_add_transaction_at_with_cpu(transaction, TimePointSec::now(), cpu_points)
     }
 
     fn add_transaction_at(
@@ -309,6 +324,15 @@ impl Mempool {
         transaction: PackedTransaction,
         received_at: TimePointSec,
     ) -> Result<bool, MempoolError> {
+        self.try_add_transaction_at_with_cpu(transaction, received_at, 0)
+    }
+
+    fn try_add_transaction_at_with_cpu(
+        &mut self,
+        transaction: PackedTransaction,
+        received_at: TimePointSec,
+        cpu_points: u64,
+    ) -> Result<bool, MempoolError> {
         let signed_expiration = transaction
             .get_transaction()
             .header
@@ -319,10 +343,15 @@ impl Mempool {
                 .sec_since_epoch()
                 .saturating_add(DEFAULT_MEMPOOL_TRANSACTION_TTL_SECS),
         );
-        self.try_insert_with_deadline(Arc::new(transaction), expiration)
+        self.try_insert_with_deadline_and_cpu(Arc::new(transaction), expiration, cpu_points)
     }
 
-    fn insert_entry_meta(&mut self, transaction: Arc<PackedTransaction>, push_front: bool) {
+    fn insert_entry_meta_with_cpu(
+        &mut self,
+        transaction: Arc<PackedTransaction>,
+        push_front: bool,
+        cpu_points: u64,
+    ) {
         let id = *transaction.id();
         let (keys, mutates_account_or_auth) = extract_preflight_keys(&transaction);
         let payer = transaction.get_transaction().first_authorizer();
@@ -348,10 +377,11 @@ impl Mempool {
             self.account_or_auth_mutation_count += 1;
         }
         if let Some(payer) = payer {
-            self.payer_pending
-                .entry(payer)
-                .or_default()
-                .add(unprunable_bytes, prunable_bytes);
+            self.payer_pending.entry(payer).or_default().add(
+                unprunable_bytes,
+                prunable_bytes,
+                cpu_points,
+            );
         }
         self.meta_by_id.insert(
             id,
@@ -363,6 +393,7 @@ impl Mempool {
                 payer,
                 unprunable_bytes,
                 prunable_bytes,
+                cpu_points,
             },
         );
     }
@@ -390,17 +421,18 @@ impl Mempool {
         if let Some(payer) = meta.payer
             && let Some(usage) = self.payer_pending.get_mut(&payer)
         {
-            usage.sub(meta.unprunable_bytes, meta.prunable_bytes);
+            usage.sub(meta.unprunable_bytes, meta.prunable_bytes, meta.cpu_points);
             if usage.tx_count == 0 {
                 self.payer_pending.remove(&payer);
             }
         }
     }
 
-    fn try_insert_with_deadline(
+    fn try_insert_with_deadline_and_cpu(
         &mut self,
         transaction: Arc<PackedTransaction>,
         expiration: u32,
+        cpu_points: u64,
     ) -> Result<bool, MempoolError> {
         // A transaction we already hold is "already present" whether or not
         // the pool is full: re-gossip of an in-flight transaction must never
@@ -422,7 +454,7 @@ impl Mempool {
         let bounded_expiration = signed_expiration.min(expiration);
         self.expiration_by_id
             .insert(transaction.id().clone(), bounded_expiration);
-        self.insert_entry_meta(Arc::clone(&transaction), false);
+        self.insert_entry_meta_with_cpu(Arc::clone(&transaction), false, cpu_points);
         self.transactions_list.push_back(transaction);
         self.record_expiration(bounded_expiration);
         Ok(true)
@@ -463,7 +495,7 @@ impl Mempool {
                 .sec_since_epoch()
                 .saturating_add(DEFAULT_MEMPOOL_TRANSACTION_TTL_SECS)
         });
-        self.try_insert_with_deadline(Arc::new(transaction), expiration)
+        self.try_insert_with_deadline_and_cpu(Arc::new(transaction), expiration, 0)
             .unwrap_or(false)
     }
 
@@ -506,6 +538,7 @@ impl Mempool {
                     .unprunable_bytes
                     .saturating_add(usage.unprunable_bytes);
                 total.prunable_bytes = total.prunable_bytes.saturating_add(usage.prunable_bytes);
+                total.cpu_points = total.cpu_points.saturating_add(usage.cpu_points);
             }
         }
         total
@@ -759,13 +792,17 @@ impl Mempool {
                     .sec_since_epoch()
                     .min(now.saturating_add(DEFAULT_MEMPOOL_TRANSACTION_TTL_SECS))
             });
+            let cpu_points = older
+                .meta_by_id
+                .remove(&id)
+                .map_or(0, |meta| meta.cpu_points);
             let retry_not_before = older.retry_not_before.remove(&id);
             let retry_failures = older.retry_failures.remove(&id);
             if self.transactions_list.len() + self.reserved_ids.len() < MAX_MEMPOOL_SIZE
                 && self.transactions_map.insert(id)
             {
                 self.expiration_by_id.insert(id, expiration);
-                self.insert_entry_meta(Arc::clone(&transaction), true);
+                self.insert_entry_meta_with_cpu(Arc::clone(&transaction), true, cpu_points);
                 self.transactions_list.push_front(transaction);
                 self.record_expiration(expiration);
                 if let Some(not_before) = retry_not_before {
@@ -836,16 +873,22 @@ impl Mempool {
             self.record_expiration(expiration);
         }
 
-        self.meta_by_id.clear();
+        let old_meta = std::mem::take(&mut self.meta_by_id);
         self.key_index.clear();
         self.payer_pending.clear();
         self.account_or_auth_mutation_count = 0;
         self.front_seq = 0;
         self.back_seq = 0;
-        let entries: Vec<Arc<PackedTransaction>> =
-            self.transactions_list.iter().map(Arc::clone).collect();
-        for tx in entries {
-            self.insert_entry_meta(tx, false);
+        let entries: Vec<(Arc<PackedTransaction>, u64)> = self
+            .transactions_list
+            .iter()
+            .map(|tx| {
+                let cpu_points = old_meta.get(tx.id()).map_or(0, |meta| meta.cpu_points);
+                (Arc::clone(tx), cpu_points)
+            })
+            .collect();
+        for (tx, cpu_points) in entries {
+            self.insert_entry_meta_with_cpu(tx, false, cpu_points);
         }
     }
 
@@ -1405,14 +1448,18 @@ mod tests {
         let t1 = action_tx("eosio.token", "alice", vec![0; 16], 1);
         let t2 = action_tx("eosio.token", "alice", vec![0; 16], 2);
         mempool.add_transaction(t1.clone());
-        mempool.add_transaction(t2.clone());
+        mempool
+            .try_add_transaction_with_cpu(t2.clone(), 250_000)
+            .unwrap();
 
         let usage = mempool.payer_pending_usage(alice);
         assert_eq!(usage.tx_count, 2);
         assert!(usage.unprunable_bytes > 0);
+        assert_eq!(usage.cpu_points, 250_000);
 
         let mut batch = mempool.take_all();
         assert_eq!(mempool.payer_pending_usage(alice).tx_count, 2);
+        assert_eq!(mempool.payer_pending_usage(alice).cpu_points, 250_000);
         assert_eq!(
             batch.transactions_mut().pop_transaction().unwrap().id(),
             t1.id()
@@ -1420,8 +1467,10 @@ mod tests {
         mempool.finish_batch(batch);
 
         assert_eq!(mempool.payer_pending_usage(alice).tx_count, 1);
+        assert_eq!(mempool.payer_pending_usage(alice).cpu_points, 250_000);
         mempool.remove_transaction(t2.id());
         assert_eq!(mempool.payer_pending_usage(alice).tx_count, 0);
+        assert_eq!(mempool.payer_pending_usage(alice).cpu_points, 0);
     }
 
     #[test]

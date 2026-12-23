@@ -27,5 +27,20 @@ fn main() {
             .filter(|text| !text.is_empty())
             .unwrap_or_else(|| "unknown".to_owned())
     });
+    let full_id = std::env::var("PULSEVM_BUILD_FULL_ID")
+        .ok()
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| {
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .and_then(|out| String::from_utf8(out.stdout).ok())
+                .map(|text| text.trim().to_owned())
+                .filter(|text| !text.is_empty())
+                .unwrap_or_else(|| id.clone())
+        });
     println!("cargo:rustc-env=PULSEVM_BUILD_ID={id}");
+    println!("cargo:rustc-env=PULSEVM_BUILD_FULL_ID={full_id}");
 }
