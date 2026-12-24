@@ -35,14 +35,14 @@ pub const GENESIS_PROTOCOL_VERSION: ProtocolVersion = 1;
 pub const MIN_SUPPORTED_PROTOCOL_VERSION: ProtocolVersion = 1;
 
 /// Newest protocol version compiled into a normal production build.
-const STABLE_PROTOCOL_VERSION: ProtocolVersion = 4;
+const STABLE_PROTOCOL_VERSION: ProtocolVersion = 5;
 
 /// Newest protocol version compiled by the aggregate `nightly` Cargo feature.
 ///
 /// Advance this only after every unfinished implementation assigned to the new
 /// version is present and its `protocol_feature_*` Cargo flag is included by
 /// `nightly`. It may equal the stable version when no future feature exists.
-const NIGHTLY_PROTOCOL_VERSION: ProtocolVersion = 4;
+const NIGHTLY_PROTOCOL_VERSION: ProtocolVersion = 5;
 
 /// Newest protocol version this particular binary can execute.
 ///
@@ -82,6 +82,8 @@ pub enum ProtocolFeature {
     /// the refusal needs its own activation height to avoid rejecting blocks
     /// those releases already built. This does not touch `updateauth`.
     WebAuthnAuthorityKeys,
+    /// FIPS 204 account keys, signature envelopes, and WASM verification.
+    MlDsa,
 }
 
 /// A block height and protocol version that this binary has proved it can run.
@@ -124,6 +126,7 @@ impl ProtocolFeature {
             Self::WasmStartSection => 2,
             Self::CpuUnitsInPoints => 3,
             Self::WebAuthnAuthorityKeys => 4,
+            Self::MlDsa => 5,
         }
     }
 
@@ -362,9 +365,9 @@ mod tests {
         // These are deliberate release declarations, not values derived from
         // the condition under test. Change them only with the corresponding
         // stable/nightly implementation and boundary-test updates.
-        assert_eq!(STABLE_PROTOCOL_VERSION, 4);
-        assert_eq!(NIGHTLY_PROTOCOL_VERSION, 4);
-        assert_eq!(PROTOCOL_VERSION, 4);
+        assert_eq!(STABLE_PROTOCOL_VERSION, 5);
+        assert_eq!(NIGHTLY_PROTOCOL_VERSION, 5);
+        assert_eq!(PROTOCOL_VERSION, 5);
     }
 
     #[test]
@@ -373,6 +376,7 @@ mod tests {
         assert_eq!(ProtocolFeature::WasmStartSection.protocol_version(), 2);
         assert_eq!(ProtocolFeature::CpuUnitsInPoints.protocol_version(), 3);
         assert_eq!(ProtocolFeature::WebAuthnAuthorityKeys.protocol_version(), 4);
+        assert_eq!(ProtocolFeature::MlDsa.protocol_version(), 5);
     }
 
     #[test]
@@ -408,6 +412,24 @@ mod tests {
                     .feature_enabled(ProtocolFeature::WasmStartSection)
             );
         }
+    }
+
+    #[test]
+    fn mldsa_activates_at_version_five_only() {
+        let bytes = br#"{"protocol_upgrades":[{"protocol_version":5,"activation_height":100}]}"#;
+        let schedule = ProtocolUpgradeSchedule::from_upgrade_bytes(bytes).unwrap();
+        assert!(
+            !schedule
+                .execution_context(99)
+                .unwrap()
+                .feature_enabled(ProtocolFeature::MlDsa)
+        );
+        assert!(
+            schedule
+                .execution_context(100)
+                .unwrap()
+                .feature_enabled(ProtocolFeature::MlDsa)
+        );
     }
 
     #[test]
