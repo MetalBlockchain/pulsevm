@@ -5914,7 +5914,6 @@ mod tests {
                     .admit_transaction(make_heavy_tx(i as u16))
                     .await
                     .unwrap(),
-                "push {i}/{expected_fit} within measured CPU window must be admitted"
             );
         }
 
