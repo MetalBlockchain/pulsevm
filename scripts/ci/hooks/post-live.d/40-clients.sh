@@ -220,16 +220,35 @@ def refuse_everywhere(params, label, required_error, expected_name="transaction_
 
 def wait_included(txid, label):
     deadline = time.monotonic() + 60
+    block_num = None
     while time.monotonic() < deadline:
         status, body = post("/v1/chain/get_transaction_status", {"id": txid})
         state = body.get("status") if status == 200 else None
         if state == "included":
-            return
+            raw_num = body.get("block_num")
+            block_num = int(raw_num) if isinstance(raw_num, int) or (isinstance(raw_num, str) and raw_num.isdigit()) else None
+            break
         if state == "expired":
             detail = body.get("last_error") or json.dumps(body, sort_keys=True)
             fail(f"{label}: transaction {txid} ended {state}: {detail}")
         time.sleep(1)
-    fail(f"{label}: transaction {txid} never read included")
+    else:
+        fail(f"{label}: transaction {txid} never read included")
+    if block_num is None:
+        return
+    # A peer queried immediately after `base` accepts `block_num` can still be
+    # verifying or accepting that block, so wait for every node in
+    # `status_roots` to reach `block_num` before asserting state-dependent
+    # refusals against them.
+    for root in status_roots:
+        while time.monotonic() < deadline:
+            r_status, r_info = post("/v1/chain/get_info", {}, root=root)
+            head = r_info.get("head_block_num") if r_status == 200 else None
+            if isinstance(head, int) and head >= block_num:
+                break
+            time.sleep(0.25)
+        else:
+            fail(f"{label}: peer {root} never reached included block {block_num}")
 
 def write_evidence(suffix, doc):
     pathlib.Path(f"{evidence}.{suffix}").write_text(json.dumps(doc, indent=2) + "\n")
