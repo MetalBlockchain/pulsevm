@@ -220,7 +220,21 @@ pub struct RpcService {
     admission_metrics: Arc<AdmissionMetrics>,
     network_manager: Arc<RwLock<NetworkManager>>,
     transaction_statuses: Arc<StdRwLock<TransactionStatusStore>>,
+    /// Per-payer admission locks, sharded by `payer % PAYER_ADMISSION_SHARDS`.
+    ///
+    /// Admission reads the payer's queued usage, preflights, and only then
+    /// inserts. Two concurrent pushes for the same payer could both read the
+    /// same pre-insert usage and both pass, overfilling a window that only fits
+    /// one. Serializing admission per payer closes that window while leaving
+    /// distinct payers fully parallel. The lock is only ever taken before the
+    /// mempool/controller locks, never after, so it cannot deadlock against
+    /// block building or verification.
+    payer_admission_locks: Arc<Vec<tokio::sync::Mutex<()>>>,
 }
+
+/// Shards for [`RpcService::payer_admission_locks`]. A power of two so the
+/// modulo is a mask; 64 keeps unrelated payers from colliding in practice.
+const PAYER_ADMISSION_SHARDS: usize = 64;
 
 /// Give a transaction-path failure the nodeos exception type clients branch
 /// on. Anything unclassified stays an untyped error rather than being reported
@@ -254,6 +268,7 @@ pub(crate) fn admission_error(error: ChainError) -> ErrorObjectOwned {
             Some(&TX_CPU_USAGE_EXCEEDED)
         }
         ChainError::TransactionError(_)
+        | ChainError::SignatureRecoverError(_)
         | ChainError::MempoolFull(_)
         | ChainError::ApplyError(_)
         | ChainError::WasmRuntimeError(_)
@@ -287,16 +302,90 @@ fn is_pool_recoverable_error(error: &ChainError) -> bool {
         | ChainError::TxCpuUsageExceeded(_)
         | ChainError::TxNetUsageExceeded(_)
         | ChainError::AccountNameExists(_)
-        | ChainError::ActionValidationError(_) => false,
+        | ChainError::ActionValidationError(_)
+        // A signature that cannot be recovered is a property of the bytes the
+        // sender supplied, not of the state a pooled transaction could create:
+        // replaying the pool can never make it recover. Replaying it anyway
+        // costs a full pool scan and re-execution for every malformed push.
+        | ChainError::SignatureRecoverError(_) => false,
         ChainError::TransactionError(message) => {
             !message.starts_with("context-free actions cannot have authorizations")
                 && !message.starts_with("transaction must have at least one authorization")
                 && !message.starts_with("delay larger than 0 not supported")
                 && !message.starts_with("packed_transaction is too big")
                 && !message.starts_with("cannot bill CPU time less than the minimum")
+                && !is_unrecoverable_signature_message(message)
         }
         _ => true,
     }
+}
+
+/// The `ChainError::TransactionError` messages that signature recovery, the
+/// signature-count limit, and duplicate-key detection produce. They come from
+/// `SignedTransaction::recovered_authority_keys` and
+/// `Signature::recover_authority_key`, which wrap the `pulsevm_crypto` K1, R1
+/// and WebAuthn errors verbatim, so the prefixes below cover every one of them.
+/// A transaction carrying one of these can never be admitted by replaying the
+/// pool, so it must not trigger a pool scan.
+const UNRECOVERABLE_SIGNATURE_MESSAGE_PREFIXES: &[&str] = &[
+    // `SignedTransaction::check_signature_count` / `duplicate_signature_key`.
+    "transaction has ",
+    "transaction includes more than one signature signed using the same key",
+    // `Signature::from_str` parse failures.
+    "failed to parse K1 signature: ",
+    "failed to parse R1 signature: ",
+    "failed to parse WebAuthn signature: ",
+    "unsupported signature type",
+    // `Signature::recover_public_key` on a non-K1 signature.
+    "R1/WebAuthn signatures are not valid for this K1-only intrinsic",
+    // `K1Error` (`pulsevm_crypto::k1`).
+    "invalid key prefix",
+    "invalid base58 data",
+    "invalid data length",
+    "checksum mismatch",
+    "unexpected key type tag",
+    "signature header ",
+    "signature is not canonical",
+    "secp256k1 error: ",
+    // `R1Error` (`pulsevm_crypto::r1`).
+    "invalid R1 compact-signature header",
+    "invalid R1 compact-signature recovery id",
+    "invalid R1 compact signature",
+    "non-canonical high-S R1 signature",
+    "failed to recover R1 public key",
+    "recovered R1 public key has invalid length",
+    "invalid R1 packed signature length",
+    "unexpected packed signature type",
+    "invalid R1 signature prefix",
+    "invalid R1 signature: ",
+    // `WebAuthnError` (`pulsevm_crypto::webauthn`).
+    "failed to parse WebAuthn client-data JSON",
+    "WebAuthn client data is not an object",
+    "WebAuthn client data has no string challenge",
+    "WebAuthn client data has no string origin",
+    "WebAuthn client data has no string type",
+    "WebAuthn signature type is not an assertion",
+    "invalid WebAuthn challenge encoding",
+    "wrong WebAuthn challenge",
+    "WebAuthn origin must begin with https://",
+    "WebAuthn RP ID cannot be empty",
+    "WebAuthn authenticator data is shorter than 37 bytes",
+    "WebAuthn RP-ID hash does not match origin",
+    "trailing bytes in WebAuthn signature",
+    "WebAuthn client-data is not UTF-8",
+    "WebAuthn varuint ",
+    "truncated WebAuthn signature",
+    "invalid WebAuthn signature prefix",
+    "invalid WebAuthn base58 data",
+    "WebAuthn base58 data is too short",
+    "WebAuthn signature checksum mismatch",
+    "trailing WebAuthn signature bytes",
+];
+
+fn is_unrecoverable_signature_message(message: &str) -> bool {
+    UNRECOVERABLE_SIGNATURE_MESSAGE_PREFIXES
+        .iter()
+        .any(|prefix| message.starts_with(prefix))
 }
 
 fn is_pre_execution_auth_or_account_error(error: &ChainError) -> bool {
@@ -623,6 +712,11 @@ impl RpcService {
             admission_metrics: Arc::new(AdmissionMetrics::default()),
             network_manager,
             transaction_statuses: Arc::new(StdRwLock::new(TransactionStatusStore::default())),
+            payer_admission_locks: Arc::new(
+                (0..PAYER_ADMISSION_SHARDS)
+                    .map(|_| tokio::sync::Mutex::new(()))
+                    .collect(),
+            ),
         }
     }
 
@@ -785,6 +879,22 @@ impl RpcService {
         &self,
         packed_trx: PackedTransaction,
     ) -> Result<bool, ChainError> {
+        // Serialize admission per payer. The check below reads the payer's
+        // queued usage, preflights, and only then inserts; without this lock two
+        // concurrent pushes for one payer both read the same pre-insert usage
+        // and both pass, admitting more than the window can execute. The lock is
+        // taken before any mempool/controller lock and released when this
+        // function returns, so distinct payers stay fully parallel and block
+        // building/verification (which never takes it) cannot deadlock.
+        let payer_lock = packed_trx
+            .get_transaction()
+            .first_authorizer()
+            .map(|payer| &self.payer_admission_locks[(payer as usize) % PAYER_ADMISSION_SHARDS]);
+        let _payer_guard = match payer_lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+
         // Expired transactions must not occupy a bounded mempool or make a
         // re-gossiped transaction look like a duplicate. Do this before the
         // membership check so a newly arrived transaction can reclaim stale
@@ -1165,17 +1275,29 @@ impl Drop for BatchGuard {
             return;
         };
         let unpublished = self.unpublished_block.take();
-        if unpublished.is_none()
-            && let Ok(mut mempool) = self.mempool.try_write()
-        {
+        // Fast path: when no other task holds the locks (the common case for a
+        // cancelled build), finish the batch — and discard the unpublished block
+        // — synchronously, so the pool is restored before `Drop` returns and no
+        // window exists in which the reservations are still held.
+        if let Some((controller, block_id)) = &unpublished {
+            if let (Ok(mut controller), Ok(mut mempool)) =
+                (controller.try_write(), self.mempool.try_write())
+            {
+                mempool.finish_batch(batch);
+                controller.discard_unpublished_built_block(block_id, &mut mempool);
+                return;
+            }
+        } else if let Ok(mut mempool) = self.mempool.try_write() {
             mempool.finish_batch(batch);
             return;
         }
         let mempool = self.mempool.clone();
-        // Cancelled mid-build while the mempool lock is busy (or after
-        // producing an unpublished block): finish the batch first so
-        // reservations are released, then discard the unpublished block and
-        // restore its included transactions.
+        // A lock is held elsewhere (a caller parked on `restore_batch`, or a
+        // build/verify in flight), so the restore cannot be done here without
+        // blocking `Drop` — which would deadlock a caller that holds the lock
+        // and is waiting for this future to finish. Hand it to the runtime
+        // instead: finish the batch first so reservations are released, then
+        // discard the unpublished block and restore its included transactions.
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 if let Some((controller, block_id)) = unpublished {
@@ -5923,6 +6045,418 @@ mod tests {
             &service,
             "/v1/chain/push_transaction",
             &push_body(&make_heavy_tx((expected_fit + 1) as u16)),
+        )
+        .await;
+        assert_typed(code, &body, 500, 3_080_004, "tx_cpu_usage_exceeded");
+    }
+
+    // Paul, 2026-12-22: two concurrent pushes for the same near-limit payer both
+    // read the same pre-insert queued usage and both passed, admitting more than
+    // the window can execute. Admission is now serialized per payer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_pushes_for_one_payer_cannot_overfill_its_cpu_window() {
+        use pulsevm_core::pulse_contract::SetCode;
+
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let contract = Name::from_str("cpurace").unwrap();
+        let alice = Name::from_str("alice").unwrap();
+        let bob = Name::from_str("bob").unwrap();
+        let alice_key = PrivateKey::random();
+
+        for (name, key) in [
+            ("cpurace", &genesis_key),
+            ("alice", &alice_key),
+            ("bob", &genesis_key),
+        ] {
+            assert!(
+                service
+                    .admit_transaction(newaccount_tx_with_auth_key(
+                        &genesis_key,
+                        key,
+                        name,
+                        &chain_id
+                    ))
+                    .await
+                    .unwrap()
+            );
+        }
+        let _block = build_and_accept(&service, &mempool).await;
+
+        let wat = r#"(module
+            (import "env" "sha256" (func $sha256 (param i32 i32 i32)))
+            (memory (export "memory") 1)
+            (func (export "apply") (param i64 i64 i64)
+                (local $i i32)
+                (loop $l
+                    (call $sha256 (i32.const 0) (i32.const 64) (i32.const 64))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br_if $l (i32.lt_u (local.get $i) (i32.const 12000)))
+                )
+            )
+        )"#;
+        let wasm = pulsevm_core::wat2wasm(wat).unwrap();
+        let exp = TimePointSec::new(TimePoint::now().sec_since_epoch() + 60);
+        let setcode_trx = SignedTransaction::new(
+            Transaction::new(
+                TransactionHeader::new(exp, 0, 0, 0u32.into(), 0, 0u32.into()),
+                vec![],
+                vec![Action::new(
+                    PULSE_NAME,
+                    Name::from_str("setcode").unwrap(),
+                    SetCode {
+                        account: contract,
+                        vm_type: 0,
+                        vm_version: 0,
+                        code: std::sync::Arc::new(wasm.into()),
+                    }
+                    .pack()
+                    .unwrap(),
+                    vec![PermissionLevel::new(
+                        contract.as_u64(),
+                        ACTIVE_NAME.as_u64(),
+                    )],
+                )],
+            ),
+            vec![],
+            vec![],
+        )
+        .sign(&genesis_key, &chain_id)
+        .unwrap();
+        assert!(
+            service
+                .admit_transaction(PackedTransaction::from_signed_transaction(setcode_trx).unwrap())
+                .await
+                .unwrap()
+        );
+        let _block = build_and_accept(&service, &mempool).await;
+
+        let make_heavy_tx = |nonce: u16| {
+            let trx = SignedTransaction::new(
+                Transaction::new(
+                    TransactionHeader::new(exp, nonce, 0, 0u32.into(), 0, 0u32.into()),
+                    vec![],
+                    vec![Action::new(
+                        contract,
+                        Name::from_str("work").unwrap(),
+                        vec![],
+                        vec![PermissionLevel::new(alice.as_u64(), ACTIVE_NAME.as_u64())],
+                    )],
+                ),
+                vec![],
+                vec![],
+            )
+            .sign(&alice_key, &chain_id)
+            .unwrap();
+            PackedTransaction::from_signed_transaction(trx).unwrap()
+        };
+
+        let (measured_cpu, alice_limit) = {
+            let mut controller = service.controller.write().await;
+            let mut db = controller.database();
+            // Bob holds almost all the weight, so alice's window is a small,
+            // finite share of the elastic limit rather than the whole of it.
+            db.set_account_limits(bob.as_u64(), 8 * 1024, 1_000_000, 1_000_000)
+                .unwrap();
+            db.set_account_limits(alice.as_u64(), 8 * 1024, 1_000_000, 1)
+                .unwrap();
+            pulsevm_core::resource_limits::ResourceLimitsManager::process_account_limit_updates(
+                &mut db,
+            )
+            .unwrap();
+            let measured = controller
+                .preflight_direct_for_mempool_with_usage(
+                    &make_heavy_tx(0),
+                    &TimePoint::now().into(),
+                    None,
+                )
+                .unwrap();
+            let (avail, _) =
+                pulsevm_core::resource_limits::ResourceLimitsManager::get_account_cpu_limit(
+                    &db,
+                    &alice,
+                    Some(pulsevm_constants::MAXIMUM_ELASTIC_RESOURCE_MULTIPLIER),
+                )
+                .unwrap();
+            (measured, avail as u64)
+        };
+        let expected_fit = (alice_limit / measured_cpu) as usize;
+        assert!(expected_fit >= 1);
+        assert!(expected_fit < 64);
+
+        // Fire many pushes at once. Without the per-payer lock every one of them
+        // reads an empty queued usage and passes.
+        let attempts = expected_fit + 8;
+        let mut pushes = Vec::new();
+        for i in 0..attempts {
+            let service = service.clone();
+            let tx = make_heavy_tx((i + 1) as u16);
+            pushes.push(tokio::spawn(
+                async move { service.admit_transaction(tx).await },
+            ));
+        }
+        let mut admitted = 0usize;
+        for push in pushes {
+            // A refusal is the expected outcome for the pushes that do not fit;
+            // only a newly added transaction counts against the window.
+            if matches!(push.await.unwrap(), Ok(true)) {
+                admitted += 1;
+            }
+        }
+        assert_eq!(admitted, expected_fit);
+    }
+
+    // Paul, 2026-12-22: a malformed or unrecoverable signature is a property of
+    // the bytes the sender supplied, so replaying the pool can never make it
+    // recover. It must not trigger a pool scan.
+    #[tokio::test]
+    async fn unrecoverable_signature_push_does_not_replay_the_pool() {
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+
+        // Fill the pool with unrelated traffic so a replay would be visible.
+        for name in ["poola", "poolb", "poolc", "poold"] {
+            let tx = newaccount_tx(&genesis_key, &genesis_key, name, &chain_id);
+            assert!(service.admit_transaction(tx).await.unwrap());
+        }
+        assert_eq!(mempool.read().await.payer_pending_usage(0).tx_count, 0);
+
+        // A well-formed `SIG_K1_` string whose payload is not a recoverable
+        // signature: it parses as base58 with a valid checksum, so it survives
+        // `pack_tx_compat`, and fails inside `recovered_authority_keys`.
+        let bad_signature =
+            "SIG_K1_111111111111111111111111111111111111111111111111111111111111111116uk5ne";
+        let signed = SignedTransaction::new(
+            Transaction::new(
+                TransactionHeader::new(
+                    TimePointSec::new(TimePoint::now().sec_since_epoch() + 60),
+                    0,
+                    0,
+                    0u32.into(),
+                    0,
+                    0u32.into(),
+                ),
+                vec![],
+                vec![Action::new(
+                    PULSE_NAME,
+                    Name::from_str("newaccount").unwrap(),
+                    vec![],
+                    vec![PermissionLevel::new(
+                        PULSE_NAME.as_u64(),
+                        ACTIVE_NAME.as_u64(),
+                    )],
+                )],
+            ),
+            vec![Signature::from_str(bad_signature).unwrap()],
+            vec![],
+        );
+        let packed = PackedTransaction::from_signed_transaction(signed).unwrap();
+
+        let error = service
+            .admit_transaction(packed)
+            .await
+            .expect_err("an unrecoverable signature must be refused");
+        assert!(
+            !is_pool_recoverable_error(&error),
+            "an unrecoverable signature must not be treated as pool-recoverable: {error}"
+        );
+
+        // The pool is untouched: no replay ran and nothing was admitted.
+        assert_eq!(mempool.read().await.payer_pending_usage(0).tx_count, 0);
+        assert!(mempool.read().await.has_transactions());
+    }
+
+    // Paul, 2026-12-22: a transaction deferred because the block ran out of CPU
+    // used to be re-queued with `cpu_points = 0`, so the payer's measured
+    // reservation decayed to the `min_transaction_cpu_usage` floor and a
+    // follow-up push that could never fit was admitted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn block_full_deferral_preserves_the_payers_measured_cpu_reservation() {
+        use pulsevm_core::pulse_contract::SetCode;
+
+        // A block budget that fits one heavy transaction but not two.
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let contract = Name::from_str("cpufull").unwrap();
+        let alice = Name::from_str("alice").unwrap();
+        let bob = Name::from_str("bob").unwrap();
+        let alice_key = PrivateKey::random();
+
+        for (name, key) in [
+            ("cpufull", &genesis_key),
+            ("alice", &alice_key),
+            ("bob", &genesis_key),
+        ] {
+            assert!(
+                service
+                    .admit_transaction(newaccount_tx_with_auth_key(
+                        &genesis_key,
+                        key,
+                        name,
+                        &chain_id
+                    ))
+                    .await
+                    .unwrap()
+            );
+        }
+        let _block = build_and_accept(&service, &mempool).await;
+
+        let wat = r#"(module
+            (import "env" "sha256" (func $sha256 (param i32 i32 i32)))
+            (memory (export "memory") 1)
+            (func (export "apply") (param i64 i64 i64)
+                (local $i i32)
+                (loop $l
+                    (call $sha256 (i32.const 0) (i32.const 64) (i32.const 64))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br_if $l (i32.lt_u (local.get $i) (i32.const 80)))
+                )
+            )
+        )"#;
+        let wasm = pulsevm_core::wat2wasm(wat).unwrap();
+        let exp = TimePointSec::new(TimePoint::now().sec_since_epoch() + 60);
+        let setcode_trx = SignedTransaction::new(
+            Transaction::new(
+                TransactionHeader::new(exp, 0, 0, 0u32.into(), 0, 0u32.into()),
+                vec![],
+                vec![Action::new(
+                    PULSE_NAME,
+                    Name::from_str("setcode").unwrap(),
+                    SetCode {
+                        account: contract,
+                        vm_type: 0,
+                        vm_version: 0,
+                        code: std::sync::Arc::new(wasm.into()),
+                    }
+                    .pack()
+                    .unwrap(),
+                    vec![PermissionLevel::new(
+                        contract.as_u64(),
+                        ACTIVE_NAME.as_u64(),
+                    )],
+                )],
+            ),
+            vec![],
+            vec![],
+        )
+        .sign(&genesis_key, &chain_id)
+        .unwrap();
+        assert!(
+            service
+                .admit_transaction(PackedTransaction::from_signed_transaction(setcode_trx).unwrap())
+                .await
+                .unwrap()
+        );
+        let _block = build_and_accept(&service, &mempool).await;
+
+        let make_heavy_tx = |nonce: u16| {
+            let trx = SignedTransaction::new(
+                Transaction::new(
+                    TransactionHeader::new(exp, nonce, 0, 0u32.into(), 0, 0u32.into()),
+                    vec![],
+                    vec![Action::new(
+                        contract,
+                        Name::from_str("work").unwrap(),
+                        vec![],
+                        vec![PermissionLevel::new(alice.as_u64(), ACTIVE_NAME.as_u64())],
+                    )],
+                ),
+                vec![],
+                vec![],
+            )
+            .sign(&alice_key, &chain_id)
+            .unwrap();
+            PackedTransaction::from_signed_transaction(trx).unwrap()
+        };
+
+        // Give alice a window that fits exactly two heavy transactions.
+        let (measured_cpu, alice_limit) = {
+            let mut controller = service.controller.write().await;
+            let mut db = controller.database();
+            db.set_account_limits(bob.as_u64(), 8 * 1024, 1_000_000, 600_000_000)
+                .unwrap();
+            db.set_account_limits(alice.as_u64(), 8 * 1024, 1_000_000, 1)
+                .unwrap();
+            pulsevm_core::resource_limits::ResourceLimitsManager::process_account_limit_updates(
+                &mut db,
+            )
+            .unwrap();
+            let measured = controller
+                .preflight_direct_for_mempool_with_usage(
+                    &make_heavy_tx(0),
+                    &TimePoint::now().into(),
+                    None,
+                )
+                .unwrap();
+            let (avail, _) =
+                pulsevm_core::resource_limits::ResourceLimitsManager::get_account_cpu_limit(
+                    &db,
+                    &alice,
+                    Some(pulsevm_constants::MAXIMUM_ELASTIC_RESOURCE_MULTIPLIER),
+                )
+                .unwrap();
+            (measured, avail as u64)
+        };
+        let expected_fit = (alice_limit / measured_cpu) as usize;
+        assert!(expected_fit >= 2);
+
+        // Shrink the block's CPU budget to one heavy transaction plus a little
+        // headroom, so the second one is deferred rather than executed.
+        {
+            let controller = service.controller.write().await;
+            let mut db = controller.database();
+            let config = db.chain_config().unwrap();
+            let mut shrunk = config.clone();
+            shrunk.max_block_cpu_usage = (measured_cpu * 3 / 2) as u32;
+            db.set_global_properties(&shrunk).unwrap();
+            let cpu = pulsevm_core::ElasticLimitParameters::new(
+                pulsevm_core::config::eos_percent(
+                    shrunk.max_block_cpu_usage as u64,
+                    shrunk.target_block_cpu_usage_pct,
+                ),
+                shrunk.max_block_cpu_usage as u64,
+                60_000 / 500,
+                pulsevm_constants::MAXIMUM_ELASTIC_RESOURCE_MULTIPLIER,
+                pulsevm_core::utils::make_ratio(99, 100),
+                pulsevm_core::utils::make_ratio(1000, 999),
+            );
+            let net = pulsevm_core::ElasticLimitParameters::new(
+                pulsevm_core::config::eos_percent(
+                    shrunk.max_block_net_usage as u64,
+                    shrunk.target_block_net_usage_pct,
+                ),
+                shrunk.max_block_net_usage as u64,
+                60_000 / 500,
+                pulsevm_constants::MAXIMUM_ELASTIC_RESOURCE_MULTIPLIER,
+                pulsevm_core::utils::make_ratio(99, 100),
+                pulsevm_core::utils::make_ratio(1000, 999),
+            );
+            pulsevm_core::resource_limits::ResourceLimitsManager::set_block_parameters(
+                &mut db, &cpu, &net,
+            )
+            .unwrap();
+        }
+
+        // Admit two heavy transactions, then build a block. The block budget
+        // fits only one, so the second is deferred.
+        assert!(service.admit_transaction(make_heavy_tx(1)).await.unwrap());
+        assert!(service.admit_transaction(make_heavy_tx(2)).await.unwrap());
+        let built = service.build_block().await.unwrap();
+        assert_eq!(
+            built.transactions.len(),
+            1,
+            "the small block budget must defer the second transaction"
+        );
+
+        // The deferred transaction must still reserve its measured CPU, so a
+        // follow-up push that would exceed the window is refused.
+        let usage = mempool.read().await.payer_pending_usage(alice.as_u64());
+        assert_eq!(usage.tx_count, 1);
+        assert_eq!(
+            usage.cpu_points, measured_cpu,
+            "the deferred transaction must keep its measured CPU reservation"
+        );
+        let (code, body) = nodeos_response(
+            &service,
+            "/v1/chain/push_transaction",
+            &push_body(&make_heavy_tx(3)),
         )
         .await;
         assert_typed(code, &body, 500, 3_080_004, "tx_cpu_usage_exceeded");

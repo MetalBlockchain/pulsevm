@@ -1,6 +1,7 @@
 use std::{
     collections::{
         BTreeMap,
+        BTreeSet,
         HashMap,
         HashSet,
         VecDeque,
@@ -69,6 +70,12 @@ impl std::fmt::Display for MempoolError {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PendingPayerUsage {
     pub tx_count: usize,
+    /// Transactions whose CPU cost was never measured (a deferred or
+    /// block-full transaction re-queued without its preflight cost). They still
+    /// reserve at least `min_transaction_cpu_usage` each, so a pool that mixes
+    /// measured and unmeasured entries must not let the measured total hide
+    /// them.
+    pub unmeasured_cpu_tx_count: usize,
     pub unprunable_bytes: u64,
     pub prunable_bytes: u64,
     pub cpu_points: u64,
@@ -77,6 +84,9 @@ pub struct PendingPayerUsage {
 impl PendingPayerUsage {
     fn add(&mut self, unprunable: u64, prunable: u64, cpu_points: u64) {
         self.tx_count = self.tx_count.saturating_add(1);
+        if cpu_points == 0 {
+            self.unmeasured_cpu_tx_count = self.unmeasured_cpu_tx_count.saturating_add(1);
+        }
         self.unprunable_bytes = self.unprunable_bytes.saturating_add(unprunable);
         self.prunable_bytes = self.prunable_bytes.saturating_add(prunable);
         self.cpu_points = self.cpu_points.saturating_add(cpu_points);
@@ -84,9 +94,23 @@ impl PendingPayerUsage {
 
     fn sub(&mut self, unprunable: u64, prunable: u64, cpu_points: u64) {
         self.tx_count = self.tx_count.saturating_sub(1);
+        if cpu_points == 0 {
+            self.unmeasured_cpu_tx_count = self.unmeasured_cpu_tx_count.saturating_sub(1);
+        }
         self.unprunable_bytes = self.unprunable_bytes.saturating_sub(unprunable);
         self.prunable_bytes = self.prunable_bytes.saturating_sub(prunable);
         self.cpu_points = self.cpu_points.saturating_sub(cpu_points);
+    }
+
+    /// The CPU this payer's queued transactions reserve: the measured total
+    /// plus `min_cpu` for every entry whose cost was never measured, and never
+    /// less than `min_cpu` per queued transaction. A pool holding one measured
+    /// heavy transaction and one zero-costed deferred transaction therefore
+    /// reserves `measured + min_cpu`, not just `measured`.
+    pub fn queued_cpu_points(&self, min_cpu: u64) -> u64 {
+        self.cpu_points
+            .saturating_add((self.unmeasured_cpu_tx_count as u64).saturating_mul(min_cpu))
+            .max((self.tx_count as u64).saturating_mul(min_cpu))
     }
 }
 
@@ -107,7 +131,7 @@ struct DetachedBatchSnapshot {
     batch_id: u64,
     transactions_list: VecDeque<Arc<PackedTransaction>>,
     meta_by_id: HashMap<Id, EntryMeta>,
-    key_index: HashMap<u64, VecDeque<Id>>,
+    key_index: HashMap<u64, BTreeSet<(i64, [u8; 32])>>,
     payer_pending: HashMap<u64, PendingPayerUsage>,
     account_or_auth_mutation_count: usize,
 }
@@ -221,7 +245,7 @@ pub struct Mempool {
     // Per-entry metadata and inverted key index for O(1) preflight dependency
     // matching without scanning unrelated pooled traffic.
     meta_by_id: HashMap<Id, EntryMeta>,
-    key_index: HashMap<u64, VecDeque<Id>>,
+    key_index: HashMap<u64, BTreeSet<(i64, [u8; 32])>>,
     payer_pending: HashMap<u64, PendingPayerUsage>,
     account_or_auth_mutation_count: usize,
     front_seq: i64,
@@ -366,12 +390,7 @@ impl Mempool {
             seq
         };
         for &key in &keys {
-            let bucket = self.key_index.entry(key).or_default();
-            if push_front {
-                bucket.push_front(id);
-            } else {
-                bucket.push_back(id);
-            }
+            self.key_index.entry(key).or_default().insert((seq, id.0.0));
         }
         if mutates_account_or_auth {
             self.account_or_auth_mutation_count += 1;
@@ -398,19 +417,19 @@ impl Mempool {
         );
     }
 
-    fn remove_entry_meta(&mut self, id: &Id, popped_from_front: bool) {
+    fn remove_entry_meta(&mut self, id: &Id, _popped_from_front: bool) {
         let Some(meta) = self.meta_by_id.remove(id) else {
             return;
         };
-        if popped_from_front {
-            for key in &meta.keys {
-                if let Some(bucket) = self.key_index.get_mut(key) {
-                    if bucket.front() == Some(id) {
-                        bucket.pop_front();
-                    }
-                    if bucket.is_empty() {
-                        self.key_index.remove(key);
-                    }
+        // The index is keyed by `(seq, id)`, so an entry is removed exactly
+        // wherever it sits. The old front-only pop left stale ids behind for
+        // every removal that was not the queue head, and those stale ids then
+        // consumed `matching_pending_for_preflight`'s scan budget.
+        for key in &meta.keys {
+            if let Some(bucket) = self.key_index.get_mut(key) {
+                bucket.remove(&(meta.seq, id.0.0));
+                if bucket.is_empty() {
+                    self.key_index.remove(key);
                 }
             }
         }
@@ -468,16 +487,29 @@ impl Mempool {
     /// deadline so a block builder that defers it can re-enqueue it without
     /// extending its local TTL.
     pub fn pop_transaction_with_deadline(&mut self) -> Option<(PackedTransaction, Option<u32>)> {
+        self.pop_transaction_with_deadline_and_cpu()
+            .map(|(transaction, expiration, _)| (transaction, expiration))
+    }
+
+    /// As [`Self::pop_transaction_with_deadline`], also returning the CPU cost
+    /// the transaction was admitted with. A builder that defers the transaction
+    /// hands that cost back to [`Self::requeue_deferred_with_cpu`] so the
+    /// payer's measured reservation survives the deferral instead of decaying
+    /// to the `min_transaction_cpu_usage` floor.
+    pub fn pop_transaction_with_deadline_and_cpu(
+        &mut self,
+    ) -> Option<(PackedTransaction, Option<u32>, u64)> {
         if let Some(transaction) = self.transactions_list.pop_front() {
             let id = *transaction.id();
             self.transactions_map.remove(&id);
+            let cpu_points = self.meta_by_id.get(&id).map_or(0, |meta| meta.cpu_points);
             self.remove_entry_meta(&id, true);
             let expiration = self.expiration_by_id.remove(&id);
             if let Some(expiration) = expiration {
                 self.remove_expiration(expiration);
             }
             let packed = Arc::unwrap_or_clone(transaction);
-            return Some((packed, expiration));
+            return Some((packed, expiration, cpu_points));
         }
 
         None
@@ -490,12 +522,23 @@ impl Mempool {
         transaction: PackedTransaction,
         original_expiration: Option<u32>,
     ) -> bool {
+        self.requeue_deferred_with_cpu(transaction, original_expiration, 0)
+    }
+
+    /// As [`Self::requeue_deferred`], restoring the CPU cost the transaction was
+    /// admitted with so a deferral does not shrink the payer's reservation.
+    pub fn requeue_deferred_with_cpu(
+        &mut self,
+        transaction: PackedTransaction,
+        original_expiration: Option<u32>,
+        cpu_points: u64,
+    ) -> bool {
         let expiration = original_expiration.unwrap_or_else(|| {
             TimePointSec::now()
                 .sec_since_epoch()
                 .saturating_add(DEFAULT_MEMPOOL_TRANSACTION_TTL_SECS)
         });
-        self.try_insert_with_deadline_and_cpu(Arc::new(transaction), expiration, 0)
+        self.try_insert_with_deadline_and_cpu(Arc::new(transaction), expiration, cpu_points)
             .unwrap_or(false)
     }
 
@@ -534,6 +577,9 @@ impl Mempool {
         for batch in &self.detached_batches {
             if let Some(usage) = batch.payer_pending.get(&payer) {
                 total.tx_count = total.tx_count.saturating_add(usage.tx_count);
+                total.unmeasured_cpu_tx_count = total
+                    .unmeasured_cpu_tx_count
+                    .saturating_add(usage.unmeasured_cpu_tx_count);
                 total.unprunable_bytes = total
                     .unprunable_bytes
                     .saturating_add(usage.unprunable_bytes);
@@ -611,7 +657,8 @@ impl Mempool {
 
             // Search live pool newest-first, then detached batches newest-first.
             if let Some(bucket) = self.key_index.get(&key) {
-                for candidate_id in bucket.iter().rev() {
+                for (_, candidate_bytes) in bucket.iter().rev() {
+                    let candidate_id = &Id::new(*candidate_bytes);
                     if inspected >= max_scan || matched.len() >= max_matches {
                         break;
                     }
@@ -639,7 +686,8 @@ impl Mempool {
                 let Some(bucket) = batch.key_index.get(&key) else {
                     continue;
                 };
-                for candidate_id in bucket.iter().rev() {
+                for (_, candidate_bytes) in bucket.iter().rev() {
+                    let candidate_id = &Id::new(*candidate_bytes);
                     if inspected >= max_scan || matched.len() >= max_matches {
                         break;
                     }
@@ -1506,5 +1554,117 @@ mod tests {
         let (keys, _) = extract_preflight_keys(&packed);
         assert!(keys.contains(&Name::from_str("my.contract").unwrap().as_u64()));
         assert!(keys.contains(&Name::from_str("alice").unwrap().as_u64()));
+    }
+
+    // Paul, 2026-12-22: a deferred transaction re-queued without its measured
+    // CPU used to decay to the `min_transaction_cpu_usage` floor, so a payer
+    // whose window was already reserved by measured transactions could admit
+    // more work than it could ever execute.
+    #[test]
+    fn pop_and_requeue_with_cpu_preserves_the_payers_measured_reservation() {
+        use crate::chain::name::Name;
+        use std::str::FromStr;
+
+        let alice = Name::from_str("alice").unwrap().as_u64();
+        let mut mempool = Mempool::new();
+        let t = action_tx("eosio.token", "alice", vec![0; 16], 1);
+        assert!(
+            mempool
+                .try_add_transaction_with_cpu(t.clone(), 250_000)
+                .unwrap()
+        );
+        assert_eq!(mempool.payer_pending_usage(alice).cpu_points, 250_000);
+
+        let mut batch = mempool.take_all();
+        let (popped, deadline, cpu_points) = batch
+            .transactions_mut()
+            .pop_transaction_with_deadline_and_cpu()
+            .unwrap();
+        assert_eq!(cpu_points, 250_000);
+        assert_eq!(
+            batch.transactions_mut().payer_pending_usage(alice).tx_count,
+            0
+        );
+        assert!(
+            batch
+                .transactions_mut()
+                .requeue_deferred_with_cpu(popped, deadline, cpu_points)
+        );
+        mempool.finish_batch(batch);
+
+        let usage = mempool.payer_pending_usage(alice);
+        assert_eq!(usage.tx_count, 1);
+        assert_eq!(usage.cpu_points, 250_000);
+        assert_eq!(usage.unmeasured_cpu_tx_count, 0);
+    }
+
+    // A pool mixing one measured heavy transaction with one zero-costed
+    // (deferred or block-full) transaction must reserve `measured + min_cpu`,
+    // not just `measured`: the old `cpu_points.max(tx_count * min_cpu)` let the
+    // measured total hide the unmeasured entry.
+    #[test]
+    fn mixed_measured_and_unmeasured_pool_reserves_measured_plus_min_cpu() {
+        use crate::chain::name::Name;
+        use std::str::FromStr;
+
+        const MIN_CPU: u64 = 100_000;
+        let alice = Name::from_str("alice").unwrap().as_u64();
+        let mut mempool = Mempool::new();
+        let heavy = action_tx("eosio.token", "alice", vec![0; 16], 1);
+        let unmeasured = action_tx("eosio.token", "alice", vec![0; 16], 2);
+        assert!(
+            mempool
+                .try_add_transaction_with_cpu(heavy.clone(), 900_000)
+                .unwrap()
+        );
+        assert!(mempool.try_add_transaction(unmeasured.clone()).unwrap());
+
+        let usage = mempool.payer_pending_usage(alice);
+        assert_eq!(usage.tx_count, 2);
+        assert_eq!(usage.cpu_points, 900_000);
+        assert_eq!(usage.unmeasured_cpu_tx_count, 1);
+        assert_eq!(usage.queued_cpu_points(MIN_CPU), 900_000 + MIN_CPU);
+
+        // Removing the unmeasured entry releases exactly its floor.
+        mempool.remove_transaction(unmeasured.id());
+        let usage = mempool.payer_pending_usage(alice);
+        assert_eq!(usage.unmeasured_cpu_tx_count, 0);
+        assert_eq!(usage.queued_cpu_points(MIN_CPU), 900_000);
+    }
+
+    // The inverted key index used to keep stale ids for every removal that was
+    // not the queue head, and `matching_pending_for_preflight` charged those
+    // stale ids against its scan budget.
+    #[test]
+    fn removing_a_transaction_at_a_non_zero_index_leaves_no_stale_key_index_entries() {
+        use crate::chain::name::Name;
+        use std::str::FromStr;
+
+        let y_bytes = Name::from_str("y").unwrap().as_u64().to_le_bytes().to_vec();
+        let mut mempool = Mempool::new();
+        let first = action_tx("eosio.token", "funder", y_bytes.clone(), 1);
+        let second = action_tx("eosio.token", "funder", y_bytes.clone(), 2);
+        assert!(mempool.add_transaction(first.clone()));
+        assert!(mempool.add_transaction(second.clone()));
+
+        // `second` sits at index 1, so the old front-only pop left it indexed.
+        mempool.remove_transaction(second.id());
+        let funder = Name::from_str("funder").unwrap().as_u64();
+        let bucket = mempool
+            .key_index
+            .get(&funder)
+            .expect("the surviving transaction is still indexed");
+        assert_eq!(bucket.len(), 1);
+        assert_eq!(
+            bucket.iter().next().map(|(_, bytes)| *bytes),
+            Some(first.id().0.0)
+        );
+
+        // A dependent target finds the survivor with a one-candidate budget:
+        // a stale id would have consumed it.
+        let target = action_tx("eosio.token", "y", vec![], 3);
+        let matched = mempool.matching_pending_for_preflight(&target, 1, 8);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id(), first.id());
     }
 }

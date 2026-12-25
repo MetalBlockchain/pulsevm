@@ -358,7 +358,7 @@ if [[ "${1:-}" == "--cutpoint-run" ]]; then
                     # a cutpoint restart; verify durable inclusion from the
                     # recovered block history via peer block_num.
                     bnum="$(rpc "$(node_url "$PEER")" pulsevm.getTransactionStatus "{\"tx_id\":\"$tx\"}" 2>/dev/null | jq -r '.result.block_num // empty' 2>/dev/null || true)"
-                    if [[ -n "$bnum" ]] && rpc "$(node_url "$VICTIM")" pulsevm.getBlock "{\"block_num\":$bnum}" 2>/dev/null | jq -e --arg tx "$tx" 'any(.result.transactions[]?; (.id // .trx?.id // empty) == $tx)' >/dev/null 2>&1; then
+                    if [[ -n "$bnum" ]] && rpc "$(node_url "$VICTIM")" pulsevm.getBlock "{\"block_num_or_id\":\"$bnum\"}" 2>/dev/null | jq -e --arg tx "$tx" 'any(.result.transactions[]?; ((.trx.id? // .trx? // "") | tostring | ascii_downcase) == ($tx | ascii_downcase))' >/dev/null 2>&1; then
                         st="included"
                     fi
                 fi

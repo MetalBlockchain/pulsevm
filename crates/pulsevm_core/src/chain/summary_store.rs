@@ -89,6 +89,41 @@ pub struct SummaryStore {
     entries: Mutex<Vec<StoredSummary>>,
 }
 
+/// The outcome of reading a `.summary` file back.
+///
+/// The distinction matters at offer time: a summary whose files are genuinely
+/// gone or damaged must be dropped, but one that could not be read because the
+/// process was momentarily out of file descriptors (`EMFILE`/`ENFILE`) or a
+/// read was interrupted (`EINTR`) is still perfectly good, and dropping it
+/// would make this node offer a different height than its peers and lose the
+/// state-sync vote.
+enum LoadResult {
+    /// The pair is present and parses.
+    Loaded(Box<StoredSummary>),
+    /// The pair is genuinely absent, truncated, or malformed.
+    Missing,
+    /// The read failed for a reason that may not repeat.
+    Transient(std::io::Error),
+}
+
+/// Whether an I/O failure is a momentary condition rather than evidence that
+/// the file is gone or damaged.
+///
+/// `EMFILE` (24) and `ENFILE` (23) are the process/system file-descriptor
+/// limits; `EINTR` (4) is an interrupted read. All three are the same numbers
+/// on Linux and macOS, and none of them says anything about the file itself.
+fn is_transient_io_error(error: &std::io::Error) -> bool {
+    const EINTR: i32 = 4;
+    const ENFILE: i32 = 23;
+    const EMFILE: i32 = 24;
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::TimedOut
+    ) || matches!(error.raw_os_error(), Some(EINTR | ENFILE | EMFILE))
+}
+
 fn io_error(what: &str, path: &Path, error: impl std::fmt::Display) -> ChainError {
     ChainError::InternalError(format!("summary store: {what} {}: {error}", path.display()))
 }
@@ -126,8 +161,18 @@ impl SummaryStore {
             }
             // `Err(None)`: unreadable; `Err(Some(why))`: read, but fails its own check.
             let verdict = match Self::load(&dir, &path) {
-                None => Err(None),
-                Some(summary) => Self::check(&summary).map(|()| summary).map_err(Some),
+                LoadResult::Loaded(summary) => {
+                    Self::check(&summary).map(|()| *summary).map_err(Some)
+                }
+                LoadResult::Missing => Err(None),
+                // A transient read failure at startup is not evidence the pair
+                // is damaged; leave it alone and let the next start-up retry.
+                LoadResult::Transient(error) => {
+                    warn!(
+                        "kept state summary {name}: it could not be read ({error}); it is not offered until it can be read again"
+                    );
+                    continue;
+                }
             };
             if let Ok(summary) = verdict {
                 snapshots_with_valid_summaries.insert(summary.height);
@@ -235,8 +280,20 @@ impl SummaryStore {
         let (_, meta_name) = names(entry.height);
         let meta_path = self.dir.join(&meta_name);
         let problem = match Self::load(&self.dir, &meta_path) {
-            None => Some("its file is missing, incomplete or unreadable".to_string()),
-            Some(on_disk) => Self::check(&on_disk).err().or_else(|| {
+            LoadResult::Missing => {
+                Some("its file is missing, incomplete or unreadable".to_string())
+            }
+            LoadResult::Transient(error) => {
+                // The pair is intact; this read just failed. Dropping it here
+                // would make this node offer a different height than its peers
+                // and lose the state-sync vote, so keep it and try again on the
+                // next offer.
+                warn!(
+                    "kept state summary {meta_name}: it could not be re-read ({error}); it is not offered until it can be read again"
+                );
+                return false;
+            }
+            LoadResult::Loaded(on_disk) => Self::check(&on_disk).err().or_else(|| {
                 let same = on_disk.id == entry.id
                     && on_disk.bytes == entry.bytes
                     && on_disk.hash == entry.hash
@@ -259,12 +316,19 @@ impl SummaryStore {
 
     /// The newest summary at or below `max_height` whose files still pass
     /// their check, for offering to a peer. Damaged ones are dropped on the
-    /// way, so an older intact one is offered instead.
+    /// way, so an older intact one is offered instead. Summaries whose read
+    /// hit a transient I/O error are kept and skipped for this offer so the loop
+    /// never spins on the same entry.
     pub fn offer_newest_at_or_below(&self, max_height: u64) -> Option<StoredSummary> {
-        while let Some(entry) = self.newest_at_or_below(max_height) {
+        let mut upper_bound = max_height;
+        while let Some(entry) = self.newest_at_or_below(upper_bound) {
             if self.still_offerable(&entry) {
                 return Some(entry);
             }
+            upper_bound = match entry.height.checked_sub(1) {
+                Some(prev) => prev,
+                None => break,
+            };
         }
         None
     }
@@ -275,35 +339,71 @@ impl SummaryStore {
         self.at(height).filter(|entry| self.still_offerable(entry))
     }
 
-    fn load(dir: &Path, meta_path: &Path) -> Option<StoredSummary> {
-        let meta: Meta = serde_json::from_slice(&fs::read(meta_path).ok()?).ok()?;
+    fn load(dir: &Path, meta_path: &Path) -> LoadResult {
+        let meta_bytes = match fs::read(meta_path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return LoadResult::Missing;
+            }
+            Err(error) if is_transient_io_error(&error) => return LoadResult::Transient(error),
+            Err(_) => return LoadResult::Missing,
+        };
+        let Ok(meta) = serde_json::from_slice::<Meta>(&meta_bytes) else {
+            return LoadResult::Missing;
+        };
         let (snapshot_name, _) = names(meta.height);
         let snapshot = dir.join(snapshot_name);
-        if fs::metadata(&snapshot).ok()?.len() != meta.len {
-            return None;
+        match fs::metadata(&snapshot) {
+            Ok(metadata) if metadata.len() == meta.len => {}
+            Ok(_) => return LoadResult::Missing,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return LoadResult::Missing;
+            }
+            Err(error) if is_transient_io_error(&error) => return LoadResult::Transient(error),
+            Err(_) => return LoadResult::Missing,
         }
-        let id: [u8; 32] = hex::decode(&meta.id).ok()?.try_into().ok()?;
-        let hash: [u8; 32] = hex::decode(&meta.hash).ok()?.try_into().ok()?;
-        let chunk_merkle_leaves: Vec<[u8; 32]> = meta
+        let Some(id) = hex::decode(&meta.id)
+            .ok()
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        else {
+            return LoadResult::Missing;
+        };
+        let Some(hash) = hex::decode(&meta.hash)
+            .ok()
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        else {
+            return LoadResult::Missing;
+        };
+        let chunk_merkle_leaves: Option<Vec<[u8; 32]>> = meta
             .chunk_merkle_leaves
             .iter()
-            .map(|leaf| hex::decode(leaf).ok()?.try_into().ok())
-            .collect::<Option<_>>()?;
+            .map(|leaf| {
+                hex::decode(leaf)
+                    .ok()
+                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+            })
+            .collect();
+        let Some(chunk_merkle_leaves) = chunk_merkle_leaves else {
+            return LoadResult::Missing;
+        };
         // A meta file from before this field existed, or a truncated one,
         // leaves this empty or short: a pair this node cannot correctly answer
         // chunk requests for, no different from a size mismatch above.
         if chunk_merkle_leaves.len() as u64 != crate::chain::state_sync::chunk_count(meta.len) {
-            return None;
+            return LoadResult::Missing;
         }
-        Some(StoredSummary {
+        let Some(bytes) = hex::decode(&meta.summary).ok() else {
+            return LoadResult::Missing;
+        };
+        LoadResult::Loaded(Box::new(StoredSummary {
             height: meta.height,
             id: Id::new(id),
-            bytes: hex::decode(&meta.summary).ok()?,
+            bytes,
             hash,
             len: meta.len,
             chunk_merkle_leaves,
             snapshot,
-        })
+        }))
     }
 
     /// Write a built summary to disk and offer it. The snapshot is made durable

@@ -10,6 +10,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=PULSEVM_BUILD_ID");
+    println!("cargo:rerun-if-env-changed=PULSEVM_BUILD_FULL_ID");
     println!("cargo:rerun-if-changed=../../.git/HEAD");
     println!("cargo:rerun-if-changed=../../.git/refs");
 

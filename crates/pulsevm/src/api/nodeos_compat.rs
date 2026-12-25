@@ -585,7 +585,7 @@ async fn handle_get_block_info(rpc_service: &RpcService, body: &str) -> (i32, St
         "id": block_id.to_string(),
         "timestamp": block.timestamp(),
         "producer": producer.to_string(),
-        "confirmed": 0,
+        "confirmed": header.confirmed,
         "previous": block.previous_id().to_string(),
         "transaction_mroot": transaction_mroot.to_string(),
         "action_mroot": action_mroot.to_string(),
@@ -595,8 +595,8 @@ async fn handle_get_block_info(rpc_service: &RpcService, body: &str) -> (i32, St
         // A hardcoded empty "SIG_K1_" fails WharfKit's checksum decode.
         "producer_signature": block.signed_block_header.signature.to_string(),
         "ref_block_prefix": ref_block_prefix,
-        "header_extensions": [],
-        "new_producers": Value::Null,
+        "header_extensions": extensions_json(&header.header_extensions),
+        "new_producers": header.new_producers,
     });
 
     (200, block_info.to_string())

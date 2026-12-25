@@ -794,6 +794,11 @@ pub struct Controller {
     // Local-only CPU/NET retained for transactions whose consensus state was
     // rolled back after an execution failure.
     subjective_billing: SharedSubjectiveBilling,
+
+    // `(producer, signer)` pairs already reported as a duplicate producer name,
+    // so a misconfigured fleet logs the error once per offending pair instead of
+    // on every peer block it verifies. Not consensus state.
+    logged_duplicate_producers: HashSet<(Name, PublicKey)>,
 }
 
 /// Sealed-start activation gate state derived from the migration genesis and
@@ -1111,13 +1116,7 @@ impl MempoolAdmissionState {
                 && let Some(pending) = pending_payer_usage
                 && pending.tx_count > 0
             {
-                let p_cpu = if pending.cpu_points > 0 {
-                    pending
-                        .cpu_points
-                        .max((pending.tx_count as u64).saturating_mul(min_cpu))
-                } else {
-                    (pending.tx_count as u64).saturating_mul(min_cpu)
-                };
+                let p_cpu = pending.queued_cpu_points(min_cpu);
                 let p_net = (pending.tx_count as u64)
                     .saturating_mul(chain_config.base_per_transaction_net_usage as u64)
                     .saturating_add(pending.unprunable_bytes)
@@ -1707,6 +1706,7 @@ impl Controller {
             pending_chain: Vec::new(),
             blocks_executed: 0,
             subjective_billing: SharedSubjectiveBilling::default(),
+            logged_duplicate_producers: HashSet::new(),
         }
     }
 
@@ -3434,7 +3434,7 @@ impl Controller {
             .values()
             .flat_map(|b| b.transactions.iter().map(|r| *r.transaction_id()))
             .collect();
-        let mut deferred: Vec<(PackedTransaction, Option<u32>)> = Vec::new();
+        let mut deferred: Vec<(PackedTransaction, Option<u32>, u64)> = Vec::new();
 
         // Build on top of preferred: reconcile the pending chain so the database
         // holds the preferred state, reusing any already-executed prefix.
@@ -3693,9 +3693,11 @@ impl Controller {
 
         // Get transactions from the mempool
         let mut rejected_input_transaction = false;
-        while let Some((transaction, original_deadline)) = mempool.pop_transaction_with_deadline() {
+        while let Some((transaction, original_deadline, cpu_points)) =
+            mempool.pop_transaction_with_deadline_and_cpu()
+        {
             if pending_tx_ids.contains(transaction.id()) {
-                deferred.push((transaction, original_deadline));
+                deferred.push((transaction, original_deadline, cpu_points));
                 continue;
             }
             // A transaction that failed against unchanged state is not retried
@@ -3703,7 +3705,7 @@ impl Controller {
             // every block cost 250-305 attempts per transaction and a tenfold
             // block rate for ten minutes (Paul, 2026-12-16).
             if !mempool.is_retryable(transaction.id(), block_height) {
-                deferred.push((transaction, original_deadline));
+                deferred.push((transaction, original_deadline, cpu_points));
                 continue;
             }
 
@@ -3737,9 +3739,11 @@ impl Controller {
                 // hit the same wall, so drain the pool without running them.
                 Err(e) if e.is_block_resource_exhausted() => {
                     db.arena_undo();
-                    deferred.push((transaction, original_deadline));
-                    while let Some(rest) = mempool.pop_transaction_with_deadline() {
-                        deferred.push(rest);
+                    deferred.push((transaction, original_deadline, cpu_points));
+                    while let Some((rest, rest_deadline, rest_cpu)) =
+                        mempool.pop_transaction_with_deadline_and_cpu()
+                    {
+                        deferred.push((rest, rest_deadline, rest_cpu));
                     }
                     break;
                 }
@@ -3770,15 +3774,17 @@ impl Controller {
                     // against has not changed yet, so the attempt would fail
                     // again and only cost the producer work.
                     mempool.defer_retry(transaction.id(), block_height);
-                    deferred.push((transaction, original_deadline));
+                    deferred.push((transaction, original_deadline, cpu_points));
                 }
             }
         }
 
         // Return deferred transactions to the mempool with their original local
-        // expiry deadline preserved.
-        for (tx, original_deadline) in deferred {
-            mempool.requeue_deferred(tx, original_deadline);
+        // expiry deadline and measured CPU cost preserved, so a deferral does
+        // not shrink the payer's reservation to the `min_transaction_cpu_usage`
+        // floor.
+        for (tx, original_deadline, cpu_points) in deferred {
+            mempool.requeue_deferred_with_cpu(tx, original_deadline, cpu_points);
         }
 
         let rejected_batch_without_deferred = rejected_input_transaction;
@@ -4001,7 +4007,7 @@ impl Controller {
         block: &SignedBlock,
         schedule: &ProducerSchedule,
         signing_state: &HeaderSigningState,
-    ) -> Result<(), ChainError> {
+    ) -> Result<PublicKey, ChainError> {
         let header = &block.signed_block_header.header;
         let digest = if self
             .node_config
@@ -4016,7 +4022,8 @@ impl Controller {
             .signed_block_header
             .signature
             .recover_public_key(&digest)?;
-        Self::verify_block_signer(block, schedule, &signer)
+        Self::verify_block_signer(block, schedule, &signer)?;
+        Ok(signer)
     }
 
     fn verify_block_signer(
@@ -4114,27 +4121,28 @@ impl Controller {
         validate_semantic_roots: bool,
         historical_replay: bool,
     ) -> Result<(), ChainError> {
-        if self.verified_blocks.contains_key(&block.id()?) {
+        let block_id = block.id()?;
+        if self.verified_blocks.contains_key(&block_id) {
             return Ok(());
         } else if let Some(block_log) = &self.block_log {
             if let Ok(existing_block) = block_log.read_block(block.block_num()) {
                 let existing_block = SignedBlock::read(existing_block.as_slice(), &mut 0)?;
 
-                if existing_block.id()? == block.id()? {
-                    self.verified_blocks.insert(block.id()?, block.clone());
+                if existing_block.id()? == block_id {
+                    self.verified_blocks.insert(block_id, block.clone());
                     warn!(
                         "block {} already exists in block log, skipping verification",
-                        block.id()?
+                        block_id
                     );
                     return Ok(());
                 } else {
                     warn!(
                         "block {} has same block number as existing block in block log but different id, rejecting",
-                        block.id()?
+                        block_id
                     );
                     return Err(ChainError::NetworkError(format!(
                         "block with id {} has same block number as existing block in block log but different id",
-                        block.id()?
+                        block_id
                     )));
                 }
             }
@@ -4200,20 +4208,26 @@ impl Controller {
                 .header
                 .validate_timestamp(&parent_timestamp, &now_timestamp)?;
         }
-        if let Some(signer) = recovered_signer {
+        let block_signer = if let Some(signer) = recovered_signer {
             Self::verify_block_signer(block, signing_schedule, signer)?;
+            signer.clone()
         } else {
-            self.verify_block_signature(block, signing_schedule, &parent_signing_state)?;
-        }
+            self.verify_block_signature(block, signing_schedule, &parent_signing_state)?
+        };
         // Surface duplicate-producer misconfiguration: if a peer block carries
         // our configured `producer_name` (and is not a block this node already
-        // built/verified), warn loudly so operators spot two validators sharing
-        // one producer name immediately instead of silently rotating turns.
+        // built/verified), report it loudly so operators spot two validators
+        // sharing one producer name immediately instead of silently rotating
+        // turns. Only producers report it: an API/history node also configures a
+        // `producer_name` but never signs, so it would flag every block. The
+        // report is emitted once per offending `(producer, signer)` pair, since
+        // a shared identity otherwise logs on every block forever.
         if let Some(node) = self.node_config.as_ref()
             && node.block_production_enabled
             && block.signed_block_header.header.producer == node.producer_name
-            && let Ok(block_id) = block.id()
-            && !self.verified_blocks.contains_key(&block_id)
+            && self
+                .logged_duplicate_producers
+                .insert((node.producer_name, block_signer))
         {
             error!(
                 "duplicate producer name detected: verified peer block {} (id {}) signed as our configured producer {}; ensure each validator uses a distinct producer_name",
@@ -4649,10 +4663,14 @@ impl Controller {
                 )))?
         };
 
-        // Add transactions back to the mempool
+        // Add transactions back to the mempool, restoring the CPU each was
+        // billed so a fork rollback does not shrink the payer's reservation.
         for receipt in &block.transactions {
             if let Some(transaction) = receipt.packed_trx() {
-                mempool.add_transaction(transaction.clone());
+                let _ = mempool.try_add_transaction_with_cpu(
+                    transaction.clone(),
+                    u64::from(receipt.cpu_usage_us()),
+                );
             }
         }
 
@@ -5840,13 +5858,7 @@ impl Controller {
                         cpu_window,
                         net_window,
                     );
-                    let queued_cpu = if pending_usage.cpu_points > 0 {
-                        pending_usage
-                            .cpu_points
-                            .max((pending_usage.tx_count as u64).saturating_mul(min_cpu))
-                    } else {
-                        (pending_usage.tx_count as u64).saturating_mul(min_cpu)
-                    };
+                    let queued_cpu = pending_usage.queued_cpu_points(min_cpu);
                     let remaining_cpu = (cpu_limit as u64)
                         .saturating_sub(bill.cpu)
                         .saturating_sub(queued_cpu);
@@ -6992,6 +7004,11 @@ impl Controller {
         }
 
         self.active_schedule = schedule;
+        // A snapshot carries only the active schedule. Any pending proposal this
+        // node held before the sync belongs to a chain it no longer follows, and
+        // promoting it on the next block would install a schedule the synced
+        // chain never proposed.
+        self.pending_schedule = None;
 
         self.last_accepted_block = block;
         self.last_accepted_block_id = block_id;

@@ -255,6 +255,27 @@ def schedule_version(head):
         return None
     return body["schedule_version"]
 
+def active_producer_names():
+    """The producer names in the active DPoS schedule, or None if unreadable."""
+    status, body = post("/v1/chain/get_producer_schedule", {})
+    if status != 200 or not isinstance(body, dict):
+        return None
+    active = body.get("active")
+    if not isinstance(active, dict):
+        return None
+    producers = active.get("producers")
+    if not isinstance(producers, list):
+        return None
+    names = []
+    for producer in producers:
+        if not isinstance(producer, dict):
+            return None
+        name = producer.get("producer_name")
+        if not isinstance(name, str):
+            return None
+        names.append(name)
+    return names
+
 def code_hash(account):
     status, body = post("/v1/chain/get_code",
                         {"account_name": account, "code_as_wasm": 0})
@@ -862,14 +883,23 @@ if case_name == "election-halt":
             versions.append(elected_version)
         if schedule_after is not None and schedule_after != versions[-1]:
             versions.append(schedule_after)
+        # #122 is only reproduced if the elected schedule genuinely dropped
+        # `eosio` from the active DPoS producers. Hardcoding this true let the
+        # judge pass vacuously when the election never removed the validator.
+        active_producers = active_producer_names()
+        validator_excluded = (
+            active_producers is not None and "eosio" not in active_producers
+        )
         election = {"blocks_in_2min_after_boundary": blocks,
                     "schedule_versions": versions,
                     "warn_refused_promotion": False,
                     "still_producing": blocks > 0,
                     "schedule_transition_observed": elected_version != initial_version,
-                    "validator_excluded_from_dpos": True,
+                    "validator_excluded_from_dpos": validator_excluded,
                     "wait_timeout_seconds": timeout_secs,
-                    "reproduces_122": True}
+                    "reproduces_122": bool(
+                        elected_version != initial_version and validator_excluded
+                    )}
         write_evidence("election.json", election)
         try:
             verdict = judge_election(election)

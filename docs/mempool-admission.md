@@ -53,10 +53,15 @@ copy.
 
 For a new packed transaction, `RpcService::admit_transaction` performs:
 
-1. Take the mempool read lock, reject a known ID, and determine whether expiry
+1. Take the per-payer admission lock (one of 64 shards keyed by the first
+   authorizer), so two concurrent pushes for the same payer cannot both read the
+   same pre-insert queued usage and both pass. Distinct payers stay parallel,
+   and the lock is only ever taken before the mempool/controller locks, so it
+   cannot deadlock against block building or verification.
+2. Take the mempool read lock, reject a known ID, and determine whether expiry
    pruning is necessary.
-2. If expiry is due, briefly take the write lock and remove expired entries.
-3. Clone the installed `MempoolAdmissionState` and run the cheap preflight on
+3. If expiry is due, briefly take the write lock and remove expired entries.
+4. Clone the installed `MempoolAdmissionState` and run the cheap preflight on
    Tokio's blocking pool. This avoids holding an async runtime worker for
    signature recovery and database reads. Preflight checks shape, lifetime,
    referenced accounts and permissions, then — before signature recovery — that
@@ -67,7 +72,7 @@ For a new packed transaction, `RpcService::admit_transaction` performs:
    transaction that could never be included is refused to the sender instead of
    occupying a pool slot and a block builder's time. Unlimited accounts (`-1`)
    pass, as at execution.
-4. Still on the blocking pool, take the controller write lock and execute the
+5. Still on the blocking pool, take the controller write lock and execute the
    transaction speculatively against the node's current state, rolling back the
    arena session on both success and failure. If that direct attempt fails with
    a state-dependent error, dependency-matched transactions from the node's
@@ -81,7 +86,7 @@ For a new packed transaction, `RpcService::admit_transaction` performs:
    failure is refused to the sender with the nodeos exception type for that
    failure and never enters the mempool. A transaction that is valid but does
    not fit the pending block is admitted: it belongs in a later block.
-5. Take the mempool write lock, prune if necessary, and atomically perform the
+6. Take the mempool write lock, prune if necessary, and atomically perform the
    final ID/capacity check and insertion. A full pool is an **error** to the
    sender (`mempool refused transaction: …`), not a silent "accepted": `issueTx`
    never answers with a tx id it will not build.
@@ -89,6 +94,16 @@ For a new packed transaction, `RpcService::admit_transaction` performs:
 The final insertion is intentionally the deduplication point. Several identical
 requests may complete preflight concurrently, but at most one becomes a pool
 entry.
+
+The payer's queued CPU reservation is the sum of the measured CPU of its pooled
+transactions plus `min_transaction_cpu_usage` for every entry whose cost was
+never measured (a deferred or block-full transaction re-queued without its
+preflight cost), and never less than `min_transaction_cpu_usage` per queued
+transaction (`PendingPayerUsage::queued_cpu_points`). A pool that mixes measured
+and unmeasured entries therefore reserves `measured + min_cpu`, not just
+`measured`. Deferral during block building and rollback of a rejected block both
+restore the measured CPU, so a deferral does not shrink the reservation to the
+floor.
 
 ### Submission and execution status
 
