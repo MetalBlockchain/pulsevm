@@ -7067,6 +7067,319 @@ impl Database {
     }
 }
 
+impl Database {
+    /// Enable code-hash-pinned XPR native handlers for this process-local
+    /// database handle and its clones. Intended only for the offline importer.
+    #[doc(hidden)]
+    pub fn enable_xpr_native_replay(&self) {
+        self.xpr_native_replay.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the offline importer explicitly enabled native XPR handlers.
+    #[doc(hidden)]
+    pub fn xpr_native_replay_enabled(&self) -> bool {
+        self.xpr_native_replay.load(Ordering::Relaxed)
+    }
+
+    /// Acquire a read view over the arena. The arena is `Arc`-backed with its own
+    /// interior synchronization, so the view is a cheap clone that carries no
+    /// borrow of `self`.
+    pub fn read(&self) -> Result<DbRead<'_>, ChainError> {
+        Ok(DbRead {
+            backend: self.backend.clone(),
+            dependency_recorder: self.dependency_recorder.clone(),
+            authority_cache: self.authority_cache.clone(),
+            _marker: std::marker::PhantomData,
+        })
+    }
+}
+
+/// Read view over the arena. Holds a cheap clone of the arena handle; the `'g`
+/// lifetime is retained for source compatibility with call sites that name it.
+pub struct DbRead<'g> {
+    backend: crate::backend::ChainDatabase,
+    dependency_recorder: Option<DependencyRecorder>,
+    authority_cache: Arc<Mutex<HashMap<Vec<u8>, Authority>>>,
+    _marker: std::marker::PhantomData<&'g ()>,
+}
+
+/// An owned snapshot of the consensus-visible fields execution reads off a
+/// permission, standing in for a chainbase `&PermissionObject` reference the
+/// arena can't hand back. Everything a caller used to pull off the object —
+/// its id, parent id, authority billable size, and the `(owner, name)` needed
+/// to name it and walk the satisfies tree — is captured here, so the read path
+/// no longer borrows into chainbase memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PermissionInfo {
+    owner: u64,
+    name: u64,
+    id: i64,
+    parent_id: i64,
+    auth_billable_size: i64,
+}
+
+impl PermissionInfo {
+    pub fn owner(&self) -> u64 {
+        self.owner
+    }
+
+    pub fn name(&self) -> u64 {
+        self.name
+    }
+
+    pub fn get_id(&self) -> i64 {
+        self.id
+    }
+
+    pub fn get_parent_id(&self) -> i64 {
+        self.parent_id
+    }
+
+    /// The RAM billed for this permission's authority.
+    pub fn authority_billable_size(&self) -> i64 {
+        self.auth_billable_size
+    }
+
+    /// Does this permission satisfy `other` — is it that same permission, its
+    /// immediate parent, or an ancestor up its parent chain. Resolved by name; see
+    /// [`DbRead::permission_satisfies_by_name`].
+    pub fn satisfies(&self, other: &PermissionInfo, db: &DbRead<'_>) -> Result<bool, ChainError> {
+        db.permission_satisfies_by_name(self.owner, self.name, other.owner, other.name)
+    }
+}
+
+impl<'g> DbRead<'g> {
+    fn decode_authority_cached(&self, blob: &[u8]) -> Result<Authority, ChainError> {
+        const MAX_CACHED_AUTHORITIES: usize = 4_096;
+
+        if let Some(authority) = self
+            .authority_cache
+            .lock()
+            .map_err(|_| ChainError::InternalError("authority cache lock poisoned".into()))?
+            .get(blob)
+            .cloned()
+        {
+            return Ok(authority);
+        }
+
+        let authority = decode_authority(blob)?;
+        let mut cache = self
+            .authority_cache
+            .lock()
+            .map_err(|_| ChainError::InternalError("authority cache lock poisoned".into()))?;
+        if cache.len() >= MAX_CACHED_AUTHORITIES {
+            cache.clear();
+        }
+        cache.insert(blob.to_vec(), authority.clone());
+        Ok(authority)
+    }
+
+    fn dependency_system_read(&self, key: SystemKey) {
+        if let Some(recorder) = &self.dependency_recorder {
+            recorder.exact_read(DependencyKey::System(key));
+        }
+    }
+
+    fn dependency_system_range_read(&self, key: SystemRangeKey) {
+        if let Some(recorder) = &self.dependency_recorder {
+            recorder.range_read(RangeDependency::System(key));
+        }
+    }
+
+    /// The full authority for `(actor, permission)` as an owned value, or `None`
+    /// if the permission doesn't exist.
+    ///
+    /// Authorization satisfaction reads the authority here as an owned value.
+    /// `decode_authority` is the inverse of the canonical encoding stored in the
+    /// permission row.
+    pub fn permission_authority(
+        &self,
+        actor: u64,
+        permission: u64,
+    ) -> Result<Option<Authority>, ChainError> {
+        self.dependency_system_read(SystemKey::Permission {
+            owner: actor,
+            name: permission,
+        });
+        let s = &self.backend;
+        return match s.permission_auth_blob(actor, permission) {
+            Some(blob) => Ok(Some(self.decode_authority_cached(&blob)?)),
+            None => Ok(None),
+        };
+    }
+
+    /// The permission's consensus id. `newaccount` reads the owner permission's
+    /// id here to parent the active permission on it.
+    pub fn permission_id(&self, owner: u64, perm_name: u64) -> Result<Option<i64>, ChainError> {
+        self.dependency_system_read(SystemKey::Permission {
+            owner,
+            name: perm_name,
+        });
+        let s = &self.backend;
+        return Ok(s.permission_cb_id(owner, perm_name));
+    }
+
+    /// The permission authority's `get_billable_size()` (the RAM a permission's
+    /// authority is charged), computed from the arena's stored auth blob and
+    /// served from the Rust database. newaccount bills this for the new
+    /// owner/active permissions.
+    pub fn permission_authority_billable_size(
+        &self,
+        owner: u64,
+        perm_name: u64,
+    ) -> Result<Option<i64>, ChainError> {
+        self.dependency_system_read(SystemKey::Permission {
+            owner,
+            name: perm_name,
+        });
+        let s = &self.backend;
+        return Ok(s
+            .permission_auth_blob(owner, perm_name)
+            .and_then(|blob| authority_blob_billable_size(&blob)));
+    }
+
+    /// Resolve a permission to the owned [`PermissionInfo`] execution reads,
+    /// without exposing an internal arena row reference.
+    pub fn find_permission_info(
+        &self,
+        actor: u64,
+        permission: u64,
+    ) -> Result<Option<PermissionInfo>, ChainError> {
+        self.dependency_system_read(SystemKey::Permission {
+            owner: actor,
+            name: permission,
+        });
+        let s = &self.backend;
+        return Ok(Self::arena_permission_info(s, actor, permission));
+    }
+
+    /// Build a [`PermissionInfo`] purely from the arena database, or `None` if the
+    /// permission is absent. Each field comes from the same arena accessor the
+    /// value-based reads already use, so the snapshot is consistent with them.
+    fn arena_permission_info(
+        s: &crate::backend::ChainDatabase,
+        owner: u64,
+        name: u64,
+    ) -> Option<PermissionInfo> {
+        let id = s.permission_cb_id(owner, name)?;
+        let (parent_id, _threshold) = s.permission(owner, name)?;
+        let auth_billable_size = s
+            .permission_auth_blob(owner, name)
+            .and_then(|blob| authority_blob_billable_size(&blob))?;
+        Some(PermissionInfo {
+            owner,
+            name,
+            id,
+            parent_id,
+            auth_billable_size,
+        })
+    }
+
+    /// Does permission `(owner_a, name_a)` satisfy `(owner_b, name_b)`. Named
+    /// counterpart to [`permission_satisfies_other_permission`] that walks the
+    /// arena's permission tree directly.
+    pub fn permission_satisfies_by_name(
+        &self,
+        owner_a: u64,
+        name_a: u64,
+        owner_b: u64,
+        name_b: u64,
+    ) -> Result<bool, ChainError> {
+        // The backend walks the permission parent tree. Depending on the whole
+        // owner's permission set is conservative, including absent parents and
+        // hierarchy changes without exposing arena-internal numeric row ids.
+        self.dependency_system_range_read(SystemRangeKey::PermissionsByOwner(owner_a));
+        if owner_b != owner_a {
+            self.dependency_system_range_read(SystemRangeKey::PermissionsByOwner(owner_b));
+        }
+        let s = &self.backend;
+        return s
+            .permission_satisfies(owner_a, name_a, owner_b, name_b)
+            .ok_or_else(|| {
+                ChainError::InternalError(
+                    "permission_satisfies: permission absent from arena".to_string(),
+                )
+            });
+    }
+
+    /// The `last_used` microsecond timestamp of a permission, by name.
+    pub fn permission_last_used_by_name(&self, owner: u64, name: u64) -> Result<i64, ChainError> {
+        self.dependency_system_read(SystemKey::Permission { owner, name });
+        self.dependency_system_read(SystemKey::PermissionUsage { owner, name });
+        let s = &self.backend;
+        return s.permission_last_used(owner, name).ok_or_else(|| {
+            ChainError::InternalError(
+                "permission_last_used: permission absent from arena".to_string(),
+            )
+        });
+    }
+
+    pub fn lookup_linked_permission(
+        &self,
+        account: u64,
+        code: u64,
+        requirement_type: u64,
+    ) -> Result<Option<u64>, ChainError> {
+        self.dependency_system_read(SystemKey::PermissionLink {
+            account,
+            code,
+            message_type: requirement_type,
+        });
+        let s = &self.backend;
+        return Ok(s.permission_link(account, code, requirement_type));
+    }
+}
+
+impl Default for Database {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            wal_recovery: WalRecovery::default(),
+            backend: crate::backend::ChainDatabase::new().expect("arena init"),
+            system_accounts: Arc::new(OnceLock::from(SystemAccountNames::default())),
+            native_system_contract: true,
+            native_system_contract_locked: false,
+            protocol_records: Arc::new(Mutex::new(Vec::new())),
+            dependency_recorder: None,
+            speculation_epoch: Arc::new(OnceLock::new()),
+            speculation_freeze: Arc::new(AtomicBool::new(false)),
+            authority_cache: Arc::new(Mutex::new(HashMap::new())),
+            xpr_native_replay: Arc::new(AtomicBool::new(false)),
+            historical_replay_compatibility: Arc::new(AtomicBool::new(false)),
+            xpr_native_rows: Arc::new(Mutex::new(XprNativeRowCache::default())),
+            xpr_native_sequences: Arc::new(Mutex::new(XprNativeSequenceCache::default())),
+            ram_usage_monitor: Arc::new(RamUsageMonitor::default()),
+        }
+    }
+}
+
+/// Install a physical snapshot into `db_path`, ready to be opened normally.
+///
+/// The envelope is validated (magic, version, checksum) before anything touches
+/// disk, so a corrupt transfer is rejected here rather than surfacing as a
+/// database-open failure. The payload is validated as an arena checkpoint in a
+/// sibling temporary file and atomically installed as `arena_state.bin`.
+///
+/// The caller must hold no open handle to `db_path` — this replaces the arena
+/// file wholesale. It is meant to run during bootstrap, before the controller
+/// opens the database. Returns the decoded header (notably the revision) so the
+/// caller can reconcile its block logs against the restored state.
+pub fn restore_snapshot(
+    db_path: &str,
+    snapshot: &[u8],
+) -> Result<crate::snapshot::SnapshotHeader, ChainError> {
+    let (header, payload) = crate::snapshot::decode(snapshot)?;
+    fs::create_dir_all(db_path)
+        .map_err(|e| ChainError::InternalError(format!("restore: create {db_path}: {e}")))?;
+    let dir = Path::new(db_path);
+    let file = dir.join(ARENA_STATE_FILE);
+    let staged = Database::stage_snapshot(dir, header, payload, None)?;
+    staged.persist(&file).map_err(|e| {
+        ChainError::InternalError(format!("restore: install {}: {}", file.display(), e.error))
+    })?;
+    Ok(header)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -8558,317 +8871,4 @@ mod tests {
         assert_eq!(report.range_read_count(), 0);
         assert_eq!(report.write_count(), 7);
     }
-}
-
-impl Database {
-    /// Enable code-hash-pinned XPR native handlers for this process-local
-    /// database handle and its clones. Intended only for the offline importer.
-    #[doc(hidden)]
-    pub fn enable_xpr_native_replay(&self) {
-        self.xpr_native_replay.store(true, Ordering::Relaxed);
-    }
-
-    /// Whether the offline importer explicitly enabled native XPR handlers.
-    #[doc(hidden)]
-    pub fn xpr_native_replay_enabled(&self) -> bool {
-        self.xpr_native_replay.load(Ordering::Relaxed)
-    }
-
-    /// Acquire a read view over the arena. The arena is `Arc`-backed with its own
-    /// interior synchronization, so the view is a cheap clone that carries no
-    /// borrow of `self`.
-    pub fn read(&self) -> Result<DbRead<'_>, ChainError> {
-        Ok(DbRead {
-            backend: self.backend.clone(),
-            dependency_recorder: self.dependency_recorder.clone(),
-            authority_cache: self.authority_cache.clone(),
-            _marker: std::marker::PhantomData,
-        })
-    }
-}
-
-/// Read view over the arena. Holds a cheap clone of the arena handle; the `'g`
-/// lifetime is retained for source compatibility with call sites that name it.
-pub struct DbRead<'g> {
-    backend: crate::backend::ChainDatabase,
-    dependency_recorder: Option<DependencyRecorder>,
-    authority_cache: Arc<Mutex<HashMap<Vec<u8>, Authority>>>,
-    _marker: std::marker::PhantomData<&'g ()>,
-}
-
-/// An owned snapshot of the consensus-visible fields execution reads off a
-/// permission, standing in for a chainbase `&PermissionObject` reference the
-/// arena can't hand back. Everything a caller used to pull off the object —
-/// its id, parent id, authority billable size, and the `(owner, name)` needed
-/// to name it and walk the satisfies tree — is captured here, so the read path
-/// no longer borrows into chainbase memory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PermissionInfo {
-    owner: u64,
-    name: u64,
-    id: i64,
-    parent_id: i64,
-    auth_billable_size: i64,
-}
-
-impl PermissionInfo {
-    pub fn owner(&self) -> u64 {
-        self.owner
-    }
-
-    pub fn name(&self) -> u64 {
-        self.name
-    }
-
-    pub fn get_id(&self) -> i64 {
-        self.id
-    }
-
-    pub fn get_parent_id(&self) -> i64 {
-        self.parent_id
-    }
-
-    /// The RAM billed for this permission's authority.
-    pub fn authority_billable_size(&self) -> i64 {
-        self.auth_billable_size
-    }
-
-    /// Does this permission satisfy `other` — is it that same permission, its
-    /// immediate parent, or an ancestor up its parent chain. Resolved by name; see
-    /// [`DbRead::permission_satisfies_by_name`].
-    pub fn satisfies(&self, other: &PermissionInfo, db: &DbRead<'_>) -> Result<bool, ChainError> {
-        db.permission_satisfies_by_name(self.owner, self.name, other.owner, other.name)
-    }
-}
-
-impl<'g> DbRead<'g> {
-    fn decode_authority_cached(&self, blob: &[u8]) -> Result<Authority, ChainError> {
-        const MAX_CACHED_AUTHORITIES: usize = 4_096;
-
-        if let Some(authority) = self
-            .authority_cache
-            .lock()
-            .map_err(|_| ChainError::InternalError("authority cache lock poisoned".into()))?
-            .get(blob)
-            .cloned()
-        {
-            return Ok(authority);
-        }
-
-        let authority = decode_authority(blob)?;
-        let mut cache = self
-            .authority_cache
-            .lock()
-            .map_err(|_| ChainError::InternalError("authority cache lock poisoned".into()))?;
-        if cache.len() >= MAX_CACHED_AUTHORITIES {
-            cache.clear();
-        }
-        cache.insert(blob.to_vec(), authority.clone());
-        Ok(authority)
-    }
-
-    fn dependency_system_read(&self, key: SystemKey) {
-        if let Some(recorder) = &self.dependency_recorder {
-            recorder.exact_read(DependencyKey::System(key));
-        }
-    }
-
-    fn dependency_system_range_read(&self, key: SystemRangeKey) {
-        if let Some(recorder) = &self.dependency_recorder {
-            recorder.range_read(RangeDependency::System(key));
-        }
-    }
-
-    /// The full authority for `(actor, permission)` as an owned value, or `None`
-    /// if the permission doesn't exist.
-    ///
-    /// Authorization satisfaction reads the authority here as an owned value.
-    /// `decode_authority` is the inverse of the canonical encoding stored in the
-    /// permission row.
-    pub fn permission_authority(
-        &self,
-        actor: u64,
-        permission: u64,
-    ) -> Result<Option<Authority>, ChainError> {
-        self.dependency_system_read(SystemKey::Permission {
-            owner: actor,
-            name: permission,
-        });
-        let s = &self.backend;
-        return match s.permission_auth_blob(actor, permission) {
-            Some(blob) => Ok(Some(self.decode_authority_cached(&blob)?)),
-            None => Ok(None),
-        };
-    }
-
-    /// The permission's consensus id. `newaccount` reads the owner permission's
-    /// id here to parent the active permission on it.
-    pub fn permission_id(&self, owner: u64, perm_name: u64) -> Result<Option<i64>, ChainError> {
-        self.dependency_system_read(SystemKey::Permission {
-            owner,
-            name: perm_name,
-        });
-        let s = &self.backend;
-        return Ok(s.permission_cb_id(owner, perm_name));
-    }
-
-    /// The permission authority's `get_billable_size()` (the RAM a permission's
-    /// authority is charged), computed from the arena's stored auth blob and
-    /// served from the Rust database. newaccount bills this for the new
-    /// owner/active permissions.
-    pub fn permission_authority_billable_size(
-        &self,
-        owner: u64,
-        perm_name: u64,
-    ) -> Result<Option<i64>, ChainError> {
-        self.dependency_system_read(SystemKey::Permission {
-            owner,
-            name: perm_name,
-        });
-        let s = &self.backend;
-        return Ok(s
-            .permission_auth_blob(owner, perm_name)
-            .and_then(|blob| authority_blob_billable_size(&blob)));
-    }
-
-    /// Resolve a permission to the owned [`PermissionInfo`] execution reads,
-    /// without exposing an internal arena row reference.
-    pub fn find_permission_info(
-        &self,
-        actor: u64,
-        permission: u64,
-    ) -> Result<Option<PermissionInfo>, ChainError> {
-        self.dependency_system_read(SystemKey::Permission {
-            owner: actor,
-            name: permission,
-        });
-        let s = &self.backend;
-        return Ok(Self::arena_permission_info(s, actor, permission));
-    }
-
-    /// Build a [`PermissionInfo`] purely from the arena database, or `None` if the
-    /// permission is absent. Each field comes from the same arena accessor the
-    /// value-based reads already use, so the snapshot is consistent with them.
-    fn arena_permission_info(
-        s: &crate::backend::ChainDatabase,
-        owner: u64,
-        name: u64,
-    ) -> Option<PermissionInfo> {
-        let id = s.permission_cb_id(owner, name)?;
-        let (parent_id, _threshold) = s.permission(owner, name)?;
-        let auth_billable_size = s
-            .permission_auth_blob(owner, name)
-            .and_then(|blob| authority_blob_billable_size(&blob))?;
-        Some(PermissionInfo {
-            owner,
-            name,
-            id,
-            parent_id,
-            auth_billable_size,
-        })
-    }
-
-    /// Does permission `(owner_a, name_a)` satisfy `(owner_b, name_b)`. Named
-    /// counterpart to [`permission_satisfies_other_permission`] that walks the
-    /// arena's permission tree directly.
-    pub fn permission_satisfies_by_name(
-        &self,
-        owner_a: u64,
-        name_a: u64,
-        owner_b: u64,
-        name_b: u64,
-    ) -> Result<bool, ChainError> {
-        // The backend walks the permission parent tree. Depending on the whole
-        // owner's permission set is conservative, including absent parents and
-        // hierarchy changes without exposing arena-internal numeric row ids.
-        self.dependency_system_range_read(SystemRangeKey::PermissionsByOwner(owner_a));
-        if owner_b != owner_a {
-            self.dependency_system_range_read(SystemRangeKey::PermissionsByOwner(owner_b));
-        }
-        let s = &self.backend;
-        return s
-            .permission_satisfies(owner_a, name_a, owner_b, name_b)
-            .ok_or_else(|| {
-                ChainError::InternalError(
-                    "permission_satisfies: permission absent from arena".to_string(),
-                )
-            });
-    }
-
-    /// The `last_used` microsecond timestamp of a permission, by name.
-    pub fn permission_last_used_by_name(&self, owner: u64, name: u64) -> Result<i64, ChainError> {
-        self.dependency_system_read(SystemKey::Permission { owner, name });
-        self.dependency_system_read(SystemKey::PermissionUsage { owner, name });
-        let s = &self.backend;
-        return s.permission_last_used(owner, name).ok_or_else(|| {
-            ChainError::InternalError(
-                "permission_last_used: permission absent from arena".to_string(),
-            )
-        });
-    }
-
-    pub fn lookup_linked_permission(
-        &self,
-        account: u64,
-        code: u64,
-        requirement_type: u64,
-    ) -> Result<Option<u64>, ChainError> {
-        self.dependency_system_read(SystemKey::PermissionLink {
-            account,
-            code,
-            message_type: requirement_type,
-        });
-        let s = &self.backend;
-        return Ok(s.permission_link(account, code, requirement_type));
-    }
-}
-
-impl Default for Database {
-    fn default() -> Self {
-        Self {
-            path: String::new(),
-            wal_recovery: WalRecovery::default(),
-            backend: crate::backend::ChainDatabase::new().expect("arena init"),
-            system_accounts: Arc::new(OnceLock::from(SystemAccountNames::default())),
-            native_system_contract: true,
-            native_system_contract_locked: false,
-            protocol_records: Arc::new(Mutex::new(Vec::new())),
-            dependency_recorder: None,
-            speculation_epoch: Arc::new(OnceLock::new()),
-            speculation_freeze: Arc::new(AtomicBool::new(false)),
-            authority_cache: Arc::new(Mutex::new(HashMap::new())),
-            xpr_native_replay: Arc::new(AtomicBool::new(false)),
-            historical_replay_compatibility: Arc::new(AtomicBool::new(false)),
-            xpr_native_rows: Arc::new(Mutex::new(XprNativeRowCache::default())),
-            xpr_native_sequences: Arc::new(Mutex::new(XprNativeSequenceCache::default())),
-            ram_usage_monitor: Arc::new(RamUsageMonitor::default()),
-        }
-    }
-}
-
-/// Install a physical snapshot into `db_path`, ready to be opened normally.
-///
-/// The envelope is validated (magic, version, checksum) before anything touches
-/// disk, so a corrupt transfer is rejected here rather than surfacing as a
-/// database-open failure. The payload is validated as an arena checkpoint in a
-/// sibling temporary file and atomically installed as `arena_state.bin`.
-///
-/// The caller must hold no open handle to `db_path` — this replaces the arena
-/// file wholesale. It is meant to run during bootstrap, before the controller
-/// opens the database. Returns the decoded header (notably the revision) so the
-/// caller can reconcile its block logs against the restored state.
-pub fn restore_snapshot(
-    db_path: &str,
-    snapshot: &[u8],
-) -> Result<crate::snapshot::SnapshotHeader, ChainError> {
-    let (header, payload) = crate::snapshot::decode(snapshot)?;
-    fs::create_dir_all(db_path)
-        .map_err(|e| ChainError::InternalError(format!("restore: create {db_path}: {e}")))?;
-    let dir = Path::new(db_path);
-    let file = dir.join(ARENA_STATE_FILE);
-    let staged = Database::stage_snapshot(dir, header, payload, None)?;
-    staged.persist(&file).map_err(|e| {
-        ChainError::InternalError(format!("restore: install {}: {}", file.display(), e.error))
-    })?;
-    Ok(header)
 }
