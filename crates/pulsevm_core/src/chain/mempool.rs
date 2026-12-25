@@ -1,8 +1,16 @@
-use std::collections::{
-    BTreeMap,
-    HashMap,
-    HashSet,
-    VecDeque,
+use std::{
+    collections::{
+        BTreeMap,
+        BTreeSet,
+        HashMap,
+        HashSet,
+        VecDeque,
+    },
+    sync::Arc,
+    time::{
+        Duration,
+        Instant,
+    },
 };
 
 use crate::chain::{
@@ -13,6 +21,35 @@ use crate::chain::{
     },
     transaction::PackedTransaction,
 };
+
+const SYSTEM_AND_TOKEN_CONTRACTS: [u64; 4] = [
+    pulsevm_name_macro::name!("eosio"),
+    pulsevm_name_macro::name!("pulse"),
+    pulsevm_name_macro::name!("eosio.token"),
+    pulsevm_name_macro::name!("pulse.token"),
+];
+
+const ACCOUNT_OR_AUTH_MUTATIONS: [u64; 5] = [
+    pulsevm_name_macro::name!("newaccount"),
+    pulsevm_name_macro::name!("updateauth"),
+    pulsevm_name_macro::name!("deleteauth"),
+    pulsevm_name_macro::name!("linkauth"),
+    pulsevm_name_macro::name!("unlinkauth"),
+];
+
+const ACTION_TRANSFER: u64 = pulsevm_name_macro::name!("transfer");
+const ACTION_NEWACCOUNT: u64 = pulsevm_name_macro::name!("newaccount");
+const ACTION_DELEGATEBW: u64 = pulsevm_name_macro::name!("delegatebw");
+const ACTION_UNDELEGATEBW: u64 = pulsevm_name_macro::name!("undelegatebw");
+const ACTION_BUYRAM: u64 = pulsevm_name_macro::name!("buyram");
+const ACTION_BUYRAMBYTES: u64 = pulsevm_name_macro::name!("buyrambytes");
+const ACTION_VOTEPRODUCER: u64 = pulsevm_name_macro::name!("voteproducer");
+const ACTION_VOTEPRODSYS: u64 = pulsevm_name_macro::name!("voteprodsys");
+const ACTION_OPEN: u64 = pulsevm_name_macro::name!("open");
+const ACTION_APPROVE: u64 = pulsevm_name_macro::name!("approve");
+const ACTION_EXEC: u64 = pulsevm_name_macro::name!("exec");
+const ACTION_CANCEL: u64 = pulsevm_name_macro::name!("cancel");
+const ACTION_PROPOSE: u64 = pulsevm_name_macro::name!("propose");
 
 #[derive(Debug, Clone)]
 pub enum MempoolError {
@@ -30,8 +67,158 @@ impl std::fmt::Display for MempoolError {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PendingPayerUsage {
+    pub tx_count: usize,
+    /// Transactions whose CPU cost was never measured (a deferred or
+    /// block-full transaction re-queued without its preflight cost). They still
+    /// reserve at least `min_transaction_cpu_usage` each, so a pool that mixes
+    /// measured and unmeasured entries must not let the measured total hide
+    /// them.
+    pub unmeasured_cpu_tx_count: usize,
+    pub unprunable_bytes: u64,
+    pub prunable_bytes: u64,
+    pub cpu_points: u64,
+}
+
+impl PendingPayerUsage {
+    fn add(&mut self, unprunable: u64, prunable: u64, cpu_points: u64) {
+        self.tx_count = self.tx_count.saturating_add(1);
+        if cpu_points == 0 {
+            self.unmeasured_cpu_tx_count = self.unmeasured_cpu_tx_count.saturating_add(1);
+        }
+        self.unprunable_bytes = self.unprunable_bytes.saturating_add(unprunable);
+        self.prunable_bytes = self.prunable_bytes.saturating_add(prunable);
+        self.cpu_points = self.cpu_points.saturating_add(cpu_points);
+    }
+
+    fn sub(&mut self, unprunable: u64, prunable: u64, cpu_points: u64) {
+        self.tx_count = self.tx_count.saturating_sub(1);
+        if cpu_points == 0 {
+            self.unmeasured_cpu_tx_count = self.unmeasured_cpu_tx_count.saturating_sub(1);
+        }
+        self.unprunable_bytes = self.unprunable_bytes.saturating_sub(unprunable);
+        self.prunable_bytes = self.prunable_bytes.saturating_sub(prunable);
+        self.cpu_points = self.cpu_points.saturating_sub(cpu_points);
+    }
+
+    /// The CPU this payer's queued transactions reserve: the measured total
+    /// plus `min_cpu` for every entry whose cost was never measured, and never
+    /// less than `min_cpu` per queued transaction. A pool holding one measured
+    /// heavy transaction and one zero-costed deferred transaction therefore
+    /// reserves `measured + min_cpu`, not just `measured`.
+    pub fn queued_cpu_points(&self, min_cpu: u64) -> u64 {
+        self.cpu_points
+            .saturating_add((self.unmeasured_cpu_tx_count as u64).saturating_mul(min_cpu))
+            .max((self.tx_count as u64).saturating_mul(min_cpu))
+    }
+}
+
+#[derive(Clone)]
+struct EntryMeta {
+    seq: i64,
+    tx: Arc<PackedTransaction>,
+    keys: Vec<u64>,
+    mutates_account_or_auth: bool,
+    payer: Option<u64>,
+    unprunable_bytes: u64,
+    prunable_bytes: u64,
+    cpu_points: u64,
+}
+
+#[derive(Clone)]
+struct DetachedBatchSnapshot {
+    batch_id: u64,
+    transactions_list: VecDeque<Arc<PackedTransaction>>,
+    meta_by_id: HashMap<Id, EntryMeta>,
+    key_index: HashMap<u64, BTreeSet<(i64, [u8; 32])>>,
+    payer_pending: HashMap<u64, PendingPayerUsage>,
+    account_or_auth_mutation_count: usize,
+}
+
+fn push_preflight_key(keys: &mut Vec<u64>, raw: u64) {
+    // Valid EOSIO/XPR account names start with `[a-z1-5]`, so the top 5 bits
+    // are always non-zero; this filters small integers, amounts, and flags.
+    if raw != 0
+        && (raw >> 59) != 0
+        && !SYSTEM_AND_TOKEN_CONTRACTS.contains(&raw)
+        && !keys.contains(&raw)
+    {
+        keys.push(raw);
+    }
+}
+
+fn extract_action_data_names(action_name: u64, data: &[u8], keys: &mut Vec<u64>) {
+    let read_u64 = |offset: usize| -> Option<u64> {
+        data.get(offset..offset + 8)
+            .and_then(|slice| slice.try_into().ok())
+            .map(u64::from_le_bytes)
+    };
+    if let Some(first) = read_u64(0) {
+        push_preflight_key(keys, first);
+    }
+    if matches!(
+        action_name,
+        ACTION_TRANSFER
+            | ACTION_NEWACCOUNT
+            | ACTION_DELEGATEBW
+            | ACTION_UNDELEGATEBW
+            | ACTION_BUYRAM
+            | ACTION_BUYRAMBYTES
+            | ACTION_VOTEPRODUCER
+            | ACTION_VOTEPRODSYS
+    ) {
+        if let Some(second) = read_u64(8) {
+            push_preflight_key(keys, second);
+        }
+    } else if matches!(
+        action_name,
+        ACTION_OPEN | ACTION_APPROVE | ACTION_EXEC | ACTION_CANCEL | ACTION_PROPOSE
+    ) && let Some(third) = read_u64(16)
+    {
+        push_preflight_key(keys, third);
+    }
+}
+
+pub fn extract_preflight_keys(packed: &PackedTransaction) -> (Vec<u64>, bool) {
+    let trx = packed.get_transaction();
+    let mut keys = Vec::with_capacity(8);
+    let mut mutates_account_or_auth = false;
+    for action in &trx.actions {
+        let contract = action.account().as_u64();
+        let action_name = action.name().as_u64();
+        let data = action.data();
+        // Token `transfer`/`open` and system actions share one contract across
+        // unrelated users: indexing the contract name for those would bucket
+        // unrelated transfers on any custom token contract together and hit the
+        // 64-match replay cap, just as indexing `eosio.token` once did.
+        if !matches!(action_name, ACTION_TRANSFER | ACTION_OPEN) {
+            push_preflight_key(&mut keys, contract);
+        }
+        if ACCOUNT_OR_AUTH_MUTATIONS.contains(&action_name) {
+            mutates_account_or_auth = true;
+        }
+        for auth in action.authorization() {
+            push_preflight_key(&mut keys, auth.actor());
+        }
+        extract_action_data_names(action_name, &data, &mut keys);
+    }
+    for action in &trx.context_free_actions {
+        push_preflight_key(&mut keys, action.account().as_u64());
+    }
+    (keys, mutates_account_or_auth)
+}
+
+pub fn transaction_contains_account_or_auth_mutation(packed: &PackedTransaction) -> bool {
+    packed
+        .get_transaction()
+        .actions
+        .iter()
+        .any(|action| ACCOUNT_OR_AUTH_MUTATIONS.contains(&action.name().as_u64()))
+}
+
 pub struct Mempool {
-    transactions_list: VecDeque<PackedTransaction>,
+    transactions_list: VecDeque<Arc<PackedTransaction>>,
     transactions_map: HashSet<Id>,
     // Ids currently owned by a detached build/verification batch. Reservations
     // keep the configured bound and duplicate suppression in force while the
@@ -44,6 +231,29 @@ pub struct Mempool {
     // transaction during block building are both cheap even when many entries
     // share the same five-minute deadline.
     expiration_counts: BTreeMap<u32, usize>,
+    // Transactions that failed execution against unchanged state, and the
+    // block height before which they must not be retried. A transaction that
+    // fails after admission used to be re-executed on every block for its whole
+    // lifetime (Paul, 2026-12-16: 250-305 attempts for one transaction, and a
+    // tenfold block rate for ten minutes). Backing off bounds that work without
+    // dropping the transaction: it stays pooled and is retried once the chain
+    // has moved on, which is when the state it depends on may have changed.
+    retry_not_before: HashMap<Id, u32>,
+    // Consecutive failed attempts per transaction, used to size the next
+    // backoff. Cleared with the deadline.
+    retry_failures: HashMap<Id, u32>,
+    // Per-entry metadata and inverted key index for O(1) preflight dependency
+    // matching without scanning unrelated pooled traffic.
+    meta_by_id: HashMap<Id, EntryMeta>,
+    key_index: HashMap<u64, BTreeSet<(i64, [u8; 32])>>,
+    payer_pending: HashMap<u64, PendingPayerUsage>,
+    account_or_auth_mutation_count: usize,
+    front_seq: i64,
+    back_seq: i64,
+    // Monotonic id for detached batches so `transactions()` can include in-flight
+    // batches in execution order while `finish_batch` removes only its own.
+    next_batch_id: u64,
+    detached_batches: Vec<DetachedBatchSnapshot>,
 }
 
 /// Transactions detached from the live pool for block construction or
@@ -51,6 +261,7 @@ pub struct Mempool {
 /// finished, so concurrent admission cannot overfill the pool or re-admit an
 /// in-flight transaction.
 pub struct MempoolBatch {
+    batch_id: u64,
     transactions: Mempool,
     reservations: HashSet<Id>,
 }
@@ -64,6 +275,14 @@ impl MempoolBatch {
 pub const MAX_MEMPOOL_SIZE: usize = 10000;
 /// Local, non-consensus retention bound. See `docs/mempool-admission.md` §6.
 pub const DEFAULT_MEMPOOL_TRANSACTION_TTL_SECS: u32 = 300;
+/// Blocks a transaction waits after its first failed attempt before it is
+/// retried. Doubles per consecutive failure up to
+/// `MAX_RETRY_BACKOFF_DOUBLINGS`, so a transaction that keeps failing costs a
+/// handful of attempts over its lifetime instead of one per block.
+pub const RETRY_BACKOFF_BLOCKS: u32 = 2;
+/// Cap on the doubling, so the backoff tops out at
+/// `RETRY_BACKOFF_BLOCKS << MAX_RETRY_BACKOFF_DOUBLINGS` blocks.
+pub const MAX_RETRY_BACKOFF_DOUBLINGS: u32 = 5;
 
 impl Mempool {
     pub fn new() -> Self {
@@ -73,6 +292,16 @@ impl Mempool {
             reserved_ids: HashSet::new(),
             expiration_by_id: HashMap::new(),
             expiration_counts: BTreeMap::new(),
+            retry_not_before: HashMap::new(),
+            retry_failures: HashMap::new(),
+            meta_by_id: HashMap::new(),
+            key_index: HashMap::new(),
+            payer_pending: HashMap::new(),
+            account_or_auth_mutation_count: 0,
+            front_seq: 0,
+            back_seq: 0,
+            next_batch_id: 0,
+            detached_batches: Vec::new(),
         }
     }
 
@@ -91,7 +320,18 @@ impl Mempool {
         &mut self,
         transaction: PackedTransaction,
     ) -> Result<bool, MempoolError> {
-        self.try_add_transaction_at(transaction, TimePointSec::now())
+        self.try_add_transaction_at_with_cpu(transaction, TimePointSec::now(), 0)
+    }
+
+    /// Admit a transaction along with its preflighted CPU cost so the mempool
+    /// payer window reserves the transaction's actual expected CPU instead of
+    /// only the minimum floor.
+    pub fn try_add_transaction_with_cpu(
+        &mut self,
+        transaction: PackedTransaction,
+        cpu_points: u64,
+    ) -> Result<bool, MempoolError> {
+        self.try_add_transaction_at_with_cpu(transaction, TimePointSec::now(), cpu_points)
     }
 
     fn add_transaction_at(
@@ -107,6 +347,111 @@ impl Mempool {
         &mut self,
         transaction: PackedTransaction,
         received_at: TimePointSec,
+    ) -> Result<bool, MempoolError> {
+        self.try_add_transaction_at_with_cpu(transaction, received_at, 0)
+    }
+
+    fn try_add_transaction_at_with_cpu(
+        &mut self,
+        transaction: PackedTransaction,
+        received_at: TimePointSec,
+        cpu_points: u64,
+    ) -> Result<bool, MempoolError> {
+        let signed_expiration = transaction
+            .get_transaction()
+            .header
+            .expiration()
+            .sec_since_epoch();
+        let expiration = signed_expiration.min(
+            received_at
+                .sec_since_epoch()
+                .saturating_add(DEFAULT_MEMPOOL_TRANSACTION_TTL_SECS),
+        );
+        self.try_insert_with_deadline_and_cpu(Arc::new(transaction), expiration, cpu_points)
+    }
+
+    fn insert_entry_meta_with_cpu(
+        &mut self,
+        transaction: Arc<PackedTransaction>,
+        push_front: bool,
+        cpu_points: u64,
+    ) {
+        let id = *transaction.id();
+        let (keys, mutates_account_or_auth) = extract_preflight_keys(&transaction);
+        let payer = transaction.get_transaction().first_authorizer();
+        let unprunable_bytes = transaction.get_unprunable_size().unwrap_or(0);
+        let prunable_bytes = transaction.get_prunable_size().unwrap_or(0);
+        let seq = if push_front {
+            self.front_seq -= 1;
+            self.front_seq
+        } else {
+            let seq = self.back_seq;
+            self.back_seq += 1;
+            seq
+        };
+        for &key in &keys {
+            self.key_index.entry(key).or_default().insert((seq, id.0.0));
+        }
+        if mutates_account_or_auth {
+            self.account_or_auth_mutation_count += 1;
+        }
+        if let Some(payer) = payer {
+            self.payer_pending.entry(payer).or_default().add(
+                unprunable_bytes,
+                prunable_bytes,
+                cpu_points,
+            );
+        }
+        self.meta_by_id.insert(
+            id,
+            EntryMeta {
+                seq,
+                tx: transaction,
+                keys,
+                mutates_account_or_auth,
+                payer,
+                unprunable_bytes,
+                prunable_bytes,
+                cpu_points,
+            },
+        );
+    }
+
+    fn remove_entry_meta(&mut self, id: &Id, _popped_from_front: bool) {
+        let Some(meta) = self.meta_by_id.remove(id) else {
+            return;
+        };
+        // The index is keyed by `(seq, id)`, so an entry is removed exactly
+        // wherever it sits. The old front-only pop left stale ids behind for
+        // every removal that was not the queue head, and those stale ids then
+        // consumed `matching_pending_for_preflight`'s scan budget.
+        for key in &meta.keys {
+            if let Some(bucket) = self.key_index.get_mut(key) {
+                bucket.remove(&(meta.seq, id.0.0));
+                if bucket.is_empty() {
+                    self.key_index.remove(key);
+                }
+            }
+        }
+        if meta.mutates_account_or_auth {
+            self.account_or_auth_mutation_count =
+                self.account_or_auth_mutation_count.saturating_sub(1);
+        }
+        if let Some(payer) = meta.payer
+            && let Some(usage) = self.payer_pending.get_mut(&payer)
+        {
+            usage.sub(meta.unprunable_bytes, meta.prunable_bytes, meta.cpu_points);
+            if usage.tx_count == 0 {
+                self.payer_pending.remove(&payer);
+            }
+        }
+    }
+
+    fn try_insert_with_deadline_and_cpu(
+        &mut self,
+        transaction: Arc<PackedTransaction>,
+        expiration: u32,
+        cpu_points: u64,
     ) -> Result<bool, MempoolError> {
         // A transaction we already hold is "already present" whether or not
         // the pool is full: re-gossip of an in-flight transaction must never
@@ -125,35 +470,85 @@ impl Mempool {
             .header
             .expiration()
             .sec_since_epoch();
-        let expiration = signed_expiration.min(
-            received_at
-                .sec_since_epoch()
-                .saturating_add(DEFAULT_MEMPOOL_TRANSACTION_TTL_SECS),
-        );
+        let bounded_expiration = signed_expiration.min(expiration);
         self.expiration_by_id
-            .insert(transaction.id().clone(), expiration);
+            .insert(transaction.id().clone(), bounded_expiration);
+        self.insert_entry_meta_with_cpu(Arc::clone(&transaction), false, cpu_points);
         self.transactions_list.push_back(transaction);
-        self.record_expiration(expiration);
+        self.record_expiration(bounded_expiration);
         Ok(true)
     }
 
     pub fn pop_transaction(&mut self) -> Option<PackedTransaction> {
+        self.pop_transaction_with_deadline().map(|(tx, _)| tx)
+    }
+
+    /// Pop the next queued transaction along with its original local removal
+    /// deadline so a block builder that defers it can re-enqueue it without
+    /// extending its local TTL.
+    pub fn pop_transaction_with_deadline(&mut self) -> Option<(PackedTransaction, Option<u32>)> {
+        self.pop_transaction_with_deadline_and_cpu()
+            .map(|(transaction, expiration, _)| (transaction, expiration))
+    }
+
+    /// As [`Self::pop_transaction_with_deadline`], also returning the CPU cost
+    /// the transaction was admitted with. A builder that defers the transaction
+    /// hands that cost back to [`Self::requeue_deferred_with_cpu`] so the
+    /// payer's measured reservation survives the deferral instead of decaying
+    /// to the `min_transaction_cpu_usage` floor.
+    pub fn pop_transaction_with_deadline_and_cpu(
+        &mut self,
+    ) -> Option<(PackedTransaction, Option<u32>, u64)> {
         if let Some(transaction) = self.transactions_list.pop_front() {
-            self.transactions_map.remove(transaction.id());
-            let expiration = self.expiration_by_id.remove(transaction.id());
+            let id = *transaction.id();
+            self.transactions_map.remove(&id);
+            let cpu_points = self.meta_by_id.get(&id).map_or(0, |meta| meta.cpu_points);
+            self.remove_entry_meta(&id, true);
+            let expiration = self.expiration_by_id.remove(&id);
             if let Some(expiration) = expiration {
                 self.remove_expiration(expiration);
             }
-            return Some(transaction);
+            let packed = Arc::unwrap_or_clone(transaction);
+            return Some((packed, expiration, cpu_points));
         }
 
-        return None;
+        None
+    }
+
+    /// Re-insert a deferred transaction while preserving its prior local expiry
+    /// deadline instead of resetting the five-minute TTL on every build attempt.
+    pub fn requeue_deferred(
+        &mut self,
+        transaction: PackedTransaction,
+        original_expiration: Option<u32>,
+    ) -> bool {
+        self.requeue_deferred_with_cpu(transaction, original_expiration, 0)
+    }
+
+    /// As [`Self::requeue_deferred`], restoring the CPU cost the transaction was
+    /// admitted with so a deferral does not shrink the payer's reservation.
+    pub fn requeue_deferred_with_cpu(
+        &mut self,
+        transaction: PackedTransaction,
+        original_expiration: Option<u32>,
+        cpu_points: u64,
+    ) -> bool {
+        let expiration = original_expiration.unwrap_or_else(|| {
+            TimePointSec::now()
+                .sec_since_epoch()
+                .saturating_add(DEFAULT_MEMPOOL_TRANSACTION_TTL_SECS)
+        });
+        self.try_insert_with_deadline_and_cpu(Arc::new(transaction), expiration, cpu_points)
+            .unwrap_or(false)
     }
 
     pub fn remove_transaction(&mut self, tx_id: &Id) {
         if let Some(index) = self.transactions_list.iter().position(|x| x.id() == tx_id) {
             let transaction = self.transactions_list.remove(index).unwrap();
             self.transactions_map.remove(tx_id);
+            self.remove_entry_meta(tx_id, index == 0);
+            self.retry_not_before.remove(tx_id);
+            self.retry_failures.remove(tx_id);
             let expiration = self.expiration_by_id.remove(transaction.id());
             if let Some(expiration) = expiration {
                 self.remove_expiration(expiration);
@@ -163,6 +558,208 @@ impl Mempool {
 
     pub fn has_transactions(&self) -> bool {
         self.transactions_list.len() > 0
+    }
+
+    /// Whether any live or detached transaction creates an account or mutates an
+    /// authority (`newaccount`, `updateauth`, `deleteauth`, `linkauth`, `unlinkauth`).
+    pub fn has_account_or_auth_mutations(&self) -> bool {
+        self.account_or_auth_mutation_count > 0
+            || self
+                .detached_batches
+                .iter()
+                .any(|batch| batch.account_or_auth_mutation_count > 0)
+    }
+
+    /// Aggregate pending transaction count and packed NET byte totals currently
+    /// queued (live + detached) with `payer` as first authorizer.
+    pub fn payer_pending_usage(&self, payer: u64) -> PendingPayerUsage {
+        let mut total = self.payer_pending.get(&payer).copied().unwrap_or_default();
+        for batch in &self.detached_batches {
+            if let Some(usage) = batch.payer_pending.get(&payer) {
+                total.tx_count = total.tx_count.saturating_add(usage.tx_count);
+                total.unmeasured_cpu_tx_count = total
+                    .unmeasured_cpu_tx_count
+                    .saturating_add(usage.unmeasured_cpu_tx_count);
+                total.unprunable_bytes = total
+                    .unprunable_bytes
+                    .saturating_add(usage.unprunable_bytes);
+                total.prunable_bytes = total.prunable_bytes.saturating_add(usage.prunable_bytes);
+                total.cpu_points = total.cpu_points.saturating_add(usage.cpu_points);
+            }
+        }
+        total
+    }
+
+    /// The pooled transactions in execution order, including any currently
+    /// detached build/verify batches ahead of live arrivals. Used by push
+    /// preflight so a transaction that depends on one already admitted (even if
+    /// that predecessor is currently detached in a block build/verify) is not
+    /// refused against stale state.
+    pub fn transactions(&self) -> impl Iterator<Item = &PackedTransaction> {
+        self.detached_batches
+            .iter()
+            .flat_map(|batch| batch.transactions_list.iter().map(Arc::as_ref))
+            .chain(self.transactions_list.iter().map(Arc::as_ref))
+    }
+
+    /// Collect pooled transactions (via O(1) inverted-index lookups, capped at
+    /// `max_scan` candidates inspected, `max_matches` matched, and a tight
+    /// wall-clock budget) that may establish state needed by `target`, returned
+    /// in chronological execution order.
+    ///
+    /// Unrelated transactions (for example, unrelated `eosio.token::transfer`
+    /// traffic) are never scanned, while matching actor/account/contract
+    /// dependencies (including `newaccount X` followed by `eosio.token::transfer`
+    /// to `X`) are expanded transitively across both live and detached batches.
+    pub fn matching_pending_for_preflight(
+        &self,
+        target: &PackedTransaction,
+        max_scan: usize,
+        max_matches: usize,
+    ) -> Vec<PackedTransaction> {
+        const SCAN_BUDGET: Duration = Duration::from_millis(5);
+
+        if max_scan == 0 || max_matches == 0 {
+            return Vec::new();
+        }
+        if self.transactions_list.is_empty() && self.detached_batches.is_empty() {
+            return Vec::new();
+        }
+
+        let (initial_keys, _) = extract_preflight_keys(target);
+        if initial_keys.is_empty() {
+            return Vec::new();
+        }
+
+        let started = Instant::now();
+        let mut expanded_keys: HashSet<u64> = HashSet::with_capacity(initial_keys.len() * 2);
+        let mut key_queue: VecDeque<u64> = VecDeque::new();
+        for key in initial_keys {
+            if expanded_keys.insert(key) {
+                key_queue.push_back(key);
+            }
+        }
+
+        let mut matched_ids: HashSet<Id> = HashSet::new();
+        // Order key `(batch_rank, seq)` preserves exact chronological order
+        // across detached batches (ranks `0..detached_batches.len()`) and the
+        // live pool (`usize::MAX`).
+        let mut matched: Vec<((usize, i64), Arc<PackedTransaction>)> = Vec::new();
+        let mut inspected = 0usize;
+
+        while let Some(key) = key_queue.pop_front() {
+            if inspected >= max_scan
+                || matched.len() >= max_matches
+                || (inspected & 63 == 0 && inspected > 0 && started.elapsed() >= SCAN_BUDGET)
+            {
+                break;
+            }
+
+            // Search live pool newest-first, then detached batches newest-first.
+            if let Some(bucket) = self.key_index.get(&key) {
+                for (_, candidate_bytes) in bucket.iter().rev() {
+                    let candidate_id = &Id::new(*candidate_bytes);
+                    if inspected >= max_scan || matched.len() >= max_matches {
+                        break;
+                    }
+                    inspected += 1;
+                    if candidate_id == target.id() || matched_ids.contains(candidate_id) {
+                        continue;
+                    }
+                    let Some(meta) = self.meta_by_id.get(candidate_id) else {
+                        continue;
+                    };
+                    matched_ids.insert(*candidate_id);
+                    matched.push(((usize::MAX, meta.seq), Arc::clone(&meta.tx)));
+                    for &next_key in &meta.keys {
+                        if expanded_keys.insert(next_key) {
+                            key_queue.push_back(next_key);
+                        }
+                    }
+                }
+            }
+
+            for (batch_rank, batch) in self.detached_batches.iter().enumerate().rev() {
+                if inspected >= max_scan || matched.len() >= max_matches {
+                    break;
+                }
+                let Some(bucket) = batch.key_index.get(&key) else {
+                    continue;
+                };
+                for (_, candidate_bytes) in bucket.iter().rev() {
+                    let candidate_id = &Id::new(*candidate_bytes);
+                    if inspected >= max_scan || matched.len() >= max_matches {
+                        break;
+                    }
+                    inspected += 1;
+                    if candidate_id == target.id() || matched_ids.contains(candidate_id) {
+                        continue;
+                    }
+                    let Some(meta) = batch.meta_by_id.get(candidate_id) else {
+                        continue;
+                    };
+                    matched_ids.insert(*candidate_id);
+                    matched.push(((batch_rank, meta.seq), Arc::clone(&meta.tx)));
+                    for &next_key in &meta.keys {
+                        if expanded_keys.insert(next_key) {
+                            key_queue.push_back(next_key);
+                        }
+                    }
+                }
+            }
+        }
+
+        matched.sort_by_key(|(order, _)| *order);
+        matched
+            .into_iter()
+            .map(|(_, tx)| Arc::unwrap_or_clone(tx))
+            .collect()
+    }
+
+    /// Whether the pool holds a transaction that is due to be retried at
+    /// `block_num`. A transaction backing off after a failed attempt is still
+    /// pooled, but waking the builder for it would only re-run it against the
+    /// same state and fail again.
+    pub fn has_retryable_transactions(&self, block_num: u32) -> bool {
+        self.transactions_list
+            .iter()
+            .any(|transaction| self.is_retryable(transaction.id(), block_num))
+    }
+
+    /// Whether `tx_id` may be executed in the block at `block_num`. A
+    /// transaction with no recorded failure is always retryable.
+    pub fn is_retryable(&self, tx_id: &Id, block_num: u32) -> bool {
+        self.retry_not_before
+            .get(tx_id)
+            .is_none_or(|not_before| block_num >= *not_before)
+    }
+
+    /// Record that `tx_id` failed execution against the state at `block_num`,
+    /// so it is not retried until the chain has advanced past it. The delay
+    /// grows with consecutive failures, capped so a transaction is still
+    /// retried well inside its lifetime. The transaction stays pooled: this
+    /// bounds the work a failing transaction can cause, it does not drop it.
+    pub fn defer_retry(&mut self, tx_id: &Id, block_num: u32) {
+        let failures = self
+            .retry_failures
+            .get(tx_id)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        self.retry_failures.insert(*tx_id, failures);
+        // The first failure waits the base delay; each further one doubles it,
+        // up to the cap.
+        let doublings = failures.saturating_sub(1).min(MAX_RETRY_BACKOFF_DOUBLINGS);
+        let delay = RETRY_BACKOFF_BLOCKS.saturating_mul(1u32 << doublings);
+        self.retry_not_before
+            .insert(*tx_id, block_num.saturating_add(delay));
+    }
+
+    /// Forget any backoff for `tx_id`, so a transaction that is re-admitted
+    /// after being dropped starts fresh.
+    pub fn clear_retry_backoff(&mut self, tx_id: &Id) {
+        self.retry_not_before.remove(tx_id);
+        self.retry_failures.remove(tx_id);
     }
 
     pub fn contains(&self, tx_id: &Id) -> bool {
@@ -182,16 +779,41 @@ impl Mempool {
     /// validators can execute that batch without holding the shared mempool
     /// lock, allowing new transactions to be admitted concurrently.
     pub fn take_all(&mut self) -> MempoolBatch {
+        let batch_id = self.next_batch_id;
+        self.next_batch_id = self.next_batch_id.wrapping_add(1);
+        if !self.transactions_list.is_empty() {
+            self.detached_batches.push(DetachedBatchSnapshot {
+                batch_id,
+                transactions_list: self.transactions_list.iter().map(Arc::clone).collect(),
+                meta_by_id: self.meta_by_id.clone(),
+                key_index: self.key_index.clone(),
+                payer_pending: self.payer_pending.clone(),
+                account_or_auth_mutation_count: self.account_or_auth_mutation_count,
+            });
+        }
         let transactions = Mempool {
             transactions_list: std::mem::take(&mut self.transactions_list),
             transactions_map: std::mem::take(&mut self.transactions_map),
             reserved_ids: HashSet::new(),
             expiration_by_id: std::mem::take(&mut self.expiration_by_id),
             expiration_counts: std::mem::take(&mut self.expiration_counts),
+            retry_not_before: std::mem::take(&mut self.retry_not_before),
+            retry_failures: std::mem::take(&mut self.retry_failures),
+            meta_by_id: std::mem::take(&mut self.meta_by_id),
+            key_index: std::mem::take(&mut self.key_index),
+            payer_pending: std::mem::take(&mut self.payer_pending),
+            account_or_auth_mutation_count: std::mem::take(
+                &mut self.account_or_auth_mutation_count,
+            ),
+            front_seq: std::mem::take(&mut self.front_seq),
+            back_seq: std::mem::take(&mut self.back_seq),
+            next_batch_id: 0,
+            detached_batches: Vec::new(),
         };
         let reservations = transactions.transactions_map.clone();
         self.reserved_ids.extend(reservations.iter().cloned());
         MempoolBatch {
+            batch_id,
             transactions,
             reservations,
         }
@@ -200,10 +822,11 @@ impl Mempool {
     /// Put transactions from an older, detached batch ahead of transactions
     /// admitted while that batch was executing. Existing ids win, so a
     /// re-gossiped transaction cannot be duplicated. The original local expiry
-    /// deadline is retained instead of extending its TTL on every merge.
+    /// deadline and retry backoff state are retained instead of extending its
+    /// TTL or resetting its failure backoff on every merge.
     fn prepend_missing(&mut self, mut older: Self) {
         while let Some(transaction) = older.transactions_list.pop_back() {
-            let id = transaction.id().clone();
+            let id = *transaction.id();
             // A detached batch can race with block acceptance removing an
             // already-considered transaction. Do not let a stale auxiliary
             // expiry index panic the consensus worker; reconstruct a bounded
@@ -217,11 +840,25 @@ impl Mempool {
                     .sec_since_epoch()
                     .min(now.saturating_add(DEFAULT_MEMPOOL_TRANSACTION_TTL_SECS))
             });
+            let cpu_points = older
+                .meta_by_id
+                .remove(&id)
+                .map_or(0, |meta| meta.cpu_points);
+            let retry_not_before = older.retry_not_before.remove(&id);
+            let retry_failures = older.retry_failures.remove(&id);
             if self.transactions_list.len() + self.reserved_ids.len() < MAX_MEMPOOL_SIZE
                 && self.transactions_map.insert(id)
             {
+                self.expiration_by_id.insert(id, expiration);
+                self.insert_entry_meta_with_cpu(Arc::clone(&transaction), true, cpu_points);
                 self.transactions_list.push_front(transaction);
                 self.record_expiration(expiration);
+                if let Some(not_before) = retry_not_before {
+                    self.retry_not_before.insert(id, not_before);
+                }
+                if let Some(failures) = retry_failures {
+                    self.retry_failures.insert(id, failures);
+                }
             }
         }
     }
@@ -231,6 +868,8 @@ impl Mempool {
     /// entries return without being silently displaced by arrivals that occurred
     /// during execution.
     pub fn finish_batch(&mut self, batch: MempoolBatch) {
+        self.detached_batches
+            .retain(|snapshot| snapshot.batch_id != batch.batch_id);
         for id in &batch.reservations {
             self.reserved_ids.remove(id);
         }
@@ -269,17 +908,35 @@ impl Mempool {
     }
 
     fn refresh_index(&mut self) {
-        self.transactions_map = self
-            .transactions_list
-            .iter()
-            .map(|tx| tx.id().clone())
-            .collect();
+        self.transactions_map = self.transactions_list.iter().map(|tx| *tx.id()).collect();
         self.expiration_by_id
+            .retain(|id, _| self.transactions_map.contains(id));
+        self.retry_not_before
+            .retain(|id, _| self.transactions_map.contains(id));
+        self.retry_failures
             .retain(|id, _| self.transactions_map.contains(id));
         self.expiration_counts.clear();
         let expirations: Vec<u32> = self.expiration_by_id.values().copied().collect();
         for expiration in expirations {
             self.record_expiration(expiration);
+        }
+
+        let old_meta = std::mem::take(&mut self.meta_by_id);
+        self.key_index.clear();
+        self.payer_pending.clear();
+        self.account_or_auth_mutation_count = 0;
+        self.front_seq = 0;
+        self.back_seq = 0;
+        let entries: Vec<(Arc<PackedTransaction>, u64)> = self
+            .transactions_list
+            .iter()
+            .map(|tx| {
+                let cpu_points = old_meta.get(tx.id()).map_or(0, |meta| meta.cpu_points);
+                (Arc::clone(tx), cpu_points)
+            })
+            .collect();
+        for (tx, cpu_points) in entries {
+            self.insert_entry_meta_with_cpu(tx, false, cpu_points);
         }
     }
 
@@ -513,5 +1170,501 @@ mod tests {
         ));
         // A duplicate is still "already present", not a refusal.
         assert_eq!(mempool.try_add_transaction(tx(0)).unwrap(), false);
+    }
+
+    #[test]
+    fn a_failed_transaction_backs_off_and_is_not_retried_every_block() {
+        let mut mempool = Mempool::new();
+        let failing = tx(200);
+        mempool.add_transaction(failing.clone());
+
+        // A transaction with no recorded failure is retryable at any height.
+        assert!(mempool.is_retryable(failing.id(), 1));
+        assert!(mempool.has_retryable_transactions(1));
+
+        // After a failure at block 10 it is not retried until the backoff
+        // elapses, and the timer sees nothing to wake the builder for.
+        mempool.defer_retry(failing.id(), 10);
+        assert!(!mempool.is_retryable(failing.id(), 10));
+        assert!(!mempool.is_retryable(failing.id(), 11));
+        assert!(!mempool.has_retryable_transactions(11));
+        assert!(mempool.is_retryable(failing.id(), 12));
+        assert!(mempool.has_retryable_transactions(12));
+
+        // The transaction is still pooled: backing off bounds the work, it
+        // does not drop the transaction.
+        assert!(mempool.contains(failing.id()));
+    }
+
+    #[test]
+    fn consecutive_failures_grow_the_backoff_up_to_the_cap() {
+        let mut mempool = Mempool::new();
+        let failing = tx(201);
+        mempool.add_transaction(failing.clone());
+
+        let mut height = 10;
+        let mut delays = Vec::new();
+        for _ in 0..(MAX_RETRY_BACKOFF_DOUBLINGS + 3) {
+            mempool.defer_retry(failing.id(), height);
+            let next = (height..height + 1_000)
+                .find(|candidate| mempool.is_retryable(failing.id(), *candidate))
+                .expect("the backoff is bounded");
+            delays.push(next - height);
+            height = next;
+        }
+        // The first delay is the base, then it doubles, then it stops growing.
+        assert_eq!(delays[0], RETRY_BACKOFF_BLOCKS);
+        assert_eq!(delays[1], RETRY_BACKOFF_BLOCKS * 2);
+        let cap = RETRY_BACKOFF_BLOCKS << MAX_RETRY_BACKOFF_DOUBLINGS;
+        assert_eq!(*delays.last().unwrap(), cap);
+        assert!(delays.windows(2).all(|pair| pair[1] >= pair[0]));
+    }
+
+    #[test]
+    fn removing_a_transaction_clears_its_backoff() {
+        let mut mempool = Mempool::new();
+        let failing = tx(202);
+        mempool.add_transaction(failing.clone());
+        mempool.defer_retry(failing.id(), 10);
+        mempool.remove_transaction(failing.id());
+
+        // Re-admitted later, it starts fresh rather than inheriting the old
+        // failure count.
+        mempool.add_transaction(failing.clone());
+        assert!(mempool.is_retryable(failing.id(), 10));
+    }
+
+    // Paul, 2026-12-21: `take_all` / `finish_batch` must preserve the backoff
+    // recorded inside a detached batch, otherwise a failing transaction is
+    // retried on every block despite `defer_retry`.
+    #[test]
+    fn backoff_survives_take_all_and_finish_batch() {
+        let mut mempool = Mempool::new();
+        let failing = tx(203);
+        mempool.add_transaction(failing.clone());
+
+        let mut batch = mempool.take_all();
+        let popped = batch.transactions_mut().pop_transaction().unwrap();
+        batch.transactions_mut().defer_retry(popped.id(), 10);
+        assert!(batch.transactions_mut().add_transaction(popped));
+        mempool.finish_batch(batch);
+
+        assert!(!mempool.is_retryable(failing.id(), 11));
+        assert!(!mempool.has_retryable_transactions(11));
+        assert!(mempool.is_retryable(failing.id(), 12));
+
+        // Second failure in another detached batch doubles the delay (2 -> 4).
+        let mut batch2 = mempool.take_all();
+        let popped2 = batch2.transactions_mut().pop_transaction().unwrap();
+        batch2.transactions_mut().defer_retry(popped2.id(), 12);
+        assert!(batch2.transactions_mut().add_transaction(popped2));
+        mempool.finish_batch(batch2);
+
+        assert!(!mempool.is_retryable(failing.id(), 15));
+        assert!(mempool.is_retryable(failing.id(), 16));
+    }
+
+    fn action_tx(contract: &str, actor: &str, data: Vec<u8>, seed: u16) -> PackedTransaction {
+        use crate::chain::{
+            authority::PermissionLevel,
+            name::Name,
+            transaction::Action,
+        };
+        use std::str::FromStr;
+
+        let action = Action::new(
+            Name::from_str(contract).unwrap(),
+            Name::from_str("transfer").unwrap(),
+            data,
+            vec![PermissionLevel::new(
+                Name::from_str(actor).unwrap().as_u64(),
+                Name::from_str("active").unwrap().as_u64(),
+            )],
+        );
+        let trx = Transaction::new(
+            TransactionHeader::new(
+                TimePointSec::maximum(),
+                seed,
+                0,
+                0u32.into(),
+                0,
+                0u32.into(),
+            ),
+            vec![],
+            vec![action],
+        );
+        PackedTransaction::new(
+            Vec::new(),
+            TransactionCompression::None,
+            pulsevm_crypto::Bytes::default(),
+            trx.pack().unwrap().into(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn matching_pending_sees_detached_batches_and_skips_unrelated_traffic() {
+        use crate::chain::name::Name;
+        use std::str::FromStr;
+
+        let y_bytes = Name::from_str("y").unwrap().as_u64().to_le_bytes().to_vec();
+        let x_bytes = Name::from_str("x").unwrap().as_u64().to_le_bytes().to_vec();
+
+        // Hop 1: funder -> x (inside a detached build batch).
+        let a1 = action_tx("eosio.token", "funder", x_bytes, 1);
+        // Hop 2: x -> y (with 30 unrelated transfers after it).
+        let a2 = action_tx("eosio.token", "x", y_bytes, 2);
+
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(a1.clone());
+        let batch = mempool.take_all();
+
+        mempool.add_transaction(a2.clone());
+        for i in 0..30u16 {
+            mempool.add_transaction(action_tx("eosio.token", "alice", vec![1, 2, 3, 4], 100 + i));
+        }
+
+        // Dependent target (y -> z) finds both a1 (detached) and a2 across 30
+        // unrelated transfers, in chronological order.
+        let target = action_tx("eosio.token", "y", vec![], 999);
+        let matched = mempool.matching_pending_for_preflight(&target, 1_000, 32);
+        let ids: Vec<_> = matched.iter().map(|t| *t.id()).collect();
+        assert_eq!(ids, vec![*a1.id(), *a2.id()]);
+
+        // An unrelated failing push (mallory -> nobody) matches zero pooled
+        // transactions so it does not replay the pool.
+        let unrelated = action_tx("eosio.token", "mallory", vec![], 1000);
+        assert!(
+            mempool
+                .matching_pending_for_preflight(&unrelated, 1_000, 32)
+                .is_empty()
+        );
+
+        mempool.finish_batch(batch);
+    }
+
+    #[test]
+    fn requeue_deferred_preserves_original_local_expiry_deadline() {
+        let mut mempool = Mempool::new();
+        let t = tx(42);
+        let first_seen = TimePointSec::new(1_700_000_000);
+        assert!(
+            mempool
+                .try_add_transaction_at(t.clone(), first_seen)
+                .unwrap()
+        );
+        let expected_deadline = first_seen.sec_since_epoch() + DEFAULT_MEMPOOL_TRANSACTION_TTL_SECS;
+
+        let mut batch = mempool.take_all();
+        let (popped, deadline) = batch
+            .transactions_mut()
+            .pop_transaction_with_deadline()
+            .unwrap();
+        assert_eq!(deadline, Some(expected_deadline));
+        assert!(batch.transactions_mut().requeue_deferred(popped, deadline));
+        mempool.finish_batch(batch);
+
+        assert!(!mempool.has_expired(&TimePoint::from(TimePointSec::new(expected_deadline))));
+        assert!(mempool.has_expired(&TimePoint::from(TimePointSec::new(expected_deadline + 1))));
+    }
+
+    #[test]
+    fn newaccount_followed_by_token_transfer_matches_target_account_in_index() {
+        use crate::chain::{
+            authority::PermissionLevel,
+            name::Name,
+            transaction::Action,
+        };
+        use std::str::FromStr;
+
+        // eosio::newaccount(creator="eosio", name="newacct")
+        let mut newacct_data = Vec::new();
+        newacct_data.extend_from_slice(&Name::from_str("eosio").unwrap().as_u64().to_le_bytes());
+        newacct_data.extend_from_slice(&Name::from_str("newacct").unwrap().as_u64().to_le_bytes());
+        let newacct_action = Action::new(
+            Name::from_str("eosio").unwrap(),
+            Name::from_str("newaccount").unwrap(),
+            newacct_data,
+            vec![PermissionLevel::new(
+                Name::from_str("eosio").unwrap().as_u64(),
+                Name::from_str("active").unwrap().as_u64(),
+            )],
+        );
+        let newacct_tx = PackedTransaction::new(
+            Vec::new(),
+            TransactionCompression::None,
+            pulsevm_crypto::Bytes::default(),
+            Transaction::new(
+                TransactionHeader::new(TimePointSec::maximum(), 1, 0, 0u32.into(), 0, 0u32.into()),
+                vec![],
+                vec![newacct_action],
+            )
+            .pack()
+            .unwrap()
+            .into(),
+        )
+        .unwrap();
+
+        // eosio.token::transfer(from="funder", to="newacct", 1 XPR, "")
+        let mut transfer_data = Vec::new();
+        transfer_data.extend_from_slice(&Name::from_str("funder").unwrap().as_u64().to_le_bytes());
+        transfer_data.extend_from_slice(&Name::from_str("newacct").unwrap().as_u64().to_le_bytes());
+        transfer_data.extend_from_slice(&10_000i64.to_le_bytes());
+        transfer_data.extend_from_slice(&0x0000_0000_5250_5804u64.to_le_bytes());
+        let transfer_tx = action_tx("eosio.token", "funder", transfer_data, 2);
+
+        // Unrelated eosio.token::transfer traffic with the same asset symbol must
+        // neither match nor pollute the dependency lookup.
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(newacct_tx.clone());
+        for i in 0..250u16 {
+            let mut unrelated_data = Vec::new();
+            unrelated_data
+                .extend_from_slice(&Name::from_str("alice").unwrap().as_u64().to_le_bytes());
+            unrelated_data
+                .extend_from_slice(&Name::from_str("bob").unwrap().as_u64().to_le_bytes());
+            unrelated_data.extend_from_slice(&10_000i64.to_le_bytes());
+            unrelated_data.extend_from_slice(&0x0000_0000_5250_5804u64.to_le_bytes());
+            mempool.add_transaction(action_tx("eosio.token", "alice", unrelated_data, 100 + i));
+        }
+
+        let matched = mempool.matching_pending_for_preflight(&transfer_tx, 2_048, 64);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id(), newacct_tx.id());
+        assert!(mempool.has_account_or_auth_mutations());
+
+        // An unrelated transfer sharing the same `4,XPR` symbol matches nothing.
+        let mut other_data = Vec::new();
+        other_data.extend_from_slice(&Name::from_str("charlie").unwrap().as_u64().to_le_bytes());
+        other_data.extend_from_slice(&Name::from_str("dave").unwrap().as_u64().to_le_bytes());
+        other_data.extend_from_slice(&10_000i64.to_le_bytes());
+        other_data.extend_from_slice(&0x0000_0000_5250_5804u64.to_le_bytes());
+        let other = action_tx("eosio.token", "charlie", other_data, 999);
+        assert!(
+            mempool
+                .matching_pending_for_preflight(&other, 2_048, 64)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn custom_token_transfers_between_unrelated_accounts_do_not_exhaust_pair_cap() {
+        use crate::chain::name::Name;
+        use std::str::FromStr;
+
+        // Paul, 2026-12-21 #3: 200 unrelated transfers on a non-system token
+        // contract between pair A -> B must not share a key with A -> B.
+        let funder_to_a_data = Name::from_str("alice")
+            .unwrap()
+            .as_u64()
+            .to_le_bytes()
+            .into_iter()
+            .chain(Name::from_str("bob").unwrap().as_u64().to_le_bytes())
+            .collect::<Vec<_>>();
+        let tx_a = action_tx("my.token", "alice", funder_to_a_data, 1);
+
+        let mut mempool = Mempool::new();
+        mempool.add_transaction(tx_a.clone());
+        for i in 0..200u16 {
+            let mut unrelated = Vec::new();
+            unrelated.extend_from_slice(&Name::from_str("charlie").unwrap().as_u64().to_le_bytes());
+            unrelated.extend_from_slice(&Name::from_str("dave").unwrap().as_u64().to_le_bytes());
+            mempool.add_transaction(action_tx("my.token", "charlie", unrelated, 100 + i));
+        }
+
+        let b_to_eve = Name::from_str("bob")
+            .unwrap()
+            .as_u64()
+            .to_le_bytes()
+            .into_iter()
+            .chain(Name::from_str("eve").unwrap().as_u64().to_le_bytes())
+            .collect::<Vec<_>>();
+        let tx_b = action_tx("my.token", "bob", b_to_eve, 2);
+
+        let matched = mempool.matching_pending_for_preflight(&tx_b, 2_048, 64);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id(), tx_a.id());
+    }
+
+    #[test]
+    fn payer_pending_usage_tracks_live_detached_and_removed_entries() {
+        use crate::chain::name::Name;
+        use std::str::FromStr;
+
+        let alice = Name::from_str("alice").unwrap().as_u64();
+        let mut mempool = Mempool::new();
+        let t1 = action_tx("eosio.token", "alice", vec![0; 16], 1);
+        let t2 = action_tx("eosio.token", "alice", vec![0; 16], 2);
+        mempool.add_transaction(t1.clone());
+        mempool
+            .try_add_transaction_with_cpu(t2.clone(), 250_000)
+            .unwrap();
+
+        let usage = mempool.payer_pending_usage(alice);
+        assert_eq!(usage.tx_count, 2);
+        assert!(usage.unprunable_bytes > 0);
+        assert_eq!(usage.cpu_points, 250_000);
+
+        let mut batch = mempool.take_all();
+        assert_eq!(mempool.payer_pending_usage(alice).tx_count, 2);
+        assert_eq!(mempool.payer_pending_usage(alice).cpu_points, 250_000);
+        assert_eq!(
+            batch.transactions_mut().pop_transaction().unwrap().id(),
+            t1.id()
+        );
+        mempool.finish_batch(batch);
+
+        assert_eq!(mempool.payer_pending_usage(alice).tx_count, 1);
+        assert_eq!(mempool.payer_pending_usage(alice).cpu_points, 250_000);
+        mempool.remove_transaction(t2.id());
+        assert_eq!(mempool.payer_pending_usage(alice).tx_count, 0);
+        assert_eq!(mempool.payer_pending_usage(alice).cpu_points, 0);
+    }
+
+    #[test]
+    fn extract_preflight_keys_still_indexes_non_transfer_contract_accounts() {
+        use crate::chain::{
+            authority::PermissionLevel,
+            name::Name,
+            transaction::Action,
+        };
+        use std::str::FromStr;
+
+        let action = Action::new(
+            Name::from_str("my.contract").unwrap(),
+            Name::from_str("setconfig").unwrap(),
+            vec![],
+            vec![PermissionLevel::new(
+                Name::from_str("alice").unwrap().as_u64(),
+                Name::from_str("active").unwrap().as_u64(),
+            )],
+        );
+        let trx = Transaction::new(
+            TransactionHeader::new(TimePointSec::maximum(), 9, 0, 0u32.into(), 0, 0u32.into()),
+            vec![],
+            vec![action],
+        );
+        let packed = PackedTransaction::new(
+            Vec::new(),
+            TransactionCompression::None,
+            pulsevm_crypto::Bytes::default(),
+            trx.pack().unwrap().into(),
+        )
+        .unwrap();
+        let (keys, _) = extract_preflight_keys(&packed);
+        assert!(keys.contains(&Name::from_str("my.contract").unwrap().as_u64()));
+        assert!(keys.contains(&Name::from_str("alice").unwrap().as_u64()));
+    }
+
+    // Paul, 2026-12-22: a deferred transaction re-queued without its measured
+    // CPU used to decay to the `min_transaction_cpu_usage` floor, so a payer
+    // whose window was already reserved by measured transactions could admit
+    // more work than it could ever execute.
+    #[test]
+    fn pop_and_requeue_with_cpu_preserves_the_payers_measured_reservation() {
+        use crate::chain::name::Name;
+        use std::str::FromStr;
+
+        let alice = Name::from_str("alice").unwrap().as_u64();
+        let mut mempool = Mempool::new();
+        let t = action_tx("eosio.token", "alice", vec![0; 16], 1);
+        assert!(
+            mempool
+                .try_add_transaction_with_cpu(t.clone(), 250_000)
+                .unwrap()
+        );
+        assert_eq!(mempool.payer_pending_usage(alice).cpu_points, 250_000);
+
+        let mut batch = mempool.take_all();
+        let (popped, deadline, cpu_points) = batch
+            .transactions_mut()
+            .pop_transaction_with_deadline_and_cpu()
+            .unwrap();
+        assert_eq!(cpu_points, 250_000);
+        assert_eq!(
+            batch.transactions_mut().payer_pending_usage(alice).tx_count,
+            0
+        );
+        assert!(
+            batch
+                .transactions_mut()
+                .requeue_deferred_with_cpu(popped, deadline, cpu_points)
+        );
+        mempool.finish_batch(batch);
+
+        let usage = mempool.payer_pending_usage(alice);
+        assert_eq!(usage.tx_count, 1);
+        assert_eq!(usage.cpu_points, 250_000);
+        assert_eq!(usage.unmeasured_cpu_tx_count, 0);
+    }
+
+    // A pool mixing one measured heavy transaction with one zero-costed
+    // (deferred or block-full) transaction must reserve `measured + min_cpu`,
+    // not just `measured`: the old `cpu_points.max(tx_count * min_cpu)` let the
+    // measured total hide the unmeasured entry.
+    #[test]
+    fn mixed_measured_and_unmeasured_pool_reserves_measured_plus_min_cpu() {
+        use crate::chain::name::Name;
+        use std::str::FromStr;
+
+        const MIN_CPU: u64 = 100_000;
+        let alice = Name::from_str("alice").unwrap().as_u64();
+        let mut mempool = Mempool::new();
+        let heavy = action_tx("eosio.token", "alice", vec![0; 16], 1);
+        let unmeasured = action_tx("eosio.token", "alice", vec![0; 16], 2);
+        assert!(
+            mempool
+                .try_add_transaction_with_cpu(heavy.clone(), 900_000)
+                .unwrap()
+        );
+        assert!(mempool.try_add_transaction(unmeasured.clone()).unwrap());
+
+        let usage = mempool.payer_pending_usage(alice);
+        assert_eq!(usage.tx_count, 2);
+        assert_eq!(usage.cpu_points, 900_000);
+        assert_eq!(usage.unmeasured_cpu_tx_count, 1);
+        assert_eq!(usage.queued_cpu_points(MIN_CPU), 900_000 + MIN_CPU);
+
+        // Removing the unmeasured entry releases exactly its floor.
+        mempool.remove_transaction(unmeasured.id());
+        let usage = mempool.payer_pending_usage(alice);
+        assert_eq!(usage.unmeasured_cpu_tx_count, 0);
+        assert_eq!(usage.queued_cpu_points(MIN_CPU), 900_000);
+    }
+
+    // The inverted key index used to keep stale ids for every removal that was
+    // not the queue head, and `matching_pending_for_preflight` charged those
+    // stale ids against its scan budget.
+    #[test]
+    fn removing_a_transaction_at_a_non_zero_index_leaves_no_stale_key_index_entries() {
+        use crate::chain::name::Name;
+        use std::str::FromStr;
+
+        let y_bytes = Name::from_str("y").unwrap().as_u64().to_le_bytes().to_vec();
+        let mut mempool = Mempool::new();
+        let first = action_tx("eosio.token", "funder", y_bytes.clone(), 1);
+        let second = action_tx("eosio.token", "funder", y_bytes.clone(), 2);
+        assert!(mempool.add_transaction(first.clone()));
+        assert!(mempool.add_transaction(second.clone()));
+
+        // `second` sits at index 1, so the old front-only pop left it indexed.
+        mempool.remove_transaction(second.id());
+        let funder = Name::from_str("funder").unwrap().as_u64();
+        let bucket = mempool
+            .key_index
+            .get(&funder)
+            .expect("the surviving transaction is still indexed");
+        assert_eq!(bucket.len(), 1);
+        assert_eq!(
+            bucket.iter().next().map(|(_, bytes)| *bytes),
+            Some(first.id().0.0)
+        );
+
+        // A dependent target finds the survivor with a one-candidate budget:
+        // a stale id would have consumed it.
+        let target = action_tx("eosio.token", "y", vec![], 3);
+        let matched = mempool.matching_pending_for_preflight(&target, 1, 8);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id(), first.id());
     }
 }

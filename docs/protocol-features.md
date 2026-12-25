@@ -19,11 +19,13 @@ runtime experiments, contract-controlled activations, or a replacement for
 deploying code that implements the new rules.
 
 > **Current status:** genesis and minimum-supported protocol versions are `1`;
-> normal and `nightly` builds support through version `2`. Version `2` enables
-> the `WasmStartSection` feature, which accepts standard WASM start sections
-> during contract deployment. Version `1` retains the historical rejection.
-> Activation still requires a common `protocol_upgrades` schedule and all
-> validators running a binary that reports support for version `2`.
+> stable and `nightly` builds support through version `4`. Version `2` enables
+> metered WASM start sections; version `3` separately
+> enables CPU accounting in points; version `4` makes `newaccount` refuse
+> WebAuthn authority keys unless WEBAUTHN_KEY is active. The cutover schedules
+> version `3` at H+1; see section 14 for whether to add version `4`. Each activation still
+> requires a common `protocol_upgrades` schedule and all validators running a
+> binary that reports support for the target version.
 
 The code is authoritative. Start with
 [`protocol_features.rs`](../crates/pulsevm_core/src/chain/protocol_features.rs)
@@ -51,8 +53,8 @@ safe rollout into a chain halt.
 | `PLUGIN_VERSION` | Compatibility version for the rpcchainvm connection between MetalGo and the PulseVM process. It does not select chain rules. |
 | `GENESIS_PROTOCOL_VERSION` | Protocol version used before the first scheduled upgrade. It is currently `1`. |
 | `MIN_SUPPORTED_PROTOCOL_VERSION` | Oldest chain protocol this binary can execute. It is currently `1`. |
-| `STABLE_PROTOCOL_VERSION` | Newest version compiled into a normal production build. It is currently `1`. |
-| `NIGHTLY_PROTOCOL_VERSION` | Newest version compiled when the aggregate `nightly` Cargo feature is enabled. It is currently `1`. |
+| `STABLE_PROTOCOL_VERSION` | Newest version compiled into a normal production build. It is currently `4`. |
+| `NIGHTLY_PROTOCOL_VERSION` | Newest version compiled when the aggregate `nightly` Cargo feature is enabled. It is currently `4`. |
 | `PROTOCOL_VERSION` | Newest version this particular binary can execute: stable maximum normally, nightly maximum in a `nightly` build. It is not the version active at the current head. |
 | `protocol_feature_*` Cargo feature | Temporary compile-time gate that includes one unfinished implementation. It does not activate the implementation. |
 | `nightly` Cargo feature | Aggregate compile-time gate for all unfinished protocol implementations. It is unrelated to the Rust nightly toolchain. |
@@ -82,14 +84,15 @@ activation:
 | Cargo `#[cfg(feature = "protocol_feature_...")]` | At compilation | Whether unfinished implementation code exists in the binary | Which rules a block uses |
 | `ProtocolExecutionContext::feature_enabled(feature)` | While evaluating a block | Whether compiled legacy or new rules apply at that height | Whether the new code was compiled |
 
-The expected lifecycle for a future version `2` is:
+The expected lifecycle for a future feature version `N` is:
 
 1. A temporary `protocol_feature_*` flag hides the implementation from normal
    builds and is included by `nightly`.
-2. A nightly binary compiles the implementation and advertises nightly maximum
-   version `2`, but still executes version-1 rules before activation.
+2. A nightly binary compiles the implementation and advertises a maximum
+   version that includes `N`, but still executes the prior rules before
+   activation.
 3. After review and testing, the implementation is compiled into the normal
-   production build and the stable maximum becomes `2`.
+   production build and the stable maximum advances to `N`.
 4. Operators deploy that stable binary everywhere.
 5. Only then does the common height schedule activate version `2`.
 
@@ -206,9 +209,8 @@ JSON object with this shape:
 }
 ```
 
-This example explains the schema. The current binary supports versions `1` and
-`2`; version `3` in this example is therefore not executable at activation
-until a binary supporting it is deployed. The file may contain a future version
+This example explains the schema. The current binary supports versions `1`,
+`2` and `3`. Versions above `3` require a newer supporting release. The file may contain a future version
 before the binary can execute it, but at activation the unsupported-version behavior in
 [section 6](#6-failure-behavior) applies to startup, building, verification, and
 state sync.
@@ -440,10 +442,11 @@ rollout normally means two rolling restarts: one to deploy supporting code, then
 one to load the canonical schedule. Leave enough time between those phases to
 verify every node before activation.
 
-This binary supports the first post-genesis feature version, `2`. Operators may
-schedule it only after every validator has the supporting binary installed and
-all nodes report the same schedule hash. Start sections remain rejected before
-the configured activation height.
+This binary supports through version `4`. Schedule it only after every validator
+has the supporting binary installed and all nodes report the same schedule hash.
+Start sections remain rejected before v2, CPU accounting retains the legacy
+header rule before v3, and `newaccount` keeps accepting WebAuthn keys without
+WEBAUTHN_KEY before v4.
 
 ## 9. Adding a protocol feature
 
@@ -580,7 +583,8 @@ every normal build must contain every rule required through `N`.
 Advancing either maximum is a capability declaration. `PROTOCOL_VERSION`
 selects the appropriate maximum for the compiled build, while the height
 schedule remains the only runtime switch. Protocol versions are cumulative: a
-binary advertising version `3` must contain all version-2 and version-3 rules.
+binary advertising version `3` must contain all version-2 and version-3 rules,
+and one advertising `4` all rules through version 4.
 
 Do not change `GENESIS_PROTOCOL_VERSION` for an existing chain. Raise
 `MIN_SUPPORTED_PROTOCOL_VERSION` only with an explicit history, replay, and
@@ -699,7 +703,6 @@ activation ledger. Treat any such attempt as a chain incident, not a normal
 rollback.
 
 ## 12. Implementation map
-
 - Protocol constants, feature mappings, schedule parsing, selection, and unit
   tests: [`protocol_features.rs`](../crates/pulsevm_core/src/chain/protocol_features.rs)
 - Core stable/nightly Cargo profiles:
@@ -740,3 +743,62 @@ The feature-to-version pattern is inspired by
 [nearcore's protocol feature model](https://github.com/near/nearcore/blob/53f338792c7eeb0df43a6f37bb55578371bebcba/core/primitives-core/src/version.rs),
 but PulseVM's implementation and this repository's tests define PulseVM's
 behavior.
+
+## 13. CPU accounting in points (version 3)
+
+`CpuUnitsInPoints` changes two consensus rules together. Transaction header
+`max_cpu_usage_ms` is converted to metering points (`milliseconds * 1000 *
+POINTS_PER_US`), rather than being treated as a point count. The
+`set_blockchain_parameters_packed` path also rejects a minimum transaction CPU
+bill below `POINTS_PER_US`, a maximum transaction limit below 100 times that
+minimum, or a maximum block limit below 1,000 times it. These checks prevent
+microsecond-valued XPR settings from being applied as point values after a
+migration. A configuration that passes the checks can still be wrong; after a
+`setparams`, compare `block_cpu_limit` and `virtual_block_cpu_limit` in
+`getInfo`.
+
+The points rule is protocol version `3`, compiled into stable and nightly builds.
+Cutover operators must schedule version `3` at H+1 on every validator. Version
+`2` remains the separate metered WASM start-section rule. Activation of v3 also
+enables the earlier v2 feature. All validators must deploy this release before
+that coordinated activation.
+Tests covering the CPU conversion and parameter bounds are
+`header_cpu_limit_tests` in `transaction_context.rs` and the CPU parameter
+tests in `webassembly/tests/privileged.rs`.
+
+## 14. WebAuthn keys in `newaccount` and `updateauth` (version 4)
+
+`WebAuthnAuthorityKeys` makes the `newaccount` and `updateauth` actions refuse a
+WebAuthn key in the authority they set unless the Leap WEBAUTHN_KEY feature
+digest is active in chain state. The digest rule itself is older and unchanged;
+it already applied to signature keys during authorization. What version 4 gates
+is the call to that rule from those two actions. A release before this one
+(`eb5f1ffb`) accepted the key in both, so without an activation height a block
+from such a validator would be rejected by a newer node with no height at which
+the two agreed to change. Below the activation height both actions keep the old
+behavior; at and after it, a WebAuthn key without the feature is refused.
+
+The rule is compiled into stable and nightly builds (no Cargo flag): it is a
+single branch with no unfinished surface, so the temporary-gate stage of section
+9 would only add a build that disagrees with stable. Activation is still only by
+schedule. Two things to know when scheduling it:
+
+- **Binary first.** Every validator needs a v4-capable binary
+  (`supported_protocol_version >= 4`) before a schedule containing version `4` is
+  installed. A binary that supports only up to `3` loads such a schedule without
+  complaint and stops at the activation height.
+- **`updateauth` is not gated.** The same commit that added the `newaccount`
+  check also routed `updateauth` through the shared authority precondition, and
+  `eb5f1ffb` did not refuse an unactivated WebAuthn key there either. Version 4
+  deliberately leaves that call as it is now (refusing), so a block from the
+  earlier release containing a WebAuthn `updateauth` without the feature is still
+  rejected without a height. That is an open validity change; it needs its own
+  decision and feature.
+
+On a chain whose WEBAUTHN_KEY digest is active the rule never refuses, so
+scheduling version `4` there changes no outcome. The migrated chain is such a
+chain; see `docs/xpr-cutover-operations.md`.
+
+Tests: the `webauthn_*` and `a_block_from_a_release_without_the_rule_*` tests in
+`controller.rs` cover below, at, and after activation, the active-feature case,
+a restart across the boundary, and a v3-only schedule.

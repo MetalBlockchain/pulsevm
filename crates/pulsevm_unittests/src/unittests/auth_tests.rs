@@ -354,7 +354,9 @@ mod auth_tests {
                     vec![get_private_key(name!("bob").into(), "active")],
                 )
                 .err(),
-            Some(ChainError::ApplyError("missing authority of alice".into()))
+            Some(ChainError::MissingAuthError(
+                "missing authority of alice".into()
+            ))
         );
         Ok(())
     }

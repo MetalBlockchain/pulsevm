@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Verify that all five live runner nodes have booted PulseVM, converged on the
-# same head, and can independently decode that head block. This is the live
+# Verify that all live runner nodes (five by default; see
+# PULSEVM_EXPECTED_NODES) have booted PulseVM, converged on the same head, and
+# can independently decode that head block. This is the live
 # replay/convergence gate; it intentionally uses the node RPCs rather than the
 # runner's in-memory status only.
 #
@@ -17,6 +18,7 @@ RUNNER_ENDPOINT="${1:-${METAL_NETWORK_RUNNER_ENDPOINT:-localhost:8080}}"
 EXPECTED_CHAIN_ID="${2:-${PULSEVM_CHAIN_ID:-}}"
 TIMEOUT="${PULSEVM_RPC_TIMEOUT:-10}"
 REPORT="${PULSEVM_FIVE_NODE_REPORT:-}"
+EXPECTED_NODES="${PULSEVM_EXPECTED_NODES:-5}"
 
 if [[ ! -x "$RUNNER" ]]; then
   echo "error: metal-network-runner is not executable: $RUNNER" >&2
@@ -25,7 +27,7 @@ fi
 command -v curl >/dev/null 2>&1 || { echo "error: curl is required" >&2; exit 1; }
 command -v jq >/dev/null 2>&1 || { echo "error: jq is required" >&2; exit 1; }
 
-echo "==> Waiting for the five-node cluster and PulseVM VM"
+echo "==> Waiting for the $EXPECTED_NODES-node cluster and PulseVM VM"
 "$RUNNER" control wait-for-healthy --endpoint="$RUNNER_ENDPOINT" --request-timeout=10m >/dev/null
 
 RPC_TEXT=$("$RUNNER" control list-rpcs --endpoint="$RUNNER_ENDPOINT")
@@ -47,41 +49,61 @@ RPCS=()
 while IFS= read -r rpc; do
   [[ -n "$rpc" ]] && RPCS+=("$rpc")
 done < <(printf '%s\n' "$RPC_TEXT_CLEAN" | sed -nE 's/.*node[0-9]+: (https?:\/\/[^[:space:]]+).*/\1/p' | sort)
-if [[ "${#RPCS[@]}" -ne 5 ]]; then
-  echo "error: expected five custom-chain RPCs, found ${#RPCS[@]}" >&2
+if [[ "${#RPCS[@]}" -ne "$EXPECTED_NODES" ]]; then
+  echo "error: expected $EXPECTED_NODES custom-chain RPCs, found ${#RPCS[@]}" >&2
   printf '%s\n' "$RPC_TEXT" >&2
   exit 1
 fi
 
 tmp_report="$(mktemp "${TMPDIR:-/tmp}/pulsevm-five-node-replay.XXXXXX.json")"
-trap 'rm -f -- "$tmp_report"' EXIT
+tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/pulsevm-five-node-replay.XXXXXX")"
+trap 'rm -f -- "$tmp_report"; rm -rf -- "$tmp_dir"' EXIT
 heads='[]'
-for rpc in "${RPCS[@]}"; do
-  info=$(curl --fail --silent --show-error --max-time "$TIMEOUT" \
-    -X POST "$rpc" -H 'content-type: application/json' \
-    -d '{"jsonrpc":"2.0","id":1,"method":"pulsevm.getInfo","params":[]}')
-  if ! jq -e '.result.head_block_num and (.result.head_block_id | type == "string")' >/dev/null <<<"$info"; then
-    echo "error: $rpc did not return a valid pulsevm.getInfo response" >&2
-    printf '%s\n' "$info" >&2
-    exit 1
+unique_heads=0
+for attempt in $(seq 1 10); do
+  rm -f "$tmp_dir"/*.json "$tmp_dir"/*.err
+  pids=()
+  for idx in "${!RPCS[@]}"; do
+    rpc="${RPCS[$idx]}"
+    (
+      info=$(curl --fail --silent --show-error --max-time "$TIMEOUT" \
+        -X POST "$rpc" -H 'content-type: application/json' \
+        -d '{"jsonrpc":"2.0","id":1,"method":"pulsevm.getInfo","params":[]}')
+      if ! jq -e '.result.head_block_num and (.result.head_block_id | type == "string")' >/dev/null <<<"$info"; then
+        echo "error: $rpc did not return a valid pulsevm.getInfo response" >"$tmp_dir/$idx.err"
+        printf '%s\n' "$info" >>"$tmp_dir/$idx.err"
+        exit 1
+      fi
+      head_num=$(jq -er '.result.head_block_num' <<<"$info")
+      head_id=$(jq -er '.result.head_block_id' <<<"$info")
+      block=$(curl --fail --silent --show-error --max-time "$TIMEOUT" \
+        -X POST "$rpc" -H 'content-type: application/json' \
+        -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"pulsevm.getBlock\",\"params\":[\"$head_num\"]}")
+      if ! jq -e --arg id "$head_id" '.result.id == $id' >/dev/null <<<"$block"; then
+        echo "error: $rpc could not decode head block $head_num/$head_id" >"$tmp_dir/$idx.err"
+        printf '%s\n' "$block" >>"$tmp_dir/$idx.err"
+        exit 1
+      fi
+      jq -n --arg rpc "$rpc" --arg id "$head_id" --argjson num "$head_num" \
+        '{rpc: $rpc, head_block_num: $num, head_block_id: $id}' >"$tmp_dir/$idx.json"
+    ) &
+    pids+=("$!")
+  done
+  for pid in "${pids[@]}"; do
+    wait "$pid" || {
+      cat "$tmp_dir"/*.err >&2 2>/dev/null || true
+      exit 1
+    }
+  done
+  heads="$(jq -s '.' "$tmp_dir"/*.json)"
+  unique_heads=$(jq '[.[].head_block_id] | unique | length' <<<"$heads")
+  [[ "$unique_heads" == 1 ]] && break
+  if [[ "$attempt" -lt 10 ]]; then
+    sleep 1
   fi
-  head_num=$(jq -er '.result.head_block_num' <<<"$info")
-  head_id=$(jq -er '.result.head_block_id' <<<"$info")
-  block=$(curl --fail --silent --show-error --max-time "$TIMEOUT" \
-    -X POST "$rpc" -H 'content-type: application/json' \
-    -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"pulsevm.getBlock\",\"params\":[\"$head_num\"]}")
-  if ! jq -e --arg id "$head_id" '.result.id == $id' >/dev/null <<<"$block"; then
-    echo "error: $rpc could not decode head block $head_num/$head_id" >&2
-    printf '%s\n' "$block" >&2
-    exit 1
-  fi
-  heads=$(jq --arg rpc "$rpc" --arg id "$head_id" --argjson num "$head_num" \
-    '. + [{rpc: $rpc, head_block_num: $num, head_block_id: $id}]' <<<"$heads")
 done
-
-unique_heads=$(jq '[.[].head_block_id] | unique | length' <<<"$heads")
 if [[ "$unique_heads" != 1 ]]; then
-  echo "error: five nodes are not on one head" >&2
+  echo "error: $EXPECTED_NODES nodes are not on one head" >&2
   jq . <<<"$heads" >&2
   exit 1
 fi
@@ -96,5 +118,9 @@ if [[ -n "$REPORT" ]]; then
   cp "$tmp_report" "$REPORT"
 fi
 
-echo "five-node live replay passed: chain=$CHAIN_ID nodes=5 head=$head_num/$head_id"
-[[ -n "$REPORT" ]] && echo "report=$REPORT"
+echo "live replay passed: chain=$CHAIN_ID nodes=$EXPECTED_NODES head=$head_num/$head_id"
+# An if, not `[[ ]] && echo`: with no report path the test fails and, as the last
+# command, would turn a passed check into exit status 1.
+if [[ -n "$REPORT" ]]; then
+  echo "report=$REPORT"
+fi

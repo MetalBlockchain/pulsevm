@@ -35,14 +35,14 @@ pub const GENESIS_PROTOCOL_VERSION: ProtocolVersion = 1;
 pub const MIN_SUPPORTED_PROTOCOL_VERSION: ProtocolVersion = 1;
 
 /// Newest protocol version compiled into a normal production build.
-const STABLE_PROTOCOL_VERSION: ProtocolVersion = 2;
+const STABLE_PROTOCOL_VERSION: ProtocolVersion = 4;
 
 /// Newest protocol version compiled by the aggregate `nightly` Cargo feature.
 ///
 /// Advance this only after every unfinished implementation assigned to the new
 /// version is present and its `protocol_feature_*` Cargo flag is included by
 /// `nightly`. It may equal the stable version when no future feature exists.
-const NIGHTLY_PROTOCOL_VERSION: ProtocolVersion = STABLE_PROTOCOL_VERSION;
+const NIGHTLY_PROTOCOL_VERSION: ProtocolVersion = 4;
 
 /// Newest protocol version this particular binary can execute.
 ///
@@ -73,6 +73,15 @@ pub enum ProtocolFeature {
     /// Accept standard WASM start sections in setcode and execute them through
     /// the metered, per-action runtime path. See `docs/wasm-determinism.md`.
     WasmStartSection,
+    /// Interpret CPU usage limits in metering points, matching the transaction
+    /// receipt unit. This remains a separate protocol version from the v2 start
+    /// section rule so v2 activation cannot silently change CPU billing.
+    CpuUnitsInPoints,
+    /// Refuse WebAuthn keys in `newaccount` authorities unless the WEBAUTHN_KEY
+    /// feature is active in chain state. Earlier releases accepted them, so
+    /// the refusal needs its own activation height to avoid rejecting blocks
+    /// those releases already built. This does not touch `updateauth`.
+    WebAuthnAuthorityKeys,
 }
 
 /// A block height and protocol version that this binary has proved it can run.
@@ -113,6 +122,8 @@ impl ProtocolFeature {
         match self {
             Self::Baseline => GENESIS_PROTOCOL_VERSION,
             Self::WasmStartSection => 2,
+            Self::CpuUnitsInPoints => 3,
+            Self::WebAuthnAuthorityKeys => 4,
         }
     }
 
@@ -351,15 +362,17 @@ mod tests {
         // These are deliberate release declarations, not values derived from
         // the condition under test. Change them only with the corresponding
         // stable/nightly implementation and boundary-test updates.
-        assert_eq!(STABLE_PROTOCOL_VERSION, 2);
-        assert_eq!(NIGHTLY_PROTOCOL_VERSION, 2);
-        assert_eq!(PROTOCOL_VERSION, 2);
+        assert_eq!(STABLE_PROTOCOL_VERSION, 4);
+        assert_eq!(NIGHTLY_PROTOCOL_VERSION, 4);
+        assert_eq!(PROTOCOL_VERSION, 4);
     }
 
     #[test]
     fn permanent_feature_version_mappings_are_stable() {
         assert_eq!(ProtocolFeature::Baseline.protocol_version(), 1);
         assert_eq!(ProtocolFeature::WasmStartSection.protocol_version(), 2);
+        assert_eq!(ProtocolFeature::CpuUnitsInPoints.protocol_version(), 3);
+        assert_eq!(ProtocolFeature::WebAuthnAuthorityKeys.protocol_version(), 4);
     }
 
     #[test]

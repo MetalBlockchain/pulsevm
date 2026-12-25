@@ -1,0 +1,148 @@
+name: MetalGo and metal-network-runner
+description: >-
+  Restore the pinned MetalGo build and the patched metal-network-runner from the
+  Actions cache, and build them only when the cache has no entry for exactly
+  these inputs. Leaves them where the workflows always found them:
+  metalgo/build/metalgo and metal-network-runner/bin/metal-network-runner under
+  the workspace.
+
+# Both are built from pinned upstream sources and never from this repository's
+# code, so a given (version, commit, patches, Go) builds the same binary every
+# time; rebuilding it on every job cost 2-3 minutes per job. The key carries
+# every input that can change the binary: the MetalGo ref, the runner commit, a
+# hash of the patch files' contents in the order they are applied, the Go
+# version, and the runner OS/arch. Change any of them and it builds afresh.
+# Caveat: METALGO_VERSION is a tag. Before this cache a moved upstream tag would
+# have been picked up on the next run; now it is picked up when the key changes
+# (or the entry is evicted). Pin a commit if that matters.
+
+inputs:
+  metalgo-version:
+    description: MetalGo ref to build (tag or commit)
+    required: true
+  runner-commit:
+    description: metal-network-runner commit to build; empty builds MetalGo only
+    required: false
+    default: ''
+  runner-patches:
+    description: Patch files, relative to the workspace, applied to the runner in this order (one per line)
+    required: false
+    default: ''
+  go-version:
+    description: Go toolchain to build with
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Compute the cache keys
+      id: key
+      shell: bash
+      env:
+        METALGO_VERSION_IN: ${{ inputs.metalgo-version }}
+        RUNNER_COMMIT_IN: ${{ inputs.runner-commit }}
+        RUNNER_PATCHES_IN: ${{ inputs.runner-patches }}
+        GO_VERSION_IN: ${{ inputs.go-version }}
+      run: |
+        set -euo pipefail
+        for v in "$METALGO_VERSION_IN" "$GO_VERSION_IN" "$RUNNER_COMMIT_IN"; do
+          [[ -z "$v" || "$v" =~ ^[A-Za-z0-9._/-]{1,100}$ ]] || { echo "::error::unexpected characters in a version input"; exit 1; }
+        done
+        cd "$GITHUB_WORKSPACE"
+        patches_hash=none
+        if [[ -n "$RUNNER_PATCHES_IN" ]]; then
+          # Order matters (they are applied in sequence), so hash the list as given.
+          patches_hash="$(while IFS= read -r p; do
+              [[ -n "$p" ]] || continue
+              [[ -f "$p" ]] || { echo "::error::runner patch not found: $p" >&2; exit 1; }
+              printf '%s ' "$p"; sha256sum < "$p"
+            done <<<"$RUNNER_PATCHES_IN" | sha256sum | cut -c1-16)"
+        fi
+        os_arch="${RUNNER_OS}-${RUNNER_ARCH}"
+        {
+          echo "metalgo=metalgo-${os_arch}-${METALGO_VERSION_IN//\//_}-go${GO_VERSION_IN}"
+          echo "runner=mnr-${os_arch}-${RUNNER_COMMIT_IN}-${patches_hash}-go${GO_VERSION_IN}"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Restore MetalGo
+      id: metalgo
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: metalgo/build
+        key: ${{ steps.key.outputs.metalgo }}
+
+    - name: Restore metal-network-runner
+      id: runner
+      if: inputs.runner-commit != ''
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: metal-network-runner/bin
+        key: ${{ steps.key.outputs.runner }}
+
+    - name: Set up Go
+      if: steps.metalgo.outputs.cache-hit != 'true' || (inputs.runner-commit != '' && steps.runner.outputs.cache-hit != 'true')
+      uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      with:
+        go-version: ${{ inputs.go-version }}
+
+    - name: Check out metalgo
+      if: steps.metalgo.outputs.cache-hit != 'true'
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        repository: MetalBlockchain/metalgo
+        ref: ${{ inputs.metalgo-version }}
+        path: metalgo
+
+    - name: Build metalgo
+      if: steps.metalgo.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: metalgo
+      run: ./scripts/build.sh
+
+    - name: Save MetalGo
+      if: steps.metalgo.outputs.cache-hit != 'true'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: metalgo/build
+        key: ${{ steps.key.outputs.metalgo }}
+
+    - name: Check out metal-network-runner
+      if: inputs.runner-commit != '' && steps.runner.outputs.cache-hit != 'true'
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        repository: MetalBlockchain/metal-network-runner
+        ref: ${{ inputs.runner-commit }}
+        path: metal-network-runner
+
+    - name: Patch and build metal-network-runner
+      if: inputs.runner-commit != '' && steps.runner.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: metal-network-runner
+      env:
+        RUNNER_PATCHES_IN: ${{ inputs.runner-patches }}
+      run: |
+        set -euo pipefail
+        while IFS= read -r p; do
+          [[ -n "$p" ]] || continue
+          git apply "$GITHUB_WORKSPACE/$p"
+        done <<<"$RUNNER_PATCHES_IN"
+        ./scripts/build.sh
+
+    - name: Save metal-network-runner
+      if: inputs.runner-commit != '' && steps.runner.outputs.cache-hit != 'true'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: metal-network-runner/bin
+        key: ${{ steps.key.outputs.runner }}
+
+    - name: Check the binaries are in place
+      shell: bash
+      env:
+        RUNNER_COMMIT_IN: ${{ inputs.runner-commit }}
+      run: |
+        set -euo pipefail
+        test -x "$GITHUB_WORKSPACE/metalgo/build/metalgo"
+        ls -l "$GITHUB_WORKSPACE/metalgo/build/metalgo"
+        if [[ -n "$RUNNER_COMMIT_IN" ]]; then
+          test -x "$GITHUB_WORKSPACE/metal-network-runner/bin/metal-network-runner"
+        fi

@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 
+use pulsevm_chain_types::MigrationActivationCertificate;
 use pulsevm_crypto::{
     Digest,
     FixedBytes,
@@ -40,6 +41,9 @@ use crate::{
 pub const PROTOCOL_FEATURE_ACTIVATION_EXTENSION_ID: u16 = 0;
 /// Leap's WTMSIG producer-authority schedule-change extension.
 pub const PRODUCER_SCHEDULE_CHANGE_EXTENSION_ID: u16 = 1;
+/// PulseVM's sealed-start activation certificate extension (#113), carried by
+/// the first successor block `H+1` when genesis specifies `activation_signers`.
+pub const MIGRATION_ACTIVATION_CERT_EXTENSION_ID: u16 = 2;
 
 /// Number of 500 ms slots a block may be ahead of a validator's local clock.
 /// Twenty slots (ten seconds) leaves room for normal clock and network jitter
@@ -137,7 +141,9 @@ impl BlockHeader {
     pub fn protocol_feature_activations(&self) -> Result<Vec<Digest>, ChainError> {
         let mut decoded = None;
         for (id, payload) in &self.header_extensions {
-            if *id == PRODUCER_SCHEDULE_CHANGE_EXTENSION_ID {
+            if *id == PRODUCER_SCHEDULE_CHANGE_EXTENSION_ID
+                || *id == MIGRATION_ACTIVATION_CERT_EXTENSION_ID
+            {
                 continue;
             }
             if *id != PROTOCOL_FEATURE_ACTIVATION_EXTENSION_ID {
@@ -176,20 +182,57 @@ impl BlockHeader {
     }
 
     /// Pack the protocol-feature activation extension from an ordered digest
-    /// list. The caller is responsible for ensuring the list is non-empty.
+    /// list while preserving any other recognized extensions (such as the
+    /// sealed-start activation certificate).
     pub fn set_protocol_feature_activations(
         &mut self,
         features: &[Digest],
     ) -> Result<(), ChainError> {
+        self.header_extensions
+            .retain(|(id, _)| *id != PROTOCOL_FEATURE_ACTIVATION_EXTENSION_ID);
         if features.is_empty() {
-            self.header_extensions.clear();
             return Ok(());
         }
         let payload = features
             .to_vec()
             .pack()
             .map_err(|error| ChainError::SerializationError(error.to_string()))?;
-        self.header_extensions = vec![(PROTOCOL_FEATURE_ACTIVATION_EXTENSION_ID, payload)];
+        self.header_extensions
+            .push((PROTOCOL_FEATURE_ACTIVATION_EXTENSION_ID, payload));
+        self.header_extensions.sort_by_key(|(id, _)| *id);
+        Ok(())
+    }
+
+    /// Decode the optional sealed-start activation certificate header extension.
+    pub fn activation_certificate(
+        &self,
+    ) -> Result<Option<MigrationActivationCertificate>, ChainError> {
+        let mut decoded = None;
+        for (id, payload) in &self.header_extensions {
+            if *id != MIGRATION_ACTIVATION_CERT_EXTENSION_ID {
+                continue;
+            }
+            if decoded.is_some() {
+                return Err(ChainError::BlockError(
+                    "duplicate migration activation certificate extension".into(),
+                ));
+            }
+            decoded = Some(MigrationActivationCertificate::from_wire_bytes(payload)?);
+        }
+        Ok(decoded)
+    }
+
+    /// Attach the sealed-start activation certificate to the header extensions.
+    pub fn set_activation_certificate(
+        &mut self,
+        cert: &MigrationActivationCertificate,
+    ) -> Result<(), ChainError> {
+        let payload = cert.to_wire_bytes()?;
+        self.header_extensions
+            .retain(|(id, _)| *id != MIGRATION_ACTIVATION_CERT_EXTENSION_ID);
+        self.header_extensions
+            .push((MIGRATION_ACTIVATION_CERT_EXTENSION_ID, payload));
+        self.header_extensions.sort_by_key(|(id, _)| *id);
         Ok(())
     }
 
@@ -216,6 +259,16 @@ impl BlockHeader {
         // Overwrite the first 4 bytes with the big-endian block number
         result.0[0..4].copy_from_slice(&bn_be);
         Ok(Id(FixedBytes(result.0)))
+    }
+
+    /// The TaPoS prefix clients put in `ref_block_prefix`: bytes 8..12 of the
+    /// block id read as a little-endian u32, the way Antelope derives it.
+    pub fn ref_block_prefix(&self) -> Result<u32, ChainError> {
+        let id = self.calculate_id()?;
+        let prefix: [u8; 4] = id.as_bytes()[8..12]
+            .try_into()
+            .expect("a 32-byte id has bytes 8..12");
+        Ok(u32::from_le_bytes(prefix))
     }
 
     /// Validate the timestamp against its parent and a validator's current
@@ -264,6 +317,7 @@ impl BlockHeader {
             )?;
         }
         self.protocol_feature_activations()?;
+        self.activation_certificate()?;
         Ok(())
     }
 }
@@ -386,25 +440,30 @@ impl Serialize for SignedBlock {
     where
         S: serde::Serializer,
     {
-        let mut state = serializer.serialize_struct("Block", 9)?;
-        state.serialize_field("timestamp", &self.signed_block_header.header.timestamp)?;
-        state.serialize_field("producer", &self.signed_block_header.header.producer)?;
-        state.serialize_field("confirmed", &self.signed_block_header.header.confirmed)?;
-        state.serialize_field("previous", &self.signed_block_header.header.previous)?;
-        state.serialize_field(
-            "transaction_mroot",
-            &self.signed_block_header.header.transaction_mroot,
-        )?;
-        state.serialize_field(
-            "action_mroot",
-            &self.signed_block_header.header.action_mroot,
-        )?;
+        let header = &self.signed_block_header.header;
+        // Same fields and order as nodeos's get_block, so clients that derive
+        // TaPoS or decode the signature from the response (eosjs 16, WharfKit)
+        // find everything they expect. header_extensions and block_extensions
+        // are still left out.
+        let mut state = serializer.serialize_struct("Block", 13)?;
+        state.serialize_field("timestamp", &header.timestamp)?;
+        state.serialize_field("producer", &header.producer)?;
+        state.serialize_field("confirmed", &header.confirmed)?;
+        state.serialize_field("previous", &header.previous)?;
+        state.serialize_field("transaction_mroot", &header.transaction_mroot)?;
+        state.serialize_field("action_mroot", &header.action_mroot)?;
+        state.serialize_field("schedule_version", &header.schedule_version)?;
+        state.serialize_field("new_producers", &header.new_producers)?;
+        state.serialize_field("producer_signature", &self.signed_block_header.signature)?;
         state.serialize_field("transactions", &self.transactions)?;
+        state.serialize_field("id", &header.calculate_id().unwrap())?;
+        state.serialize_field("block_num", &header.block_num())?;
         state.serialize_field(
-            "id",
-            &self.signed_block_header.header.calculate_id().unwrap(),
+            "ref_block_prefix",
+            &header
+                .ref_block_prefix()
+                .map_err(serde::ser::Error::custom)?,
         )?;
-        state.serialize_field("block_num", &self.signed_block_header.header.block_num())?;
         state.end()
     }
 }
@@ -434,6 +493,7 @@ mod tests {
                 ProducerSchedule,
             },
         },
+        crypto::Signature,
     };
     use pulsevm_crypto::Digest;
     use pulsevm_database::BlockTimestamp;
@@ -443,6 +503,55 @@ mod tests {
         let signed_block = SignedBlock::default();
         let packed = signed_block.pack().unwrap();
         let _ = SignedBlock::read(&packed, &mut 0).unwrap();
+    }
+
+    #[test]
+    fn serialized_block_carries_the_tapos_and_signature_fields_clients_read() {
+        // Arrange
+        let mut block = SignedBlock::default();
+        block.signed_block_header.header.schedule_version = 7;
+        block.signed_block_header.header.new_producers = Some(ProducerSchedule {
+            version: 7,
+            producers: vec![ProducerKey {
+                producer_name: Name::from_str("pulse").unwrap(),
+                block_signing_key: PrivateKey::random().get_public_key(),
+            }],
+        });
+        block.signed_block_header.signature = Signature::from_str(
+            "SIG_K1_KZDbad1igYb6zfjGqziC4DwanAYv96DMJDb3NLgMgLwSximq6Gf3GjFQEVDsRYEihRvsx8BxSLvYHhyCVYyxHZZh2H2vtX",
+        )
+        .unwrap();
+        let id = block.id().unwrap();
+
+        // Act
+        let json = serde_json::to_value(&block).unwrap();
+
+        // Assert
+        let expected_prefix = u32::from_le_bytes(id.as_bytes()[8..12].try_into().unwrap());
+        assert_eq!(json["ref_block_prefix"], expected_prefix);
+        assert_eq!(
+            json["producer_signature"],
+            block.signed_block_header.signature.to_string()
+        );
+        assert_eq!(json["schedule_version"], 7);
+        assert_eq!(json["new_producers"]["version"], 7);
+        assert_eq!(
+            json["new_producers"]["producers"][0]["producer_name"],
+            "pulse"
+        );
+    }
+
+    #[test]
+    fn serialized_block_without_a_schedule_change_has_null_new_producers() {
+        // Act
+        let json = serde_json::to_value(SignedBlock::default()).unwrap();
+
+        // Assert
+        assert!(json["new_producers"].is_null());
+        assert_eq!(json["schedule_version"], 0);
+        // A block always has a well-formed signature string, never an empty body.
+        let signature = json["producer_signature"].as_str().unwrap();
+        assert!(Signature::from_str(signature).is_ok(), "{signature}");
     }
 
     #[test]

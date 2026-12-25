@@ -1,10 +1,18 @@
 name: E2E tests
 
 on:
+  # Docs-only changes cannot change the result (nothing here reads docs/ or a
+  # Markdown file).
   push:
     branches: [ main ]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
   pull_request:
     branches: [ main ]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
 
 # The e2e suite boots a real multi-node metalgo network with the PulseVM plugin
 # loaded, so it needs both a compiled plugin and a metalgo binary. The metalgo
@@ -16,6 +24,8 @@ env:
   # The VM ID metalgo resolves the plugin by. Derived from the name "pulsevm"
   # zero-padded to 32 bytes; see scripts/install.sh.
   VM_ID: rXcAFxZvio99epp6TzEwYfexCfPAbJuBTMsjUUoiT7PkVykNs
+  # MetalGo is built with it on a cache miss, and the e2e suite runs on it.
+  GO_VERSION: '1.26.10'
 
 permissions:
   contents: read
@@ -24,6 +34,12 @@ jobs:
   e2e:
     name: e2e-linux-amd64
     runs-on: ubuntu-24.04
+    env:
+      # Same values as every workflow sharing the rust-cache keys (they are part
+      # of the key); see test.yml.
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
     steps:
       - name: Configure LLVM APT repository
@@ -45,14 +61,13 @@ jobs:
         with:
           version: '27.1'
 
-      - name: Cache cargo registry
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      # Registry and compiled dependencies from test.yml's debug cache; restore only.
+      # Only the dependencies are cached, never the workspace crates (see test.yml).
+      - name: Cache cargo registry and dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-amd64-e2e-cargo-${{ hashFiles('**/Cargo.lock') }}
+          shared-key: debug
+          save-if: false
 
       - name: Build PulseVM plugin and E2E fixtures
         env:
@@ -74,18 +89,15 @@ jobs:
           # section in #cgo LDFLAGS ("disallowed LTO section"). 1.26.10 built it.
           # A floating '1.26' picked up 1.26.11 and broke every e2e run before
           # our tests started. Unpin once the MetalGo pin or the library moves on.
-          go-version: '1.26.10'
+          go-version: ${{ env.GO_VERSION }}
 
-      - name: Check out metalgo
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # Pinned upstream build, cached by version and Go version (the same entry
+      # cutover-e2e and the harness workflows use); built only on a miss.
+      - name: MetalGo
+        uses: ./.github/actions/metal-binaries
         with:
-          repository: MetalBlockchain/metalgo
-          ref: ${{ env.METALGO_VERSION }}
-          path: metalgo
-
-      - name: Build metalgo
-        working-directory: metalgo
-        run: ./scripts/build.sh
+          metalgo-version: ${{ env.METALGO_VERSION }}
+          go-version: ${{ env.GO_VERSION }}
 
       - name: Run e2e tests
         working-directory: tests/e2e
