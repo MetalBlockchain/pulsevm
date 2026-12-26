@@ -104,9 +104,23 @@ elections (`eosio.system` `set_proposed_producers` / `new_producers` /
 `schedule_version` / `eosio.prods` authority updates) continue executing
 deterministically for governance, rewards, and `get_producer_schedule`, while
 block signing and block verification remain anchored to the Avalanche validator
-signing schedule (`genesis.initial_key`). A post-cut election or `unregprod` /
+signing schedule (`producer_name` + `genesis.initial_key`, unless
+`antelope_block_signatures: true`). A post-cut election or `unregprod` /
 `kickbp` that drops the validator's producer name from the DPoS schedule logs a
 warning without halting block production.
+
+Operational invariants for #122-decoupled imported chains:
+- **Shared validator signing identity**: Every validator on an imported chain
+  uses the canonical `producer_name` (e.g. `eosio` for XPR) and signs blocks
+  with `genesis.initial_key`. Consensus finality and block authorship are
+  enforced by Avalanche validator staking/networking rather than rotating
+  in-VM DPoS block-signing keys.
+- **Rolling upgrade rule**: #122 decoupling activates unconditionally on
+  imported chains rather than at a separate protocol-upgrade height. A rolling
+  upgrade from a pre-#122 binary is safe only while no DPoS schedule promotion
+  excluding the shared `producer_name`/`initial_key` occurs during the upgrade
+  window; once all validators are upgraded, DPoS elections may freely rotate or
+  exclude `producer_name`.
 
 ## The tally (proving the *set* committed)
 

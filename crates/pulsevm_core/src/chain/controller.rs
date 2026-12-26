@@ -4214,17 +4214,31 @@ impl Controller {
         } else {
             self.verify_block_signature(block, signing_schedule, &parent_signing_state)?
         };
-        // Surface duplicate-producer misconfiguration: if a peer block carries
-        // our configured `producer_name` (and is not a block this node already
-        // built/verified), report it loudly so operators spot two validators
-        // sharing one producer name immediately instead of silently rotating
-        // turns. Only producers report it: an API/history node also configures a
-        // `producer_name` but never signs, so it would flag every block. The
-        // report is emitted once per offending `(producer, signer)` pair, since
-        // a shared identity otherwise logs on every block forever.
+        // Surface duplicate-producer misconfiguration: on a standard DPoS chain,
+        // if a peer block carries our configured `producer_name` (and is not a
+        // block this node already built/verified), report it loudly so operators
+        // spot two validators sharing one producer name immediately instead of
+        // silently rotating turns. On #122-decoupled imported chains every
+        // validator intentionally shares the canonical `producer_name` and
+        // `genesis.initial_key`, so skip when decoupled and `block_signer`
+        // matches our configured schedule key; still report if a different
+        // signer key is seen. Only producers report it: an API/history node also
+        // configures a `producer_name` but never signs, so it would flag every
+        // block. The report is emitted once per offending `(producer, signer)`
+        // pair.
+        let expected_decoupled_signer = self
+            .validator_signing_decoupled
+            .then(|| {
+                self.node_config.as_ref().and_then(|node| {
+                    self.validator_schedule
+                        .block_signing_key(&node.producer_name)
+                })
+            })
+            .flatten();
         if let Some(node) = self.node_config.as_ref()
             && node.block_production_enabled
             && block.signed_block_header.header.producer == node.producer_name
+            && expected_decoupled_signer.is_none_or(|expected| expected != &block_signer)
             && self
                 .logged_duplicate_producers
                 .insert((node.producer_name, block_signer))

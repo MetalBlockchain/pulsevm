@@ -236,6 +236,18 @@ pub struct RpcService {
 /// modulo is a mask; 64 keeps unrelated payers from colliding in practice.
 const PAYER_ADMISSION_SHARDS: usize = 64;
 
+/// Mix an Antelope `Name` `u64` before masking to [`PAYER_ADMISSION_SHARDS`].
+/// Names shorter than 12 characters encode with zero low bits, so raw `payer % 64`
+/// collapses nearly all accounts into shard 0.
+#[inline]
+fn payer_admission_shard(payer: u64) -> usize {
+    let mut x = payer.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    (x as usize) & (PAYER_ADMISSION_SHARDS - 1)
+}
+
 /// Give a transaction-path failure the nodeos exception type clients branch
 /// on. Anything unclassified stays an untyped error rather than being reported
 /// as the client's fault.
@@ -388,6 +400,9 @@ fn is_unrecoverable_signature_message(message: &str) -> bool {
         .any(|prefix| message.starts_with(prefix))
 }
 
+/// Returns `true` when `error` is an objective pre-execution authorization,
+/// missing-account, or missing-permission failure whose affected actor/account
+/// could be created or updated by a pooled `newaccount` / authority mutation.
 fn is_pre_execution_auth_or_account_error(error: &ChainError) -> bool {
     match error {
         ChainError::AuthorizationError(_) | ChainError::MissingAuthError(_) => true,
@@ -397,6 +412,51 @@ fn is_pre_execution_auth_or_account_error(error: &ChainError) -> bool {
                 || message.contains("non-existent permission")
         }
         _ => false,
+    }
+}
+
+/// Extract the specific actor/account `Name` (`u64`) referenced by a
+/// pre-execution authorization, missing-account, or missing-permission error,
+/// when the error message names it. Used to prevent an unrelated pooled
+/// `newaccount` / `updateauth` from triggering up to 64 pool replays on a
+/// wrong-signature push for an already-existing account.
+fn pre_execution_error_target_account(error: &ChainError) -> Option<u64> {
+    let parse_name = |raw: &str| Name::from_str(raw.trim()).ok().map(|n| n.as_u64());
+    match error {
+        ChainError::AuthorizationError(message) => {
+            // "transaction declares authority 'actor@perm' but does not have signatures for it"
+            if let Some(rest) = message.strip_prefix("transaction declares authority '")
+                && let Some((perm_level, _)) = rest.split_once('\'')
+                && let Some((actor, _)) = perm_level.split_once('@')
+            {
+                return parse_name(actor);
+            }
+            None
+        }
+        ChainError::MissingAuthError(message) => {
+            // "missing authority of actor"
+            message
+                .strip_prefix("missing authority of ")
+                .and_then(parse_name)
+        }
+        ChainError::TransactionError(message) => {
+            if let Some((_, name)) = message.rsplit_once("references non-existent account ") {
+                return parse_name(name);
+            }
+            if let Some(rest) = message.strip_prefix("action's authorizing actor '")
+                && let Some((actor, _)) = rest.split_once('\'')
+            {
+                return parse_name(actor);
+            }
+            if let Some((_, perm_level)) =
+                message.rsplit_once("include a non-existent permission: ")
+                && let Some((actor, _)) = perm_level.split_once('@')
+            {
+                return parse_name(actor);
+            }
+            None
+        }
+        _ => None,
     }
 }
 
@@ -889,7 +949,7 @@ impl RpcService {
         let payer_lock = packed_trx
             .get_transaction()
             .first_authorizer()
-            .map(|payer| &self.payer_admission_locks[(payer as usize) % PAYER_ADMISSION_SHARDS]);
+            .map(|payer| &self.payer_admission_locks[payer_admission_shard(payer)]);
         let _payer_guard = match payer_lock {
             Some(lock) => Some(lock.lock().await),
             None => None,
@@ -1006,11 +1066,17 @@ impl RpcService {
             }
             Err(direct_error) => {
                 let auth_or_account_failure = is_pre_execution_auth_or_account_error(&direct_error);
+                let target_account = if auth_or_account_failure {
+                    pre_execution_error_target_account(&direct_error)
+                } else {
+                    None
+                };
                 // Only inspect matching pooled dependencies (including any
                 // detached build/verify batches) if the direct check failed in
                 // a way earlier pooled transactions could resolve. Unrelated
-                // failing pushes (and bad-signature pushes when no account or
-                // authority mutation is queued) pay zero pool replays.
+                // failing pushes (and wrong-signature pushes unless a pooled
+                // transaction actually creates/mutates the failing account's
+                // authority) pay zero pool replays.
                 let matching_pool = {
                     let lock_started = Instant::now();
                     let mempool = self.mempool.read().await;
@@ -1025,12 +1091,13 @@ impl RpcService {
                         )
                     }
                 };
-                if matching_pool.is_empty()
-                    || (auth_or_account_failure
-                        && !matching_pool.iter().any(
-                            pulsevm_core::mempool::transaction_contains_account_or_auth_mutation,
-                        ))
-                {
+                let has_relevant_mutation = matching_pool.iter().any(|tx| {
+                    pulsevm_core::mempool::transaction_mutates_account_or_auth_for(
+                        tx,
+                        target_account,
+                    )
+                });
+                if matching_pool.is_empty() || (auth_or_account_failure && !has_relevant_mutation) {
                     return Err(direct_error);
                 }
                 let controller = self.controller.clone();
@@ -1119,6 +1186,15 @@ impl RpcService {
                         super::fault_hooks::build_delay();
                         controller.build_block_with_outcomes_sync(guard.batch_mut())
                     };
+                    // Register the built block on the guard *before* returning
+                    // from `spawn_blocking` so cancelling `build_block` while
+                    // the blocking task is executing still discards the
+                    // unpublished block and restores its included transactions.
+                    if let Ok(outcome) = &res
+                        && let Ok(block_id) = outcome.block.id()
+                    {
+                        guard.set_unpublished_block(controller, block_id);
+                    }
                     (guard, res)
                 })
                 .await
@@ -1130,11 +1206,6 @@ impl RpcService {
             }
             Err(error) => Err(error),
         };
-        if let Ok(outcome) = &result
-            && let Ok(block_id) = outcome.block.id()
-        {
-            guard.set_unpublished_block(self.controller.clone(), block_id);
-        }
         self.restore_batch(&mut guard).await;
         match result {
             Ok(outcome) => {
@@ -6513,6 +6584,58 @@ mod tests {
         let rebuilt = service.build_block().await.unwrap();
         assert_eq!(rebuilt.transactions.len(), 1);
         assert_eq!(rebuilt.transactions[0].transaction_id(), queued.id());
+    }
+
+    // Paul, 2026-12-26: names shorter than 12 characters have zero low bits, so
+    // raw `payer % 64` collapsed nearly every account into shard 0.
+    #[test]
+    fn payer_admission_shards_distribute_short_names() {
+        let shards: std::collections::HashSet<usize> = [
+            "eosio",
+            "alice",
+            "bob",
+            "protonnz",
+            "eosio.token",
+            "pulse",
+            "funder",
+            "charlie",
+        ]
+        .into_iter()
+        .map(|s| payer_admission_shard(Name::from_str(s).unwrap().as_u64()))
+        .collect();
+        assert!(
+            shards.len() >= 4,
+            "short names must distribute across shards, got {shards:?}"
+        );
+    }
+
+    // Paul, 2026-12-26: a wrong-signature push for `pulse` must not replay
+    // `pulse`'s own pooled `newaccount` (which creates a different account and
+    // cannot cure `pulse`'s signature).
+    #[tokio::test]
+    async fn wrong_signature_push_does_not_replay_unrelated_pooled_newaccount() {
+        let (service, _mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+
+        // Queue a valid `newaccount` from `pulse` for `otheracct`.
+        let create = newaccount_tx(&genesis_key, &genesis_key, "otheracct", &chain_id);
+        assert!(service.admit_transaction(create).await.unwrap());
+
+        // A wrong-signature push for `pulse` matches `pulse` in the pool's
+        // key_index, and `otheracct` is a `newaccount` mutation, but it targets
+        // `otheracct`, not `pulse` — so `pulse`'s wrong signature must not
+        // trigger a controller pool replay.
+        let wrong_key = PrivateKey::random();
+        let bad_sig = newaccount_tx(&wrong_key, &wrong_key, "badsig2", &chain_id);
+        let before_fallback = service.admission_metrics().fallback_controller_preflights;
+        let error = service
+            .admit_transaction(bad_sig)
+            .await
+            .expect_err("wrong-signature push must be refused");
+        assert!(matches!(error, ChainError::AuthorizationError(_)));
+        assert_eq!(
+            service.admission_metrics().fallback_controller_preflights,
+            before_fallback
+        );
     }
 
     #[tokio::test]

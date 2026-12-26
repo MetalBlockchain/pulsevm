@@ -217,6 +217,43 @@ pub fn transaction_contains_account_or_auth_mutation(packed: &PackedTransaction)
         .any(|action| ACCOUNT_OR_AUTH_MUTATIONS.contains(&action.name().as_u64()))
 }
 
+/// Target account (`u64`) created or whose authority is mutated by `action`,
+/// when `action` is one of `ACCOUNT_OR_AUTH_MUTATIONS`.
+/// - `newaccount(creator, name, ...)` -> `name` (offset 8)
+/// - `updateauth` / `deleteauth` / `linkauth` / `unlinkauth` -> `account` (offset 0)
+fn action_account_or_auth_mutation_target(action_name: u64, data: &[u8]) -> Option<u64> {
+    let offset = if action_name == ACTION_NEWACCOUNT {
+        8
+    } else if ACCOUNT_OR_AUTH_MUTATIONS.contains(&action_name) {
+        0
+    } else {
+        return None;
+    };
+    data.get(offset..offset + 8)
+        .and_then(|slice| slice.try_into().ok())
+        .map(u64::from_le_bytes)
+}
+
+/// Whether `packed` creates or mutates authority for `target_account` (or, if
+/// `target_account` is `None`, contains any account/authority mutation).
+pub fn transaction_mutates_account_or_auth_for(
+    packed: &PackedTransaction,
+    target_account: Option<u64>,
+) -> bool {
+    packed.get_transaction().actions.iter().any(|action| {
+        let action_name = action.name().as_u64();
+        if !ACCOUNT_OR_AUTH_MUTATIONS.contains(&action_name) {
+            return false;
+        }
+        match target_account {
+            Some(target) => {
+                action_account_or_auth_mutation_target(action_name, &action.data()) == Some(target)
+            }
+            None => true,
+        }
+    })
+}
+
 pub struct Mempool {
     transactions_list: VecDeque<Arc<PackedTransaction>>,
     transactions_map: HashSet<Id>,
@@ -634,7 +671,7 @@ impl Mempool {
         let started = Instant::now();
         let mut expanded_keys: HashSet<u64> = HashSet::with_capacity(initial_keys.len() * 2);
         let mut key_queue: VecDeque<u64> = VecDeque::new();
-        for key in initial_keys {
+        for &key in &initial_keys {
             if expanded_keys.insert(key) {
                 key_queue.push_back(key);
             }
@@ -647,6 +684,93 @@ impl Mempool {
         let mut matched: Vec<((usize, i64), Arc<PackedTransaction>)> = Vec::new();
         let mut inspected = 0usize;
 
+        // First collect account/authority mutations (`newaccount`, `updateauth`,
+        // `deleteauth`, `linkauth`, `unlinkauth`) across every initial key so
+        // >= 64 ordinary transfers from a busy payer cannot exhaust `max_matches`
+        // before a `newaccount` / `updateauth` on another initial key is seen.
+        let try_insert_candidate =
+            |candidate_bytes: &[u8; 32],
+             meta: &EntryMeta,
+             batch_rank: usize,
+             matched_ids: &mut HashSet<Id>,
+             matched: &mut Vec<((usize, i64), Arc<PackedTransaction>)>,
+             expanded_keys: &mut HashSet<u64>,
+             key_queue: &mut VecDeque<u64>| {
+                let candidate_id = Id::new(*candidate_bytes);
+                if &candidate_id == target.id() || matched_ids.contains(&candidate_id) {
+                    return;
+                }
+                matched_ids.insert(candidate_id);
+                matched.push(((batch_rank, meta.seq), Arc::clone(&meta.tx)));
+                for &next_key in &meta.keys {
+                    if expanded_keys.insert(next_key) {
+                        key_queue.push_back(next_key);
+                    }
+                }
+            };
+
+        if self.has_account_or_auth_mutations() {
+            for &key in &initial_keys {
+                if inspected >= max_scan || matched.len() >= max_matches {
+                    break;
+                }
+                if let Some(bucket) = self.key_index.get(&key) {
+                    for (_, candidate_bytes) in bucket.iter().rev() {
+                        if inspected >= max_scan || matched.len() >= max_matches {
+                            break;
+                        }
+                        inspected += 1;
+                        let candidate_id = Id::new(*candidate_bytes);
+                        let Some(meta) = self.meta_by_id.get(&candidate_id) else {
+                            continue;
+                        };
+                        if !meta.mutates_account_or_auth {
+                            continue;
+                        }
+                        try_insert_candidate(
+                            candidate_bytes,
+                            meta,
+                            usize::MAX,
+                            &mut matched_ids,
+                            &mut matched,
+                            &mut expanded_keys,
+                            &mut key_queue,
+                        );
+                    }
+                }
+                for (batch_rank, batch) in self.detached_batches.iter().enumerate().rev() {
+                    if inspected >= max_scan || matched.len() >= max_matches {
+                        break;
+                    }
+                    let Some(bucket) = batch.key_index.get(&key) else {
+                        continue;
+                    };
+                    for (_, candidate_bytes) in bucket.iter().rev() {
+                        if inspected >= max_scan || matched.len() >= max_matches {
+                            break;
+                        }
+                        inspected += 1;
+                        let candidate_id = Id::new(*candidate_bytes);
+                        let Some(meta) = batch.meta_by_id.get(&candidate_id) else {
+                            continue;
+                        };
+                        if !meta.mutates_account_or_auth {
+                            continue;
+                        }
+                        try_insert_candidate(
+                            candidate_bytes,
+                            meta,
+                            batch_rank,
+                            &mut matched_ids,
+                            &mut matched,
+                            &mut expanded_keys,
+                            &mut key_queue,
+                        );
+                    }
+                }
+            }
+        }
+
         while let Some(key) = key_queue.pop_front() {
             if inspected >= max_scan
                 || matched.len() >= max_matches
@@ -658,24 +782,23 @@ impl Mempool {
             // Search live pool newest-first, then detached batches newest-first.
             if let Some(bucket) = self.key_index.get(&key) {
                 for (_, candidate_bytes) in bucket.iter().rev() {
-                    let candidate_id = &Id::new(*candidate_bytes);
                     if inspected >= max_scan || matched.len() >= max_matches {
                         break;
                     }
                     inspected += 1;
-                    if candidate_id == target.id() || matched_ids.contains(candidate_id) {
-                        continue;
-                    }
-                    let Some(meta) = self.meta_by_id.get(candidate_id) else {
+                    let candidate_id = Id::new(*candidate_bytes);
+                    let Some(meta) = self.meta_by_id.get(&candidate_id) else {
                         continue;
                     };
-                    matched_ids.insert(*candidate_id);
-                    matched.push(((usize::MAX, meta.seq), Arc::clone(&meta.tx)));
-                    for &next_key in &meta.keys {
-                        if expanded_keys.insert(next_key) {
-                            key_queue.push_back(next_key);
-                        }
-                    }
+                    try_insert_candidate(
+                        candidate_bytes,
+                        meta,
+                        usize::MAX,
+                        &mut matched_ids,
+                        &mut matched,
+                        &mut expanded_keys,
+                        &mut key_queue,
+                    );
                 }
             }
 
@@ -687,24 +810,23 @@ impl Mempool {
                     continue;
                 };
                 for (_, candidate_bytes) in bucket.iter().rev() {
-                    let candidate_id = &Id::new(*candidate_bytes);
                     if inspected >= max_scan || matched.len() >= max_matches {
                         break;
                     }
                     inspected += 1;
-                    if candidate_id == target.id() || matched_ids.contains(candidate_id) {
-                        continue;
-                    }
-                    let Some(meta) = batch.meta_by_id.get(candidate_id) else {
+                    let candidate_id = Id::new(*candidate_bytes);
+                    let Some(meta) = batch.meta_by_id.get(&candidate_id) else {
                         continue;
                     };
-                    matched_ids.insert(*candidate_id);
-                    matched.push(((batch_rank, meta.seq), Arc::clone(&meta.tx)));
-                    for &next_key in &meta.keys {
-                        if expanded_keys.insert(next_key) {
-                            key_queue.push_back(next_key);
-                        }
-                    }
+                    try_insert_candidate(
+                        candidate_bytes,
+                        meta,
+                        batch_rank,
+                        &mut matched_ids,
+                        &mut matched,
+                        &mut expanded_keys,
+                        &mut key_queue,
+                    );
                 }
             }
         }
@@ -1666,5 +1788,114 @@ mod tests {
         let matched = mempool.matching_pending_for_preflight(&target, 1, 8);
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].id(), first.id());
+    }
+
+    // Paul, 2026-12-26: when `funder` creates `newacct` and then queues >= 64
+    // transfers ahead of `funder -> newacct`, the 64-match cap used to fill
+    // with transfers and miss `newaccount newacct`.
+    #[test]
+    fn account_or_auth_mutation_is_found_behind_sixty_four_transfers_from_same_funder() {
+        use crate::chain::name::Name;
+        use std::str::FromStr;
+
+        let mut mempool = Mempool::new();
+        let funder = Name::from_str("funder").unwrap().as_u64();
+        let newacct = Name::from_str("newacct").unwrap().as_u64();
+        let other = Name::from_str("other").unwrap().as_u64();
+
+        let mut newacct_data = Vec::new();
+        newacct_data.extend_from_slice(&funder.to_le_bytes());
+        newacct_data.extend_from_slice(&newacct.to_le_bytes());
+        // Build a real `newaccount` action name so `mutates_account_or_auth` is set.
+        let create_action = crate::chain::transaction::Action::new(
+            Name::from_str("eosio").unwrap(),
+            Name::from_str("newaccount").unwrap(),
+            newacct_data,
+            vec![crate::chain::authority::PermissionLevel::new(
+                funder,
+                Name::from_str("active").unwrap().as_u64(),
+            )],
+        );
+        let create_trx = Transaction::new(
+            TransactionHeader::new(TimePointSec::maximum(), 1, 0, 0u32.into(), 0, 0u32.into()),
+            vec![],
+            vec![create_action],
+        );
+        let create_packed = PackedTransaction::new(
+            Vec::new(),
+            TransactionCompression::None,
+            pulsevm_crypto::Bytes::default(),
+            create_trx.pack().unwrap().into(),
+        )
+        .unwrap();
+        assert!(mempool.add_transaction(create_packed.clone()));
+
+        let mut transfer_data = Vec::new();
+        transfer_data.extend_from_slice(&funder.to_le_bytes());
+        transfer_data.extend_from_slice(&other.to_le_bytes());
+        transfer_data.extend_from_slice(&100i64.to_le_bytes());
+        transfer_data.extend_from_slice(&0x0000_0000_5250_5804u64.to_le_bytes());
+        for i in 0..100u16 {
+            let transfer = crate::chain::transaction::Action::new(
+                Name::from_str("eosio.token").unwrap(),
+                Name::from_str("transfer").unwrap(),
+                transfer_data.clone(),
+                vec![crate::chain::authority::PermissionLevel::new(
+                    funder,
+                    Name::from_str("active").unwrap().as_u64(),
+                )],
+            );
+            let trx = Transaction::new(
+                TransactionHeader::new(
+                    TimePointSec::maximum(),
+                    10 + i,
+                    0,
+                    0u32.into(),
+                    0,
+                    0u32.into(),
+                ),
+                vec![],
+                vec![transfer],
+            );
+            let packed = PackedTransaction::new(
+                Vec::new(),
+                TransactionCompression::None,
+                pulsevm_crypto::Bytes::default(),
+                trx.pack().unwrap().into(),
+            )
+            .unwrap();
+            assert!(mempool.add_transaction(packed));
+        }
+
+        let mut target_data = Vec::new();
+        target_data.extend_from_slice(&funder.to_le_bytes());
+        target_data.extend_from_slice(&newacct.to_le_bytes());
+        let target_action = crate::chain::transaction::Action::new(
+            Name::from_str("eosio.token").unwrap(),
+            Name::from_str("transfer").unwrap(),
+            target_data,
+            vec![crate::chain::authority::PermissionLevel::new(
+                funder,
+                Name::from_str("active").unwrap().as_u64(),
+            )],
+        );
+        let target_trx = Transaction::new(
+            TransactionHeader::new(TimePointSec::maximum(), 999, 0, 0u32.into(), 0, 0u32.into()),
+            vec![],
+            vec![target_action],
+        );
+        let target = PackedTransaction::new(
+            Vec::new(),
+            TransactionCompression::None,
+            pulsevm_crypto::Bytes::default(),
+            target_trx.pack().unwrap().into(),
+        )
+        .unwrap();
+
+        let matched = mempool.matching_pending_for_preflight(&target, 2_048, 64);
+        assert!(
+            matched.iter().any(|t| t.id() == create_packed.id()),
+            "newaccount newacct must not be starved behind 100 transfers from funder"
+        );
     }
 }
