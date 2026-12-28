@@ -27,43 +27,48 @@ impl NumBytes for VarUint32 {
 }
 
 impl Read for VarUint32 {
+    /// Decode an `fc::unsigned_int` exactly as `fc::raw::unpack` does.
+    ///
+    /// Leap's unpacker has **no length bound**: it keeps consuming bytes while
+    /// the continuation bit is set, accumulating into a `uint64_t` and finally
+    /// truncating to `uint32_t`. A byte whose payload is zero contributes
+    /// nothing at any shift, so a long run of `0x80` bytes followed by `0x00`
+    /// decodes to `0`. XPR Mainnet block 415283583 carries exactly that: a
+    /// 27-byte `0x80..0x80 0x00` encoding of `max_net_usage_words = 0` inside a
+    /// `webauthn::exec` payload, which Leap accepts and a 5-byte cap rejected.
+    ///
+    /// Only a non-zero payload that would land past bit 63 is a genuine
+    /// overflow; everything else is truncated to `u32` like Leap does, so a
+    /// block Leap accepts is never rejected here.
     #[inline(always)]
     fn read(bytes: &[u8], pos: &mut usize) -> Result<Self, ReadError> {
-        let mut result: u32 = 0;
+        let mut result: u64 = 0;
         let mut shift = 0u32;
 
-        // u32 needs at most 5 groups of 7 bits (5 * 7 = 35; last group limited to 4 bits)
-        for i in 0..5 {
+        loop {
             if *pos >= bytes.len() {
                 return Err(ReadError::NotEnoughBytes);
             }
             let byte = bytes[*pos];
             *pos += 1;
 
-            let low7 = (byte & 0x7F) as u32;
+            let low7 = u64::from(byte & 0x7F);
 
-            // prevent shifting beyond 31 bits
-            if shift >= 32 {
+            if shift < 64 {
+                result |= low7 << shift;
+            } else if low7 != 0 {
+                // A non-zero payload past bit 63 cannot be represented; Leap's
+                // shift is undefined there, so refuse rather than guess.
                 return Err(ReadError::Overflow);
             }
-
-            // for the 5th byte, only the lower 4 bits are allowed for u32 (bits 28..31)
-            if i == 4 && (low7 & 0xF0) != 0 {
-                return Err(ReadError::Overflow);
-            }
-
-            result |= low7 << shift;
 
             if (byte & 0x80) == 0 {
-                // this was the last byte
-                return Ok(VarUint32(result));
+                // fc truncates its uint64_t accumulator to uint32_t.
+                return Ok(VarUint32(result as u32));
             }
 
-            shift += 7;
+            shift = shift.saturating_add(7);
         }
-
-        // if we fell out of the loop, we saw 5 continuation bits -> too long for u32
-        Err(ReadError::ParseError)
     }
 }
 
@@ -189,6 +194,45 @@ mod tests {
         assert_eq!(
             VarUint32::read(&[0xFF, 0xFF, 0xFF, 0xFF, 0x0F], &mut p).unwrap(),
             VarUint32(u32::MAX)
+        );
+    }
+
+    /// XPR Mainnet block 415283583 (`webauthn::exec` for `mxsweep4`) encodes the
+    /// inner transaction's `max_net_usage_words = 0` as 26 `0x80` bytes plus a
+    /// terminating `0x00`. Leap's `fc::raw::unpack` accepts it; a 5-byte cap
+    /// rejected the block and stalled the mainnet replay.
+    #[test]
+    fn varuint_read_accepts_fc_unbounded_zero_padding() {
+        let mut encoded = vec![0x80u8; 26];
+        encoded.push(0x00);
+        let mut p = 0;
+        assert_eq!(VarUint32::read(&encoded, &mut p).unwrap(), VarUint32(0));
+        assert_eq!(p, encoded.len(), "the whole encoding is consumed");
+    }
+
+    /// Padding is only harmless while the payload is zero: a non-zero payload
+    /// that would land past bit 63 is a real overflow, not a truncation.
+    #[test]
+    fn varuint_read_rejects_non_zero_payload_past_bit_63() {
+        let mut encoded = vec![0x80u8; 10];
+        encoded.push(0x01);
+        let mut p = 0;
+        assert!(matches!(
+            VarUint32::read(&encoded, &mut p),
+            Err(ReadError::Overflow)
+        ));
+    }
+
+    /// Leap truncates its `uint64_t` accumulator to `uint32_t`, so a value that
+    /// only fits in the upper bits decodes to its low 32 bits rather than
+    /// failing.
+    #[test]
+    fn varuint_read_truncates_like_fc() {
+        // 0x1_0000_0001 = 2^32 + 1, encoded in 5 groups of 7 bits.
+        let mut p = 0;
+        assert_eq!(
+            VarUint32::read(&[0x81, 0x80, 0x80, 0x80, 0x10], &mut p).unwrap(),
+            VarUint32(1)
         );
     }
 
