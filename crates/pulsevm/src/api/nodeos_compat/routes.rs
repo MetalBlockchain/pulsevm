@@ -473,12 +473,15 @@ fn raised_during_execution(error: &LeapError) -> bool {
 }
 
 /// Refusals decided by PulseVM's local admission gate before execution (a full
-/// mempool or an objective payer resource-window check) never executed and must
-/// stay errors rather than answering 202 with a synthetic execution failure trace.
+/// mempool, an objective payer resource-window check, or an unrecoverable
+/// signature payload) never executed and must stay errors rather than answering
+/// 202 with a synthetic execution failure trace.
 fn pre_execution_admission_refusal(error: &LeapError, detail: &str) -> bool {
+    let stripped = detail.strip_prefix("transaction error: ").unwrap_or(detail);
     (error.code == TRANSACTION_EXCEPTION.code
         && (detail.starts_with("mempool refused transaction:")
-            || detail.starts_with("migration chain is sealed at height ")))
+            || detail.starts_with("migration chain is sealed at height ")
+            || crate::chain::is_unrecoverable_signature_message(stripped)))
         || ((error.code == TX_CPU_USAGE_EXCEEDED.code || error.code == TX_NET_USAGE_EXCEEDED.code)
             && detail.contains("cannot afford the transaction:"))
 }

@@ -2,6 +2,7 @@ use core::fmt;
 use std::{
     borrow::Cow,
     collections::{
+        BTreeMap,
         BTreeSet,
         HashMap,
         HashSet,
@@ -930,7 +931,7 @@ impl MempoolAdmissionState {
         &self,
         packed_transaction: &PackedTransaction,
         pending_block_timestamp: &BlockTimestamp,
-        pending_payer_usage: Option<crate::chain::mempool::PendingPayerUsage>,
+        pending_payer_usages: Option<&BTreeMap<u64, crate::chain::mempool::PendingPayerUsage>>,
     ) -> Result<(), ChainError> {
         self.sealed_gate.ensure_unsealed_for_admission()?;
         let signed_transaction = packed_transaction.get_signed_transaction();
@@ -1019,7 +1020,7 @@ impl MempoolAdmissionState {
             pending_block_timestamp,
             packed_transaction,
             transaction,
-            pending_payer_usage,
+            pending_payer_usages,
         )?;
 
         if self
@@ -1043,7 +1044,7 @@ impl MempoolAdmissionState {
     /// transaction will face at execution: billed authorizers must be able to
     /// pay at least `min_transaction_cpu_usage` of CPU and the transaction's own
     /// NET, taking into account both node-local subjective bills and any
-    /// already-queued mempool transactions for the first authorizer. Unlimited
+    /// already-queued mempool transactions for every billed authorizer. Unlimited
     /// accounts (limit `-1`) and greylisting are handled as at execution.
     fn check_payer_resource_window(
         db: &Database,
@@ -1051,7 +1052,7 @@ impl MempoolAdmissionState {
         pending_block_timestamp: &BlockTimestamp,
         packed_transaction: &PackedTransaction,
         transaction: &Transaction,
-        pending_payer_usage: Option<crate::chain::mempool::PendingPayerUsage>,
+        pending_payer_usages: Option<&BTreeMap<u64, crate::chain::mempool::PendingPayerUsage>>,
     ) -> Result<(), ChainError> {
         let Some(first_authorizer) = transaction.first_authorizer() else {
             return Ok(());
@@ -1112,8 +1113,8 @@ impl MempoolAdmissionState {
                 }
             };
 
-            let (pending_cpu, pending_net) = if payer.as_u64() == first_authorizer
-                && let Some(pending) = pending_payer_usage
+            let (pending_cpu, pending_net) = if let Some(pending) =
+                pending_payer_usages.and_then(|usages| usages.get(&payer.as_u64()))
                 && pending.tx_count > 0
             {
                 let p_cpu = pending.queued_cpu_points(min_cpu);
@@ -5603,18 +5604,18 @@ impl Controller {
     /// Execute `transaction` speculatively against the preferred committed state
     /// (with fallback to unpreferred verified blocks) and return the measured
     /// billed CPU points so mempool admission can reserve the transaction's
-    /// actual expected CPU cost against `pending_payer_usage`.
+    /// actual expected CPU cost against `pending_payer_usages`.
     pub fn preflight_direct_for_mempool_with_usage(
         &mut self,
         transaction: &PackedTransaction,
         pending_block_timestamp: &BlockTimestamp,
-        pending_payer_usage: Option<crate::chain::mempool::PendingPayerUsage>,
+        pending_payer_usages: Option<&BTreeMap<u64, crate::chain::mempool::PendingPayerUsage>>,
     ) -> Result<u64, ChainError> {
         let direct = self.preflight_against_state(
             transaction,
             pending_block_timestamp,
             &[],
-            pending_payer_usage,
+            pending_payer_usages,
         );
         match direct {
             Ok(cpu) => Ok(cpu),
@@ -5628,7 +5629,7 @@ impl Controller {
                     transaction,
                     pending_block_timestamp,
                     &unpreferred,
-                    pending_payer_usage,
+                    pending_payer_usages,
                 ) {
                     Ok(cpu) => Ok(cpu),
                     Err(_) => Err(direct_error),
@@ -5706,14 +5707,14 @@ impl Controller {
         transaction: &PackedTransaction,
         pending_block_timestamp: &BlockTimestamp,
         pending: &[PackedTransaction],
-        pending_payer_usage: Option<crate::chain::mempool::PendingPayerUsage>,
+        pending_payer_usages: Option<&BTreeMap<u64, crate::chain::mempool::PendingPayerUsage>>,
     ) -> Result<u64, ChainError> {
         let start = pending.len().saturating_sub(MAX_PREFLIGHT_POOL_REPLAY);
         self.preflight_against_state(
             transaction,
             pending_block_timestamp,
             &pending[start..],
-            pending_payer_usage,
+            pending_payer_usages,
         )
     }
 
@@ -5766,7 +5767,7 @@ impl Controller {
         transaction: &PackedTransaction,
         pending_block_timestamp: &BlockTimestamp,
         pending: &[PackedTransaction],
-        pending_payer_usage: Option<crate::chain::mempool::PendingPayerUsage>,
+        pending_payer_usages: Option<&BTreeMap<u64, crate::chain::mempool::PendingPayerUsage>>,
     ) -> Result<u64, ChainError> {
         struct ArenaUndoGuard(Option<Database>);
         impl ArenaUndoGuard {
@@ -5851,36 +5852,57 @@ impl Controller {
         // that `finalize()` recorded inside the rolled-back session.
         result.and_then(|res| {
             let measured_cpu = u64::from(res.billed_cpu_time_us);
-            if let Some(pending_usage) = pending_payer_usage
-                && pending_usage.tx_count > 0
+            if let Some(pending_usages) = pending_payer_usages
+                && !pending_usages.is_empty()
                 && let Some(first_authorizer) = transaction.get_transaction().first_authorizer()
             {
-                let payer = Name::new(first_authorizer);
-                let (cpu_limit, _) = ResourceLimitsManager::get_account_cpu_limit(
-                    &self.db,
-                    &payer,
-                    Some(MAXIMUM_ELASTIC_RESOURCE_MULTIPLIER),
-                )?;
-                if cpu_limit >= 0 {
-                    let chain_config = self.db.chain_config()?;
-                    let min_cpu = chain_config.min_transaction_cpu_usage as u64;
-                    let cpu_window = self.db.get_account_cpu_usage_average_window()?;
-                    let net_window = self.db.get_account_net_usage_average_window()?;
-                    let bill = self.subjective_billing.get_bill(
-                        payer.as_u64(),
-                        pending_block_timestamp.slot(),
-                        cpu_window,
-                        net_window,
-                    );
-                    let queued_cpu = pending_usage.queued_cpu_points(min_cpu);
-                    let remaining_cpu = (cpu_limit as u64)
-                        .saturating_sub(bill.cpu)
-                        .saturating_sub(queued_cpu);
-                    if remaining_cpu < measured_cpu {
-                        return Err(ChainError::TxCpuUsageExceeded(format!(
-                            "payer {} cannot afford the transaction: available CPU {} after queued mempool usage is below its {} cost",
-                            payer, remaining_cpu, measured_cpu
-                        )));
+                let only_bill_first = self.db.protocol_feature_activated(
+                    crate::chain::transaction_context::ONLY_BILL_FIRST_AUTHORIZER_FEATURE_DIGEST,
+                );
+                let mut billed_accounts: BTreeSet<u64> = BTreeSet::new();
+                if only_bill_first {
+                    billed_accounts.insert(first_authorizer);
+                } else {
+                    for action in &transaction.get_transaction().actions {
+                        for auth in action.authorization() {
+                            billed_accounts.insert(auth.actor());
+                        }
+                    }
+                }
+                let chain_config = self.db.chain_config()?;
+                let min_cpu = chain_config.min_transaction_cpu_usage as u64;
+                let cpu_window = self.db.get_account_cpu_usage_average_window()?;
+                let net_window = self.db.get_account_net_usage_average_window()?;
+                for payer_raw in billed_accounts {
+                    let Some(pending_usage) = pending_usages.get(&payer_raw) else {
+                        continue;
+                    };
+                    if pending_usage.tx_count == 0 {
+                        continue;
+                    }
+                    let payer = Name::new(payer_raw);
+                    let (cpu_limit, _) = ResourceLimitsManager::get_account_cpu_limit(
+                        &self.db,
+                        &payer,
+                        Some(MAXIMUM_ELASTIC_RESOURCE_MULTIPLIER),
+                    )?;
+                    if cpu_limit >= 0 {
+                        let bill = self.subjective_billing.get_bill(
+                            payer_raw,
+                            pending_block_timestamp.slot(),
+                            cpu_window,
+                            net_window,
+                        );
+                        let queued_cpu = pending_usage.queued_cpu_points(min_cpu);
+                        let remaining_cpu = (cpu_limit as u64)
+                            .saturating_sub(bill.cpu)
+                            .saturating_sub(queued_cpu);
+                        if remaining_cpu < measured_cpu {
+                            return Err(ChainError::TxCpuUsageExceeded(format!(
+                                "payer {} cannot afford the transaction: available CPU {} after queued mempool usage is below its {} cost",
+                                payer, remaining_cpu, measured_cpu
+                            )));
+                        }
                     }
                 }
             }
@@ -21257,6 +21279,113 @@ mod tests {
         assert!(
             msg.contains("CPU limit of ") && !msg.contains("CPU limit of 4000000 "),
             "expected reduced remaining budget in error message, got: {msg}"
+        );
+        Ok(())
+    }
+
+    // Paul, 2026-12-26: confirm a multi-action transaction with
+    // `max_cpu_usage_ms = 1` enforces the converted 1 ms cumulative cap across
+    // all actions rather than letting each action burn 1 ms or more.
+    #[tokio::test]
+    async fn multi_action_tx_with_header_one_ms_cap_enforces_cumulative_points_limit()
+    -> Result<(), ChainError> {
+        let chain = RestoredChain::new().await?;
+        let upgrades = br#"{"protocol_upgrades":[{"protocol_version":3,"activation_height":3}]}"#;
+        let mut controller = chain.open(upgrades)?;
+        let next_height = controller.last_accepted_block().block_num() + 1;
+        assert!(controller.protocol_version(next_height) >= 3);
+
+        let contract = Name::from_str("onemscpu")?;
+        let ts = controller.last_accepted_block().timestamp().clone();
+        controller.execute_transaction(
+            &create_account(&chain.schedule_key, contract, chain.chain_id)?,
+            &ts,
+            &BlockStatus::Building,
+        )?;
+
+        // ~3_000_000 points per invocation (~12x smaller than 1 ms = 38_000_000):
+        // 1 action easily passes under `max_cpu_usage_ms = 1`, whereas 20
+        // actions (~60_000_000 points) exceed the single 1 ms header budget.
+        let wat = r#"(module
+            (func (export "apply") (param $r i64) (param $c i64) (param $a i64)
+                (local $i i32)
+                (loop $l
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br_if $l (i32.lt_u (local.get $i) (i32.const 375000)))
+                )
+            )
+        )"#;
+        let wasm = wat::parse_str(wat).expect("valid wat");
+        let setcode = SignedTransaction::new(
+            Transaction::new(
+                TransactionHeader::new(TimePointSec::maximum(), 0, 0, 0u32.into(), 0, 0u32.into()),
+                vec![],
+                vec![Action::new(
+                    PULSE_NAME,
+                    Name::from_str("setcode")?,
+                    crate::pulse_contract::SetCode {
+                        account: contract,
+                        vm_type: 0,
+                        vm_version: 0,
+                        code: Arc::new(wasm.into()),
+                    }
+                    .pack()?,
+                    vec![PermissionLevel::new(
+                        contract.as_u64(),
+                        ACTIVE_NAME.as_u64(),
+                    )],
+                )],
+            ),
+            vec![],
+            vec![],
+        )
+        .sign(&chain.schedule_key, &chain.chain_id)?;
+        controller.execute_transaction(
+            &PackedTransaction::from_signed_transaction(setcode)?,
+            &ts,
+            &BlockStatus::Building,
+        )?;
+
+        let make_tx = |count: usize| -> Result<PackedTransaction, ChainError> {
+            let act = Action::new(
+                contract,
+                Name::from_str("burn")?,
+                vec![],
+                vec![PermissionLevel::new(
+                    PULSE_NAME.as_u64(),
+                    ACTIVE_NAME.as_u64(),
+                )],
+            );
+            let signed = SignedTransaction::new(
+                Transaction::new(
+                    TransactionHeader::new(
+                        TimePointSec::maximum(),
+                        0,
+                        0,
+                        0u32.into(),
+                        1,
+                        0u32.into(),
+                    ),
+                    vec![],
+                    vec![act; count],
+                ),
+                vec![],
+                vec![],
+            )
+            .sign(&chain.schedule_key, &chain.chain_id)?;
+            PackedTransaction::from_signed_transaction(signed)
+        };
+
+        let one = make_tx(1)?;
+        controller.preflight_direct_for_mempool(&one, &ts)?;
+
+        let twenty = make_tx(20)?;
+        let err = controller
+            .preflight_direct_for_mempool(&twenty, &ts)
+            .expect_err("20 actions with max_cpu_usage_ms=1 must fail 1 ms cumulative cap");
+        assert!(
+            matches!(err, ChainError::TxCpuUsageExceeded(_)),
+            "expected TxCpuUsageExceeded, got {err:?}"
         );
         Ok(())
     }

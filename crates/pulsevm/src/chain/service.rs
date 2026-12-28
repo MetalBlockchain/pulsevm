@@ -394,7 +394,7 @@ const UNRECOVERABLE_SIGNATURE_MESSAGE_PREFIXES: &[&str] = &[
     "trailing WebAuthn signature bytes",
 ];
 
-fn is_unrecoverable_signature_message(message: &str) -> bool {
+pub(crate) fn is_unrecoverable_signature_message(message: &str) -> bool {
     UNRECOVERABLE_SIGNATURE_MESSAGE_PREFIXES
         .iter()
         .any(|prefix| message.starts_with(prefix))
@@ -932,35 +932,46 @@ impl RpcService {
     /// not be propagated. Shared by the RPC issue path and the peer-gossip path
     /// so both apply the same admission rules. Admission validates transaction
     /// shape, lifetime, referenced accounts, authorization, and that the first
-    /// authorizer can afford the transaction's minimum CPU and its NET, but
+    /// `Ok(true)` if it was newly added, `Ok(false)` if it was already known,
+    /// and `Err` if it failed validation — or if the pool refused it — and must
+    /// not be propagated. Shared by the RPC issue path and the peer-gossip path
+    /// so both apply the same admission rules. Admission validates transaction
+    /// shape, lifetime, referenced accounts, authorization, and that billed
+    /// authorizers can afford the transaction's minimum CPU and its NET, but
     /// defers action execution to block production. The newly-added flag lets
     /// the caller relay exactly once, which stops gossip from looping.
     pub async fn admit_transaction(
         &self,
         packed_trx: PackedTransaction,
     ) -> Result<bool, ChainError> {
-        // Serialize admission per payer. The check below reads the payer's
-        // queued usage, preflights, and only then inserts; without this lock two
-        // concurrent pushes for one payer both read the same pre-insert usage
-        // and both pass, admitting more than the window can execute. The lock is
-        // taken before any mempool/controller lock and released when this
-        // function returns, so distinct payers stay fully parallel and block
-        // building/verification (which never takes it) cannot deadlock.
-        let payer_lock = packed_trx
-            .get_transaction()
-            .first_authorizer()
-            .map(|payer| &self.payer_admission_locks[payer_admission_shard(payer)]);
-        let _payer_guard = match payer_lock {
-            Some(lock) => Some(lock.lock().await),
-            None => None,
-        };
+        // Serialize admission per billed payer shard. When multiple authorizers
+        // exist, acquire distinct shard locks in ascending shard order so
+        // concurrent multi-authorizer pushes cannot race on queued usage or
+        // deadlock on reversed shard order. The lock is taken before any
+        // mempool/controller lock and released when this function returns, so
+        // unrelated payers stay parallel and block building/verification (which
+        // never takes it) cannot deadlock.
+        let mut payer_shards = Vec::new();
+        for action in &packed_trx.get_transaction().actions {
+            for auth in action.authorization() {
+                let shard = payer_admission_shard(auth.actor());
+                if !payer_shards.contains(&shard) {
+                    payer_shards.push(shard);
+                }
+            }
+        }
+        payer_shards.sort_unstable();
+        let mut payer_guards = Vec::with_capacity(payer_shards.len());
+        for shard in payer_shards {
+            payer_guards.push(self.payer_admission_locks[shard].lock().await);
+        }
 
         // Expired transactions must not occupy a bounded mempool or make a
         // re-gossiped transaction look like a duplicate. Do this before the
         // membership check so a newly arrived transaction can reclaim stale
         // capacity immediately.
         let now = TimePoint::now();
-        let (expires_present, pending_payer_usage) = {
+        let (expires_present, pending_payer_usages) = {
             let lock_started = Instant::now();
             let mempool = self.mempool.read().await;
             self.admission_metrics.record_mempool_wait(lock_started);
@@ -972,11 +983,9 @@ impl RpcService {
             if mempool.contains(packed_trx.id()) {
                 return Ok(false);
             }
-            let pending_usage = packed_trx
-                .get_transaction()
-                .first_authorizer()
-                .map(|payer| mempool.payer_pending_usage(payer));
-            (mempool.has_expired(&now), pending_usage)
+            let pending_usages =
+                mempool.pending_usages_for_transaction(packed_trx.get_transaction());
+            (mempool.has_expired(&now), pending_usages)
         };
         if expires_present {
             let lock_started = Instant::now();
@@ -1001,6 +1010,7 @@ impl RpcService {
         let controller = self.controller.clone();
         let metrics = self.admission_metrics.clone();
         let trx_for_exec = packed_trx.clone();
+        let usages_for_direct = pending_payer_usages.clone();
         let direct_execution = tokio::task::spawn_blocking(move || {
             let pending_block_timestamp = TimePoint::now().into();
             match admission_state {
@@ -1009,7 +1019,7 @@ impl RpcService {
                     state.validate_transaction_with_pending(
                         &trx_for_exec,
                         &pending_block_timestamp,
-                        pending_payer_usage,
+                        Some(&usages_for_direct),
                     )?;
                 }
                 // Tests and callers that construct RpcService before controller
@@ -1033,7 +1043,7 @@ impl RpcService {
                         .validate_transaction_with_pending(
                             &trx_for_exec,
                             &pending_block_timestamp,
-                            pending_payer_usage,
+                            Some(&usages_for_direct),
                         )?;
                 }
             }
@@ -1045,7 +1055,7 @@ impl RpcService {
             match controller.preflight_direct_for_mempool_with_usage(
                 &trx_for_exec,
                 &pending_block_timestamp,
-                pending_payer_usage,
+                Some(&usages_for_direct),
             ) {
                 Ok(cpu) => Ok(cpu),
                 Err(error) if error.is_block_resource_exhausted() => Ok(0),
@@ -1109,7 +1119,7 @@ impl RpcService {
                         &trx_for_exec,
                         &pending_block_timestamp,
                         &matching_pool,
-                        pending_payer_usage,
+                        Some(&pending_payer_usages),
                     ) {
                         Ok(cpu) => Ok(cpu),
                         Err(error) if error.is_block_resource_exhausted() => Ok(0),
@@ -6692,5 +6702,224 @@ mod tests {
             .unwrap();
         assert_eq!(status.status, TransactionStatus::Included);
         assert_eq!(status.block_num, Some(block_num));
+    }
+
+    // Paul, 2026-12-26: when ONLY_BILL_FIRST_AUTHORIZER is not active, a queued
+    // transaction whose second authorizer is `alice` must count toward `alice`'s
+    // pending resource window on subsequent admissions.
+    #[tokio::test]
+    async fn multi_authorizer_reserves_queued_usage_for_all_billed_authorizers() {
+        use pulsevm_core::pulse_contract::SetCode;
+
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let contract = Name::from_str("multiauthcpu").unwrap();
+        let alice = Name::from_str("alice").unwrap();
+        let bob = Name::from_str("bob").unwrap();
+        let alice_key = PrivateKey::random();
+        let bob_key = PrivateKey::random();
+
+        for (name, key) in [
+            ("multiauthcpu", &genesis_key),
+            ("alice", &alice_key),
+            ("bob", &bob_key),
+        ] {
+            assert!(
+                service
+                    .admit_transaction(newaccount_tx_with_auth_key(
+                        &genesis_key,
+                        key,
+                        name,
+                        &chain_id
+                    ))
+                    .await
+                    .unwrap()
+            );
+        }
+        let _block = build_and_accept(&service, &mempool).await;
+
+        let wat = r#"(module
+            (import "env" "sha256" (func $sha256 (param i32 i32 i32)))
+            (memory (export "memory") 1)
+            (func (export "apply") (param i64 i64 i64)
+                (local $i i32)
+                (loop $l
+                    (call $sha256 (i32.const 0) (i32.const 64) (i32.const 64))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br_if $l (i32.lt_u (local.get $i) (i32.const 12000)))
+                )
+            )
+        )"#;
+        let wasm = pulsevm_core::wat2wasm(wat).unwrap();
+        let exp = TimePointSec::new(TimePoint::now().sec_since_epoch() + 60);
+        let setcode_trx = SignedTransaction::new(
+            Transaction::new(
+                TransactionHeader::new(exp, 0, 0, 0u32.into(), 0, 0u32.into()),
+                vec![],
+                vec![Action::new(
+                    PULSE_NAME,
+                    Name::from_str("setcode").unwrap(),
+                    SetCode {
+                        account: contract,
+                        vm_type: 0,
+                        vm_version: 0,
+                        code: std::sync::Arc::new(wasm.into()),
+                    }
+                    .pack()
+                    .unwrap(),
+                    vec![PermissionLevel::new(
+                        contract.as_u64(),
+                        ACTIVE_NAME.as_u64(),
+                    )],
+                )],
+            ),
+            vec![],
+            vec![],
+        )
+        .sign(&genesis_key, &chain_id)
+        .unwrap();
+        assert!(
+            service
+                .admit_transaction(PackedTransaction::from_signed_transaction(setcode_trx).unwrap())
+                .await
+                .unwrap()
+        );
+        let _block = build_and_accept(&service, &mempool).await;
+
+        let make_dual_tx = |nonce: u16| {
+            let trx = SignedTransaction::new(
+                Transaction::new(
+                    TransactionHeader::new(exp, nonce, 0, 0u32.into(), 0, 0u32.into()),
+                    vec![],
+                    vec![Action::new(
+                        contract,
+                        Name::from_str("work").unwrap(),
+                        vec![],
+                        vec![
+                            PermissionLevel::new(bob.as_u64(), ACTIVE_NAME.as_u64()),
+                            PermissionLevel::new(alice.as_u64(), ACTIVE_NAME.as_u64()),
+                        ],
+                    )],
+                ),
+                vec![],
+                vec![],
+            )
+            .sign(&bob_key, &chain_id)
+            .unwrap()
+            .sign(&alice_key, &chain_id)
+            .unwrap();
+            PackedTransaction::from_signed_transaction(trx).unwrap()
+        };
+
+        let make_alice_tx = |nonce: u16| {
+            let trx = SignedTransaction::new(
+                Transaction::new(
+                    TransactionHeader::new(exp, nonce, 0, 0u32.into(), 0, 0u32.into()),
+                    vec![],
+                    vec![Action::new(
+                        contract,
+                        Name::from_str("work").unwrap(),
+                        vec![],
+                        vec![PermissionLevel::new(alice.as_u64(), ACTIVE_NAME.as_u64())],
+                    )],
+                ),
+                vec![],
+                vec![],
+            )
+            .sign(&alice_key, &chain_id)
+            .unwrap();
+            PackedTransaction::from_signed_transaction(trx).unwrap()
+        };
+
+        // Give bob ample CPU and alice enough CPU for only one heavy tx.
+        let (measured_cpu, alice_limit) = {
+            let mut controller = service.controller.write().await;
+            let mut db = controller.database();
+            db.set_account_limits(bob.as_u64(), 8 * 1024, 1_000_000, 1_000_000)
+                .unwrap();
+            db.set_account_limits(alice.as_u64(), 8 * 1024, 1_000_000, 1)
+                .unwrap();
+            pulsevm_core::resource_limits::ResourceLimitsManager::process_account_limit_updates(
+                &mut db,
+            )
+            .unwrap();
+            let measured = controller
+                .preflight_direct_for_mempool_with_usage(
+                    &make_dual_tx(0),
+                    &TimePoint::now().into(),
+                    None,
+                )
+                .unwrap();
+            let (avail, _) =
+                pulsevm_core::resource_limits::ResourceLimitsManager::get_account_cpu_limit(
+                    &db,
+                    &alice,
+                    Some(pulsevm_constants::MAXIMUM_ELASTIC_RESOURCE_MULTIPLIER),
+                )
+                .unwrap();
+            (measured, avail as u64)
+        };
+        let expected_fit = (alice_limit / measured_cpu) as usize;
+        assert!(expected_fit >= 1);
+
+        for i in 1..=expected_fit {
+            assert!(
+                service
+                    .admit_transaction(make_dual_tx(i as u16))
+                    .await
+                    .unwrap()
+            );
+        }
+
+        // Now alice's CPU window is exhausted by the queued transactions where
+        // bob was first authorizer and alice was second authorizer.
+        let (code, body) = nodeos_response(
+            &service,
+            "/v1/chain/push_transaction",
+            &push_body(&make_alice_tx((expected_fit + 1) as u16)),
+        )
+        .await;
+        assert_typed(code, &body, 500, 3_080_004, "tx_cpu_usage_exceeded");
+    }
+
+    // Paul, 2026-12-26: an unrecoverable signature payload sent to
+    // `send_transaction2` must return HTTP 500 even with
+    // `return_failure_trace: true`.
+    #[tokio::test]
+    async fn send_transaction2_rejects_unrecoverable_signature_with_500() {
+        let (service, _mempool, _genesis_key, _chain_id, _temp) = service_with_genesis();
+        let bad_signature =
+            "SIG_K1_111111111111111111111111111111111111111111111111111111111111111116uk5ne";
+        let unsigned = Transaction::new(
+            TransactionHeader::new(
+                TimePointSec::new(TimePoint::now().sec_since_epoch() + 60),
+                0,
+                0,
+                0u32.into(),
+                0,
+                0u32.into(),
+            ),
+            vec![],
+            vec![Action::new(
+                PULSE_NAME,
+                Name::from_str("newaccount").unwrap(),
+                vec![],
+                vec![PermissionLevel::new(
+                    PULSE_NAME.as_u64(),
+                    ACTIVE_NAME.as_u64(),
+                )],
+            )],
+        );
+        let packed = PackedTransaction::from_signed_transaction(SignedTransaction::new(
+            unsigned,
+            vec![Signature::from_str(bad_signature).unwrap()],
+            vec![],
+        ))
+        .unwrap();
+        let body = format!(
+            r#"{{"return_failure_trace":true,"transaction":{}}}"#,
+            push_body(&packed)
+        );
+        let (code, resp) = nodeos_response(&service, "/v1/chain/send_transaction2", &body).await;
+        assert_typed(code, &resp, 500, 3_040_000, "transaction_exception");
     }
 }
