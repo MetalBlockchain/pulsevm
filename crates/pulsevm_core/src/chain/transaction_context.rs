@@ -527,7 +527,7 @@ pub(crate) struct TransactionFailureBill {
 ///
 /// A larger request than the chain's own limit is ignored by the caller, as on
 /// Leap: the header can only lower the limit, never raise it.
-fn header_cpu_limit_points(
+pub(crate) fn header_cpu_limit_points(
     protocol: ProtocolExecutionContext,
     max_cpu_usage_ms: u8,
 ) -> Result<i64, ChainError> {
