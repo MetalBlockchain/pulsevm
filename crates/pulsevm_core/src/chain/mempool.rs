@@ -37,15 +37,12 @@ const ACCOUNT_OR_AUTH_MUTATIONS: [u64; 5] = [
     pulsevm_name_macro::name!("unlinkauth"),
 ];
 
-/// The system accounts whose `newaccount` / `updateauth` / ... actions actually
-/// change authority. An action merely *named* `updateauth` on any other
-/// contract is not an authority change, so it must not be indexed as one
-/// (Paul, 2026-12-30: `attackr::updateauth` with victim names in its data was
-/// flagged as a mutation and starved the real dependency).
-///
-/// Both names are accepted because the system account is a chain property:
-/// `eosio` on imported XPR chains and `pulse` on PulseVM's own chains.
-const SYSTEM_ACCOUNTS: [u64; 2] = [
+/// The system accounts recognized when the mempool has not been told the
+/// chain's configured one. `eosio` is the imported-XPR system account and
+/// `pulse` is PulseVM's default; a chain configured with any other
+/// `system_account` must call [`Mempool::set_system_account`] so its
+/// `newaccount` / `updateauth` / ... actions are still recognized.
+pub const DEFAULT_SYSTEM_ACCOUNTS: [u64; 2] = [
     pulsevm_name_macro::name!("eosio"),
     pulsevm_name_macro::name!("pulse"),
 ];
@@ -141,11 +138,15 @@ struct EntryMeta {
     tx: Arc<PackedTransaction>,
     keys: Vec<u64>,
     mutates_account_or_auth: bool,
-    /// The account a system-account `newaccount` / `updateauth` / ... action
-    /// creates or changes, when the transaction has exactly one such target.
-    /// Used to prefer the mutation that resolves a failing push over unrelated
-    /// mutations by the same creator.
-    mutation_target: Option<u64>,
+    /// Every account a system-account `newaccount` / `updateauth` / ... action
+    /// creates or changes. Indexing all of them (not just a single target) keeps
+    /// a transaction with two mutations reachable from either one.
+    mutation_targets: Vec<u64>,
+    /// Whether ONLY_BILL_FIRST_AUTHORIZER was active when this entry was
+    /// admitted. Requeue and index rebuilds must reproduce the same payer set,
+    /// or a second authorizer's window is reduced by a transaction it will not
+    /// pay for (Paul, 2026-12-30, 2.6).
+    only_bill_first: bool,
     payers: Vec<u64>,
     unprunable_bytes: u64,
     prunable_bytes: u64,
@@ -255,47 +256,62 @@ fn unique_authorizers(packed: &PackedTransaction) -> Vec<u64> {
 }
 
 /// Whether `action` is a real account/authority mutation: one of
-/// `ACCOUNT_OR_AUTH_MUTATIONS` on a system account.
-fn is_account_or_auth_mutation(action: &crate::chain::transaction::Action) -> bool {
-    SYSTEM_ACCOUNTS.contains(&action.account().as_u64())
+/// `ACCOUNT_OR_AUTH_MUTATIONS` on the chain's system account.
+///
+/// An action merely *named* `updateauth` on any other contract is not an
+/// authority change, so it must not be indexed as one (Paul, 2026-12-30:
+/// `attackr::updateauth` with victim names in its data was flagged as a
+/// mutation and starved the real dependency).
+fn is_account_or_auth_mutation(
+    action: &crate::chain::transaction::Action,
+    system_account: u64,
+) -> bool {
+    action.account().as_u64() == system_account
         && ACCOUNT_OR_AUTH_MUTATIONS.contains(&action.name().as_u64())
 }
 
-pub fn extract_preflight_keys(packed: &PackedTransaction) -> (Vec<u64>, bool) {
+pub fn extract_preflight_keys(packed: &PackedTransaction, system_account: u64) -> (Vec<u64>, bool) {
     let trx = packed.get_transaction();
     let mut keys = Vec::with_capacity(8);
     let mut mutates_account_or_auth = false;
+    // Collect contracts and authorizers for every action first, then the names
+    // found in action data. Data names are the speculative part of the index,
+    // so they must not consume the key budget before the authorizers that a
+    // dependent transaction actually needs (Paul, 2026-12-30, finding 3).
     for action in &trx.actions {
-        let contract = action.account().as_u64();
         let action_name = action.name().as_u64();
-        let data = action.data();
         // Token `transfer`/`open` and system actions share one contract across
         // unrelated users: indexing the contract name for those would bucket
         // unrelated transfers on any custom token contract together and hit the
         // 64-match replay cap, just as indexing `eosio.token` once did.
         if !matches!(action_name, ACTION_TRANSFER | ACTION_OPEN) {
-            push_preflight_key(&mut keys, contract);
+            push_preflight_key(&mut keys, action.account().as_u64());
         }
-        if is_account_or_auth_mutation(action) {
+        if is_account_or_auth_mutation(action, system_account) {
             mutates_account_or_auth = true;
         }
         for auth in action.authorization() {
             push_preflight_key(&mut keys, auth.actor());
         }
-        extract_action_data_names(action_name, &data, &mut keys);
     }
     for action in &trx.context_free_actions {
         push_preflight_key(&mut keys, action.account().as_u64());
     }
+    for action in &trx.actions {
+        extract_action_data_names(action.name().as_u64(), &action.data(), &mut keys);
+    }
     (keys, mutates_account_or_auth)
 }
 
-pub fn transaction_contains_account_or_auth_mutation(packed: &PackedTransaction) -> bool {
+pub fn transaction_contains_account_or_auth_mutation(
+    packed: &PackedTransaction,
+    system_account: u64,
+) -> bool {
     packed
         .get_transaction()
         .actions
         .iter()
-        .any(is_account_or_auth_mutation)
+        .any(|action| is_account_or_auth_mutation(action, system_account))
 }
 
 /// Target account (`u64`) created or whose authority is mutated by `action`,
@@ -315,27 +331,23 @@ fn action_account_or_auth_mutation_target(action_name: u64, data: &[u8]) -> Opti
         .map(u64::from_le_bytes)
 }
 
-/// The single account a transaction's system-account authority mutation
-/// creates or changes, when it has exactly one such target. `None` when the
-/// transaction has no mutation or several different targets.
-fn transaction_mutation_target(packed: &PackedTransaction) -> Option<u64> {
-    let mut target = None;
+/// Every account a transaction's system-account authority mutations create or
+/// change. Indexing all of them keeps a transaction with two mutations
+/// reachable from either one.
+fn transaction_mutation_targets(packed: &PackedTransaction, system_account: u64) -> Vec<u64> {
+    let mut targets = Vec::new();
     for action in &packed.get_transaction().actions {
-        if !is_account_or_auth_mutation(action) {
+        if !is_account_or_auth_mutation(action, system_account) {
             continue;
         }
-        let Some(next) =
+        if let Some(next) =
             action_account_or_auth_mutation_target(action.name().as_u64(), &action.data())
-        else {
-            continue;
-        };
-        match target {
-            None => target = Some(next),
-            Some(existing) if existing == next => {}
-            Some(_) => return None,
+            && !targets.contains(&next)
+        {
+            targets.push(next);
         }
     }
-    target
+    targets
 }
 
 /// Whether `packed` creates or mutates authority for `target_account` (or, if
@@ -343,9 +355,10 @@ fn transaction_mutation_target(packed: &PackedTransaction) -> Option<u64> {
 pub fn transaction_mutates_account_or_auth_for(
     packed: &PackedTransaction,
     target_account: Option<u64>,
+    system_account: u64,
 ) -> bool {
     packed.get_transaction().actions.iter().any(|action| {
-        if !is_account_or_auth_mutation(action) {
+        if !is_account_or_auth_mutation(action, system_account) {
             return false;
         }
         match target_account {
@@ -390,6 +403,10 @@ pub struct Mempool {
     mutation_index: HashMap<u64, BTreeSet<(i64, [u8; 32])>>,
     payer_pending: HashMap<u64, PendingPayerUsage>,
     account_or_auth_mutation_count: usize,
+    /// The chain's system account, whose `newaccount` / `updateauth` / ...
+    /// actions are the only real authority mutations. Defaults to the two
+    /// well-known names until [`Mempool::set_system_account`] is called.
+    system_account: u64,
     front_seq: i64,
     back_seq: i64,
     // Monotonic id for detached batches so `transactions()` can include in-flight
@@ -441,11 +458,23 @@ impl Mempool {
             mutation_index: HashMap::new(),
             payer_pending: HashMap::new(),
             account_or_auth_mutation_count: 0,
+            system_account: DEFAULT_SYSTEM_ACCOUNTS[1],
             front_seq: 0,
             back_seq: 0,
             next_batch_id: 0,
             detached_batches: Vec::new(),
         }
+    }
+
+    /// Tell the pool which account is the chain's system account, so only its
+    /// `newaccount` / `updateauth` / ... actions count as authority mutations.
+    pub fn set_system_account(&mut self, system_account: u64) {
+        self.system_account = system_account;
+    }
+
+    /// The system account this pool recognizes.
+    pub fn system_account(&self) -> u64 {
+        self.system_account
     }
 
     /// Admit a transaction, reporting a full pool as `false` like a duplicate.
@@ -533,11 +562,12 @@ impl Mempool {
         only_bill_first: bool,
     ) {
         let id = *transaction.id();
-        let (keys, mutates_account_or_auth) = extract_preflight_keys(&transaction);
-        let mutation_target = if mutates_account_or_auth {
-            transaction_mutation_target(&transaction)
+        let (keys, mutates_account_or_auth) =
+            extract_preflight_keys(&transaction, self.system_account);
+        let mutation_targets = if mutates_account_or_auth {
+            transaction_mutation_targets(&transaction, self.system_account)
         } else {
-            None
+            Vec::new()
         };
         let payers = if only_bill_first {
             transaction
@@ -563,7 +593,7 @@ impl Mempool {
         }
         if mutates_account_or_auth {
             self.account_or_auth_mutation_count += 1;
-            if let Some(target) = mutation_target {
+            for &target in &mutation_targets {
                 self.mutation_index
                     .entry(target)
                     .or_default()
@@ -584,7 +614,8 @@ impl Mempool {
                 tx: transaction,
                 keys,
                 mutates_account_or_auth,
-                mutation_target,
+                mutation_targets,
+                only_bill_first,
                 payers,
                 unprunable_bytes,
                 prunable_bytes,
@@ -612,12 +643,12 @@ impl Mempool {
         if meta.mutates_account_or_auth {
             self.account_or_auth_mutation_count =
                 self.account_or_auth_mutation_count.saturating_sub(1);
-            if let Some(target) = meta.mutation_target
-                && let Some(bucket) = self.mutation_index.get_mut(&target)
-            {
-                bucket.remove(&(meta.seq, id.0.0));
-                if bucket.is_empty() {
-                    self.mutation_index.remove(&target);
+            for target in &meta.mutation_targets {
+                if let Some(bucket) = self.mutation_index.get_mut(target) {
+                    bucket.remove(&(meta.seq, id.0.0));
+                    if bucket.is_empty() {
+                        self.mutation_index.remove(target);
+                    }
                 }
             }
         }
@@ -723,13 +754,36 @@ impl Mempool {
         original_expiration: Option<u32>,
         cpu_points: u64,
     ) -> bool {
+        self.requeue_deferred_with_cpu_and_billing(
+            transaction,
+            original_expiration,
+            cpu_points,
+            false,
+        )
+    }
+
+    /// Requeue a deferred transaction, preserving whether
+    /// ONLY_BILL_FIRST_AUTHORIZER was active when it was admitted so the same
+    /// payer set is reserved (Paul, 2026-12-30, 2.6).
+    pub fn requeue_deferred_with_cpu_and_billing(
+        &mut self,
+        transaction: PackedTransaction,
+        original_expiration: Option<u32>,
+        cpu_points: u64,
+        only_bill_first: bool,
+    ) -> bool {
         let expiration = original_expiration.unwrap_or_else(|| {
             TimePointSec::now()
                 .sec_since_epoch()
                 .saturating_add(DEFAULT_MEMPOOL_TRANSACTION_TTL_SECS)
         });
-        self.try_insert_with_deadline_and_cpu(Arc::new(transaction), expiration, cpu_points, false)
-            .unwrap_or(false)
+        self.try_insert_with_deadline_and_cpu(
+            Arc::new(transaction),
+            expiration,
+            cpu_points,
+            only_bill_first,
+        )
+        .unwrap_or(false)
     }
 
     pub fn remove_transaction(&mut self, tx_id: &Id) {
@@ -844,7 +898,7 @@ impl Mempool {
             return Vec::new();
         }
 
-        let (initial_keys, _) = extract_preflight_keys(target);
+        let (initial_keys, _) = extract_preflight_keys(target, self.system_account);
         if initial_keys.is_empty() {
             return Vec::new();
         }
@@ -920,8 +974,9 @@ impl Mempool {
                     matched_ids.insert(candidate_id);
                     let entry = ((batch_rank, meta.seq), Arc::clone(&meta.tx));
                     let is_targeted = meta
-                        .mutation_target
-                        .is_some_and(|t| initial_key_set.contains(&t));
+                        .mutation_targets
+                        .iter()
+                        .any(|t| initial_key_set.contains(t));
                     if is_targeted {
                         targeted.push(entry);
                     } else {
@@ -1159,6 +1214,7 @@ impl Mempool {
             account_or_auth_mutation_count: std::mem::take(
                 &mut self.account_or_auth_mutation_count,
             ),
+            system_account: self.system_account,
             front_seq: std::mem::take(&mut self.front_seq),
             back_seq: std::mem::take(&mut self.back_seq),
             next_batch_id: 0,
@@ -1194,17 +1250,22 @@ impl Mempool {
                     .sec_since_epoch()
                     .min(now.saturating_add(DEFAULT_MEMPOOL_TRANSACTION_TTL_SECS))
             });
-            let cpu_points = older
+            let (cpu_points, only_bill_first) = older
                 .meta_by_id
                 .remove(&id)
-                .map_or(0, |meta| meta.cpu_points);
+                .map_or((0, false), |meta| (meta.cpu_points, meta.only_bill_first));
             let retry_not_before = older.retry_not_before.remove(&id);
             let retry_failures = older.retry_failures.remove(&id);
             if self.transactions_list.len() + self.reserved_ids.len() < MAX_MEMPOOL_SIZE
                 && self.transactions_map.insert(id)
             {
                 self.expiration_by_id.insert(id, expiration);
-                self.insert_entry_meta_with_cpu(Arc::clone(&transaction), true, cpu_points, false);
+                self.insert_entry_meta_with_cpu(
+                    Arc::clone(&transaction),
+                    true,
+                    cpu_points,
+                    only_bill_first,
+                );
                 self.transactions_list.push_front(transaction);
                 self.record_expiration(expiration);
                 if let Some(not_before) = retry_not_before {
@@ -1282,16 +1343,18 @@ impl Mempool {
         self.account_or_auth_mutation_count = 0;
         self.front_seq = 0;
         self.back_seq = 0;
-        let entries: Vec<(Arc<PackedTransaction>, u64)> = self
+        let entries: Vec<(Arc<PackedTransaction>, u64, bool)> = self
             .transactions_list
             .iter()
             .map(|tx| {
-                let cpu_points = old_meta.get(tx.id()).map_or(0, |meta| meta.cpu_points);
-                (Arc::clone(tx), cpu_points)
+                let (cpu_points, only_bill_first) = old_meta
+                    .get(tx.id())
+                    .map_or((0, false), |meta| (meta.cpu_points, meta.only_bill_first));
+                (Arc::clone(tx), cpu_points, only_bill_first)
             })
             .collect();
-        for (tx, cpu_points) in entries {
-            self.insert_entry_meta_with_cpu(tx, false, cpu_points, false);
+        for (tx, cpu_points, only_bill_first) in entries {
+            self.insert_entry_meta_with_cpu(tx, false, cpu_points, only_bill_first);
         }
     }
 
@@ -1345,6 +1408,7 @@ mod tests {
     #[test]
     fn add_transaction_reports_newly_added_then_duplicate() {
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         let t = tx(1);
         // First insert is new; the caller relays on this signal.
         assert!(mempool.add_transaction(t.clone()));
@@ -1357,6 +1421,7 @@ mod tests {
     #[test]
     fn contains_tracks_membership() {
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         let t = tx(7);
         assert!(!mempool.contains(t.id()));
         mempool.add_transaction(t.clone());
@@ -1366,6 +1431,7 @@ mod tests {
     #[test]
     fn pop_transaction_allows_readmission() {
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         let t = tx(3);
         mempool.add_transaction(t.clone());
         let popped = mempool.pop_transaction().unwrap();
@@ -1378,6 +1444,7 @@ mod tests {
     #[test]
     fn remove_transaction_clears_membership() {
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         let t = tx(4);
         mempool.add_transaction(t.clone());
         mempool.remove_transaction(t.id());
@@ -1388,6 +1455,7 @@ mod tests {
     #[test]
     fn prune_removes_included_transactions() {
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         let kept = tx(5);
         let included = tx(6);
         mempool.add_transaction(kept.clone());
@@ -1404,6 +1472,7 @@ mod tests {
     #[test]
     fn prune_expired_removes_only_transactions_past_their_signed_expiration() {
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         let expired = tx_with_expiration(TimePointSec::new(9), 8);
         let current = tx_with_expiration(TimePointSec::new(10), 9);
         let future = tx_with_expiration(TimePointSec::new(11), 10);
@@ -1424,6 +1493,7 @@ mod tests {
     #[test]
     fn prune_expired_caps_an_excessively_long_signed_lifetime() {
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         let long_lived = tx_with_expiration(TimePointSec::maximum(), 11);
         mempool.add_transaction_at(long_lived.clone(), TimePointSec::new(100));
 
@@ -1440,6 +1510,7 @@ mod tests {
     #[test]
     fn detached_batch_merges_before_new_arrivals_without_extending_ttl() {
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         let older = tx_with_expiration(TimePointSec::maximum(), 12);
         mempool.add_transaction_at(older.clone(), TimePointSec::new(100));
 
@@ -1459,6 +1530,7 @@ mod tests {
         // The detached transaction's effective deadline was 400, not five
         // minutes after it was merged back into the live pool.
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         mempool.add_transaction_at(older.clone(), TimePointSec::new(100));
         let detached = mempool.take_all();
         mempool.finish_batch(detached);
@@ -1470,6 +1542,7 @@ mod tests {
     #[test]
     fn detached_batch_reserves_its_capacity_and_transaction_ids() {
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         let detached_transaction = tx(0);
         assert!(mempool.add_transaction(detached_transaction.clone()));
         let batch = mempool.take_all();
@@ -1492,6 +1565,7 @@ mod tests {
     #[test]
     fn detached_batch_recovers_from_a_missing_expiry_entry() {
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         let transaction = tx_with_expiration(TimePointSec::maximum(), 99);
         assert!(mempool.add_transaction(transaction.clone()));
         let mut batch = mempool.take_all();
@@ -1506,6 +1580,7 @@ mod tests {
     #[test]
     fn add_transaction_rejects_when_full() {
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         for i in 0..MAX_MEMPOOL_SIZE {
             assert!(mempool.add_transaction(tx(i as u16)));
         }
@@ -1516,6 +1591,7 @@ mod tests {
     #[test]
     fn try_add_transaction_reports_a_full_pool_as_an_error() {
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         for i in 0..MAX_MEMPOOL_SIZE {
             assert!(mempool.try_add_transaction(tx(i as u16)).unwrap());
         }
@@ -1530,6 +1606,7 @@ mod tests {
     #[test]
     fn a_failed_transaction_backs_off_and_is_not_retried_every_block() {
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         let failing = tx(200);
         mempool.add_transaction(failing.clone());
 
@@ -1554,6 +1631,7 @@ mod tests {
     #[test]
     fn consecutive_failures_grow_the_backoff_up_to_the_cap() {
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         let failing = tx(201);
         mempool.add_transaction(failing.clone());
 
@@ -1578,6 +1656,7 @@ mod tests {
     #[test]
     fn removing_a_transaction_clears_its_backoff() {
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         let failing = tx(202);
         mempool.add_transaction(failing.clone());
         mempool.defer_retry(failing.id(), 10);
@@ -1595,6 +1674,7 @@ mod tests {
     #[test]
     fn backoff_survives_take_all_and_finish_batch() {
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         let failing = tx(203);
         mempool.add_transaction(failing.clone());
 
@@ -1671,6 +1751,7 @@ mod tests {
         let a2 = action_tx("eosio.token", "x", y_bytes, 2);
 
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         mempool.add_transaction(a1.clone());
         let batch = mempool.take_all();
 
@@ -1701,6 +1782,7 @@ mod tests {
     #[test]
     fn requeue_deferred_preserves_original_local_expiry_deadline() {
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         let t = tx(42);
         let first_seen = TimePointSec::new(1_700_000_000);
         assert!(
@@ -1771,6 +1853,7 @@ mod tests {
         // Unrelated eosio.token::transfer traffic with the same asset symbol must
         // neither match nor pollute the dependency lookup.
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         mempool.add_transaction(newacct_tx.clone());
         for i in 0..250u16 {
             let mut unrelated_data = Vec::new();
@@ -1819,6 +1902,7 @@ mod tests {
         let tx_a = action_tx("my.token", "alice", funder_to_a_data, 1);
 
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         mempool.add_transaction(tx_a.clone());
         for i in 0..200u16 {
             let mut unrelated = Vec::new();
@@ -1848,6 +1932,7 @@ mod tests {
 
         let alice = Name::from_str("alice").unwrap().as_u64();
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         let t1 = action_tx("eosio.token", "alice", vec![0; 16], 1);
         let t2 = action_tx("eosio.token", "alice", vec![0; 16], 2);
         mempool.add_transaction(t1.clone());
@@ -1906,7 +1991,7 @@ mod tests {
             trx.pack().unwrap().into(),
         )
         .unwrap();
-        let (keys, _) = extract_preflight_keys(&packed);
+        let (keys, _) = extract_preflight_keys(&packed, DEFAULT_SYSTEM_ACCOUNTS[1]);
         assert!(keys.contains(&Name::from_str("my.contract").unwrap().as_u64()));
         assert!(keys.contains(&Name::from_str("alice").unwrap().as_u64()));
     }
@@ -1922,6 +2007,7 @@ mod tests {
 
         let alice = Name::from_str("alice").unwrap().as_u64();
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         let t = action_tx("eosio.token", "alice", vec![0; 16], 1);
         assert!(
             mempool
@@ -1965,6 +2051,7 @@ mod tests {
         const MIN_CPU: u64 = 100_000;
         let alice = Name::from_str("alice").unwrap().as_u64();
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         let heavy = action_tx("eosio.token", "alice", vec![0; 16], 1);
         let unmeasured = action_tx("eosio.token", "alice", vec![0; 16], 2);
         assert!(
@@ -1997,6 +2084,7 @@ mod tests {
 
         let y_bytes = Name::from_str("y").unwrap().as_u64().to_le_bytes().to_vec();
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         let first = action_tx("eosio.token", "funder", y_bytes.clone(), 1);
         let second = action_tx("eosio.token", "funder", y_bytes.clone(), 2);
         assert!(mempool.add_transaction(first.clone()));
@@ -2032,6 +2120,7 @@ mod tests {
         use std::str::FromStr;
 
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         let funder = Name::from_str("funder").unwrap().as_u64();
         let newacct = Name::from_str("newacct").unwrap().as_u64();
         let other = Name::from_str("other").unwrap().as_u64();
@@ -2140,6 +2229,7 @@ mod tests {
         use std::str::FromStr;
 
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         let target_acct = Name::from_str("customacct").unwrap().as_u64();
         let funder = Name::from_str("funder").unwrap().as_u64();
 
@@ -2184,11 +2274,25 @@ mod tests {
         use crate::chain::name::Name;
         use std::str::FromStr;
 
-        let mut data = vec![0u8; 512];
-        // Fill with a repeating valid name so every aligned offset is a key.
-        let name = Name::from_str("funder").unwrap().as_u64().to_le_bytes();
-        for chunk in data.chunks_mut(8) {
-            chunk.copy_from_slice(&name);
+        // 64 DISTINCT valid names, so de-duplication cannot collapse them and
+        // the cap is actually exercised.
+        let mut data = Vec::with_capacity(512);
+        // Antelope names use [a-z1-5] only, so encode the index in base-5.
+        let digits = b"12345";
+        for i in 0..64u64 {
+            let mut n = i;
+            let mut suffix = [b'1'; 4];
+            for slot in suffix.iter_mut().rev() {
+                *slot = digits[(n % 5) as usize];
+                n /= 5;
+            }
+            let name = Name::from_str(&format!(
+                "acct{}{}{}{}",
+                suffix[0] as char, suffix[1] as char, suffix[2] as char, suffix[3] as char
+            ))
+            .unwrap()
+            .as_u64();
+            data.extend_from_slice(&name.to_le_bytes());
         }
         let action = crate::chain::transaction::Action::new(
             Name::from_str("customapp").unwrap(),
@@ -2211,11 +2315,11 @@ mod tests {
             trx.pack().unwrap().into(),
         )
         .unwrap();
-        let (keys, _) = extract_preflight_keys(&packed);
-        assert!(
-            keys.len() <= MAX_PREFLIGHT_KEYS_PER_TRANSACTION,
-            "key extraction must be capped, got {}",
-            keys.len()
+        let (keys, _) = extract_preflight_keys(&packed, DEFAULT_SYSTEM_ACCOUNTS[1]);
+        assert_eq!(
+            keys.len(),
+            MAX_PREFLIGHT_KEYS_PER_TRANSACTION,
+            "64 distinct names must fill the cap exactly"
         );
     }
 
@@ -2229,6 +2333,7 @@ mod tests {
         use std::str::FromStr;
 
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         for i in 0..100u64 {
             // Each action has a different amount; the asset symbol bytes are
             // shared across all of them.
@@ -2268,12 +2373,15 @@ mod tests {
             assert!(mempool.add_transaction(packed));
         }
 
-        // A target from an unrelated account with no name in common.
-        let target = action_tx("eosio.token", "unrelated", vec![], 999);
+        // A target whose only possible link to the pooled actions is the shared
+        // asset-symbol bytes: it names a different account and a different
+        // contract. An empty result proves the aligned-offset scan does not
+        // index the symbol (a sliding window did, matching all 100).
+        let target = action_tx("othercntrct", "unrelated", vec![], 999);
         let matched = mempool.matching_pending_for_preflight(&target, 2_048, 64);
         assert!(
             matched.is_empty(),
-            "unrelated delegatebw actions must not match, got {}",
+            "the shared asset symbol must not match unrelated actions, got {}",
             matched.len()
         );
     }
@@ -2309,12 +2417,15 @@ mod tests {
             trx.pack().unwrap().into(),
         )
         .unwrap();
-        let (_, mutates) = extract_preflight_keys(&packed);
+        let (_, mutates) = extract_preflight_keys(&packed, DEFAULT_SYSTEM_ACCOUNTS[1]);
         assert!(
             !mutates,
             "updateauth on a non-system contract must not count as an authority mutation"
         );
-        assert!(!transaction_contains_account_or_auth_mutation(&packed));
+        assert!(!transaction_contains_account_or_auth_mutation(
+            &packed,
+            DEFAULT_SYSTEM_ACCOUNTS[1]
+        ));
     }
 
     // Paul, 2026-12-30, finding 2.4: the priority pass counted non-mutation
@@ -2325,6 +2436,7 @@ mod tests {
         use std::str::FromStr;
 
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         let funder = Name::from_str("funder").unwrap().as_u64();
         let newacct = Name::from_str("newacct").unwrap().as_u64();
         let other = Name::from_str("other").unwrap().as_u64();
@@ -2437,6 +2549,7 @@ mod tests {
         let active = Name::from_str("active").unwrap().as_u64();
 
         let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
         // A pooled transaction billed to alice (first authorizer) with bob as
         // second authorizer.
         let action = crate::chain::transaction::Action::new(
@@ -2494,5 +2607,289 @@ mod tests {
         assert_eq!(usages.len(), 2);
         assert!(usages.contains_key(&alice));
         assert!(usages.contains_key(&bob));
+    }
+
+    // GLM review of 9ebd9dba, finding 1: requeue and index rebuilds hardcoded
+    // `only_bill_first = false`, so a deferred transaction re-reserved the
+    // second authorizer's window.
+    #[test]
+    fn only_bill_first_survives_requeue_and_prune() {
+        use crate::chain::name::Name;
+        use std::str::FromStr;
+
+        let alice = Name::from_str("alice").unwrap().as_u64();
+        let bob = Name::from_str("bob").unwrap().as_u64();
+        let active = Name::from_str("active").unwrap().as_u64();
+
+        let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
+        let action = crate::chain::transaction::Action::new(
+            Name::from_str("contract").unwrap(),
+            Name::from_str("work").unwrap(),
+            vec![],
+            vec![
+                crate::chain::authority::PermissionLevel::new(alice, active),
+                crate::chain::authority::PermissionLevel::new(bob, active),
+            ],
+        );
+        let trx = Transaction::new(
+            TransactionHeader::new(TimePointSec::maximum(), 1, 0, 0u32.into(), 0, 0u32.into()),
+            vec![],
+            vec![action],
+        );
+        let packed = PackedTransaction::new(
+            Vec::new(),
+            TransactionCompression::None,
+            pulsevm_crypto::Bytes::default(),
+            trx.pack().unwrap().into(),
+        )
+        .unwrap();
+        assert!(
+            mempool
+                .try_add_transaction_with_cpu(packed, 500_000, true)
+                .unwrap()
+        );
+        assert_eq!(mempool.payer_pending_usage(alice).tx_count, 1);
+        assert_eq!(mempool.payer_pending_usage(bob).tx_count, 0);
+
+        // Requeue (deferral) must keep bob unreserved.
+        let (tx, expiration, cpu) = mempool.pop_transaction_with_deadline_and_cpu().unwrap();
+        mempool.requeue_deferred_with_cpu_and_billing(tx, expiration, cpu, true);
+        assert_eq!(mempool.payer_pending_usage(alice).tx_count, 1);
+        assert_eq!(
+            mempool.payer_pending_usage(bob).tx_count,
+            0,
+            "requeue must not reserve the second authorizer"
+        );
+
+        // A prune (which runs after every accepted block) must too.
+        mempool.prune(&HashSet::new());
+        assert_eq!(mempool.payer_pending_usage(alice).tx_count, 1);
+        assert_eq!(
+            mempool.payer_pending_usage(bob).tx_count,
+            0,
+            "prune must not reserve the second authorizer"
+        );
+    }
+
+    // GLM review of 9ebd9dba, finding 2: a transaction with two mutation
+    // targets was not indexed at all, so it was starved behind transfers.
+    #[test]
+    fn multi_target_mutation_is_indexed_under_every_target() {
+        use crate::chain::name::Name;
+        use std::str::FromStr;
+
+        let mut mempool = Mempool::new();
+        mempool.set_system_account(pulsevm_name_macro::name!("eosio"));
+        let funder = Name::from_str("funder").unwrap().as_u64();
+        let active = Name::from_str("active").unwrap().as_u64();
+        let target_a = Name::from_str("targetaa").unwrap().as_u64();
+        let target_b = Name::from_str("targetbb").unwrap().as_u64();
+
+        let make_newaccount = |name: u64, nonce: u16| {
+            let mut data = Vec::new();
+            data.extend_from_slice(&funder.to_le_bytes());
+            data.extend_from_slice(&name.to_le_bytes());
+            let action = crate::chain::transaction::Action::new(
+                Name::from_str("eosio").unwrap(),
+                Name::from_str("newaccount").unwrap(),
+                data,
+                vec![crate::chain::authority::PermissionLevel::new(
+                    funder, active,
+                )],
+            );
+            let trx = Transaction::new(
+                TransactionHeader::new(
+                    TimePointSec::maximum(),
+                    nonce,
+                    0,
+                    0u32.into(),
+                    0,
+                    0u32.into(),
+                ),
+                vec![],
+                vec![action],
+            );
+            PackedTransaction::new(
+                Vec::new(),
+                TransactionCompression::None,
+                pulsevm_crypto::Bytes::default(),
+                trx.pack().unwrap().into(),
+            )
+            .unwrap()
+        };
+
+        // One transaction creating two accounts.
+        let mut data_a = Vec::new();
+        data_a.extend_from_slice(&funder.to_le_bytes());
+        data_a.extend_from_slice(&target_a.to_le_bytes());
+        let mut data_b = Vec::new();
+        data_b.extend_from_slice(&funder.to_le_bytes());
+        data_b.extend_from_slice(&target_b.to_le_bytes());
+        let dual = Transaction::new(
+            TransactionHeader::new(TimePointSec::maximum(), 1, 0, 0u32.into(), 0, 0u32.into()),
+            vec![],
+            vec![
+                crate::chain::transaction::Action::new(
+                    Name::from_str("eosio").unwrap(),
+                    Name::from_str("newaccount").unwrap(),
+                    data_a,
+                    vec![crate::chain::authority::PermissionLevel::new(
+                        funder, active,
+                    )],
+                ),
+                crate::chain::transaction::Action::new(
+                    Name::from_str("eosio").unwrap(),
+                    Name::from_str("newaccount").unwrap(),
+                    data_b,
+                    vec![crate::chain::authority::PermissionLevel::new(
+                        funder, active,
+                    )],
+                ),
+            ],
+        );
+        let dual_packed = PackedTransaction::new(
+            Vec::new(),
+            TransactionCompression::None,
+            pulsevm_crypto::Bytes::default(),
+            dual.pack().unwrap().into(),
+        )
+        .unwrap();
+        assert!(mempool.add_transaction(dual_packed.clone()));
+
+        // Fill with transfers from the same funder.
+        let other = Name::from_str("other").unwrap().as_u64();
+        let mut transfer_data = Vec::new();
+        transfer_data.extend_from_slice(&funder.to_le_bytes());
+        transfer_data.extend_from_slice(&other.to_le_bytes());
+        transfer_data.extend_from_slice(&100i64.to_le_bytes());
+        transfer_data.extend_from_slice(&0x0000_0000_5250_5804u64.to_le_bytes());
+        for i in 0..2_048u16 {
+            let action = crate::chain::transaction::Action::new(
+                Name::from_str("eosio.token").unwrap(),
+                Name::from_str("transfer").unwrap(),
+                transfer_data.clone(),
+                vec![crate::chain::authority::PermissionLevel::new(
+                    funder, active,
+                )],
+            );
+            let trx = Transaction::new(
+                TransactionHeader::new(
+                    TimePointSec::maximum(),
+                    10 + i,
+                    0,
+                    0u32.into(),
+                    0,
+                    0u32.into(),
+                ),
+                vec![],
+                vec![action],
+            );
+            let packed = PackedTransaction::new(
+                Vec::new(),
+                TransactionCompression::None,
+                pulsevm_crypto::Bytes::default(),
+                trx.pack().unwrap().into(),
+            )
+            .unwrap();
+            assert!(mempool.add_transaction(packed));
+        }
+
+        // A target naming either created account must find the dual mutation.
+        for target_name in [target_a, target_b] {
+            let mut target_data = Vec::new();
+            target_data.extend_from_slice(&funder.to_le_bytes());
+            target_data.extend_from_slice(&target_name.to_le_bytes());
+            let action = crate::chain::transaction::Action::new(
+                Name::from_str("eosio.token").unwrap(),
+                Name::from_str("transfer").unwrap(),
+                target_data,
+                vec![crate::chain::authority::PermissionLevel::new(
+                    funder, active,
+                )],
+            );
+            let trx = Transaction::new(
+                TransactionHeader::new(
+                    TimePointSec::maximum(),
+                    999,
+                    0,
+                    0u32.into(),
+                    0,
+                    0u32.into(),
+                ),
+                vec![],
+                vec![action],
+            );
+            let target = PackedTransaction::new(
+                Vec::new(),
+                TransactionCompression::None,
+                pulsevm_crypto::Bytes::default(),
+                trx.pack().unwrap().into(),
+            )
+            .unwrap();
+            let matched = mempool.matching_pending_for_preflight(&target, 2_048, 64);
+            assert!(
+                matched.iter().any(|t| t.id() == dual_packed.id()),
+                "dual-target mutation must be found behind 2,048 transfers"
+            );
+        }
+        let _ = make_newaccount;
+    }
+
+    // GLM review of 9ebd9dba, finding 3: a first action whose data filled the
+    // 64-key cap dropped every later action's authorizers.
+    #[test]
+    fn key_cap_does_not_drop_later_action_authorizers() {
+        use crate::chain::name::Name;
+        use std::str::FromStr;
+
+        let active = Name::from_str("active").unwrap().as_u64();
+        let dependson = Name::from_str("dependson").unwrap().as_u64();
+
+        // Action 0: 512 bytes of distinct valid-looking names.
+        let mut filler = Vec::new();
+        for i in 0..64u64 {
+            let raw = 0x3000_0000_0000_0000u64 | (i << 40) | 0x0101_0101_0101;
+            filler.extend_from_slice(&raw.to_le_bytes());
+        }
+        let action0 = crate::chain::transaction::Action::new(
+            Name::from_str("filler").unwrap(),
+            Name::from_str("bulk").unwrap(),
+            filler,
+            vec![crate::chain::authority::PermissionLevel::new(
+                Name::from_str("filler").unwrap().as_u64(),
+                active,
+            )],
+        );
+        // Action 1: authorized by `dependson`.
+        let action1 = crate::chain::transaction::Action::new(
+            Name::from_str("somecontract").unwrap(),
+            Name::from_str("work").unwrap(),
+            vec![],
+            vec![crate::chain::authority::PermissionLevel::new(
+                dependson, active,
+            )],
+        );
+        let trx = Transaction::new(
+            TransactionHeader::new(TimePointSec::maximum(), 1, 0, 0u32.into(), 0, 0u32.into()),
+            vec![],
+            vec![action0, action1],
+        );
+        let packed = PackedTransaction::new(
+            Vec::new(),
+            TransactionCompression::None,
+            pulsevm_crypto::Bytes::default(),
+            trx.pack().unwrap().into(),
+        )
+        .unwrap();
+        let (keys, _) = extract_preflight_keys(&packed, DEFAULT_SYSTEM_ACCOUNTS[1]);
+        assert!(
+            keys.contains(&dependson),
+            "a later action's authorizer must survive the key cap"
+        );
+        assert!(
+            keys.contains(&Name::from_str("somecontract").unwrap().as_u64()),
+            "a later action's contract must survive the key cap"
+        );
     }
 }

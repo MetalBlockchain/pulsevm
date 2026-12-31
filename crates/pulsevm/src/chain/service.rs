@@ -722,6 +722,10 @@ pub struct AdmissionMetricsSnapshot {
     pub max_controller_lock_wait_nanos: u64,
     pub mempool_lock_wait_nanos: u64,
     pub max_mempool_lock_wait_nanos: u64,
+    /// Pool replays actually executed for a failing push. A push that is
+    /// refused without replaying leaves this unchanged, which is what the
+    /// targeted-replay tests assert on.
+    pub pool_replays: u64,
 }
 
 #[derive(Default)]
@@ -732,6 +736,7 @@ struct AdmissionMetrics {
     max_controller_lock_wait_nanos: AtomicU64,
     mempool_lock_wait_nanos: AtomicU64,
     max_mempool_lock_wait_nanos: AtomicU64,
+    pool_replays: AtomicU64,
 }
 
 impl AdmissionMetrics {
@@ -755,6 +760,7 @@ impl AdmissionMetrics {
                 .load(Ordering::Relaxed),
             mempool_lock_wait_nanos: self.mempool_lock_wait_nanos.load(Ordering::Relaxed),
             max_mempool_lock_wait_nanos: self.max_mempool_lock_wait_nanos.load(Ordering::Relaxed),
+            pool_replays: self.pool_replays.load(Ordering::Relaxed),
         }
     }
 }
@@ -1093,6 +1099,13 @@ impl RpcService {
                 return Err(direct_error);
             }
             Err(direct_error) => {
+                // A signature that does not satisfy the declared authorization
+                // is a property of the bytes the sender supplied. No pooled
+                // transaction can make it verify, so replaying the pool only
+                // costs work: refuse immediately (Paul, 2026-12-30, 2.5).
+                if matches!(direct_error, ChainError::AuthorizationError(_)) {
+                    return Err(direct_error);
+                }
                 let auth_or_account_failure = is_pre_execution_auth_or_account_error(&direct_error);
                 let target_account = if auth_or_account_failure {
                     pre_execution_error_target_account(&direct_error)
@@ -1126,17 +1139,28 @@ impl RpcService {
                 // relevant — a validly signed no-op naming a busy creator then
                 // replayed 64 unrelated `newaccount`s (Paul, 2026-12-30,
                 // finding 2.5). Refuse instead.
+                let system_account = self
+                    .admission_state
+                    .read()
+                    .expect("admission state lock poisoned")
+                    .as_ref()
+                    .map(|state| state.system_account())
+                    .unwrap_or(pulsevm_core::mempool::DEFAULT_SYSTEM_ACCOUNTS[1]);
                 let has_relevant_mutation = target_account.is_some_and(|target| {
                     matching_pool.iter().any(|tx| {
                         pulsevm_core::mempool::transaction_mutates_account_or_auth_for(
                             tx,
                             Some(target),
+                            system_account,
                         )
                     })
                 });
                 if matching_pool.is_empty() || (auth_or_account_failure && !has_relevant_mutation) {
                     return Err(direct_error);
                 }
+                self.admission_metrics
+                    .pool_replays
+                    .fetch_add(1, Ordering::Relaxed);
                 let controller = self.controller.clone();
                 let trx_for_exec = packed_trx.clone();
                 let pool_execution = tokio::task::spawn_blocking(move || {
@@ -2181,6 +2205,7 @@ mod tests {
     use super::*;
     use pulsevm_core::{
         ACTIVE_NAME,
+        OWNER_NAME,
         PULSE_NAME,
         authority::{
             Authority,
@@ -6646,37 +6671,89 @@ mod tests {
         );
     }
 
-    // Paul, 2026-12-26: a wrong-signature push for `pulse` must not replay
-    // `pulse`'s own pooled `newaccount` (which creates a different account and
-    // cannot cure `pulse`'s signature).
+    // Paul, 2026-12-30, finding 2.5: a pre-execution auth/account failure is
+    // only worth replaying when a pooled mutation targets the account the error
+    // names. A pooled mutation that creates a *different* account must not be
+    // treated as relevant, or a validly signed no-op naming a busy creator
+    // replays 64 unrelated `newaccount`s.
     //
-    // Paul, 2026-12-30, finding 2.6: the original assertion watched
-    // `fallback_controller_preflights`, which a pool replay never touches, so
-    // it could not fail. Assert on the observable outcome instead: the pooled
-    // transaction is still there and the push is refused with the signature
-    // error, not a replay-derived one.
+    // The push below is signed by the wrong key, so it fails authorization for
+    // `pulse`. The pool holds a `newaccount` that creates `otheracct` — a
+    // mutation, but not one that can cure `pulse`'s signature. The push must be
+    // refused, and the pooled transaction must be untouched.
     #[tokio::test]
     async fn wrong_signature_push_does_not_replay_unrelated_pooled_newaccount() {
         let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
 
-        // Queue a valid `newaccount` from `pulse` for `otheracct`.
-        let create = newaccount_tx(&genesis_key, &genesis_key, "otheracct", &chain_id);
+        // A pooled `updateauth` on `pulse` itself: a mutation that the
+        // permissive gate would treat as relevant to a `pulse` authorization
+        // failure, but that cannot cure a wrong signature.
+        let create = {
+            use pulsevm_core::pulse_contract::UpdateAuth;
+            let auth = pulsevm_core::authority::Authority::new(
+                1,
+                vec![pulsevm_core::authority::KeyWeight::new(
+                    genesis_key.get_public_key().into_k1(),
+                    1,
+                )],
+                vec![],
+                vec![],
+            );
+            let trx = SignedTransaction::new(
+                Transaction::new(
+                    TransactionHeader::new(
+                        TimePointSec::new(TimePoint::now().sec_since_epoch() + 600),
+                        0,
+                        0,
+                        0u32.into(),
+                        0,
+                        0u32.into(),
+                    ),
+                    vec![],
+                    vec![Action::new(
+                        PULSE_NAME,
+                        Name::from_str("updateauth").unwrap(),
+                        UpdateAuth {
+                            account: PULSE_NAME,
+                            permission: ACTIVE_NAME,
+                            parent: OWNER_NAME,
+                            auth,
+                        }
+                        .pack()
+                        .unwrap(),
+                        vec![PermissionLevel::new(
+                            PULSE_NAME.as_u64(),
+                            OWNER_NAME.as_u64(),
+                        )],
+                    )],
+                ),
+                vec![],
+                vec![],
+            )
+            .sign(&genesis_key, &chain_id)
+            .unwrap();
+            PackedTransaction::from_signed_transaction(trx).unwrap()
+        };
         assert!(service.admit_transaction(create.clone()).await.unwrap());
         let pulse = PULSE_NAME.as_u64();
         let pooled_before = mempool.read().await.payer_pending_usage(pulse).tx_count;
         assert_eq!(pooled_before, 1);
 
-        // A wrong-signature push for `pulse` matches `pulse` in the pool's
-        // key_index, and `otheracct` is a `newaccount` mutation, but it targets
-        // `otheracct`, not `pulse` — so `pulse`'s wrong signature must not
-        // trigger a controller pool replay.
+        // Signed by the wrong key: authorization for `pulse` fails, and the
+        // pooled mutation targets `otheracct`, not `pulse`.
         let wrong_key = PrivateKey::random();
-        let bad_sig = newaccount_tx(&wrong_key, &wrong_key, "badsig2", &chain_id);
+        let bad_sig = newaccount_tx(&genesis_key, &wrong_key, "badsig2", &chain_id);
+        let replays_before = service.admission_metrics().pool_replays;
         let error = service
             .admit_transaction(bad_sig)
             .await
             .expect_err("wrong-signature push must be refused");
         assert!(matches!(error, ChainError::AuthorizationError(_)));
+        assert_eq!(
+            service.admission_metrics().pool_replays,
+            replays_before,
+            "a mutation that cannot cure the signature must not trigger a pool replay"
+        );
 
         // The pooled transaction is untouched and nothing was admitted.
         assert_eq!(

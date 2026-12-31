@@ -2500,6 +2500,7 @@ mod ram_usage_metric_tests {
             max_controller_lock_wait_nanos: 900,
             mempool_lock_wait_nanos: 3400,
             max_mempool_lock_wait_nanos: 1500,
+            pool_replays: 0,
         });
 
         assert_eq!(families.len(), 6);

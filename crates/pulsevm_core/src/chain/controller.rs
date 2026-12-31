@@ -919,6 +919,12 @@ pub struct MempoolAdmissionState {
 }
 
 impl MempoolAdmissionState {
+    /// The chain's system account, whose `newaccount` / `updateauth` / ...
+    /// actions are the only real authority mutations.
+    pub fn system_account(&self) -> u64 {
+        self.db.system_accounts().system.as_u64()
+    }
+
     /// Whether ONLY_BILL_FIRST_AUTHORIZER is active, so the mempool reserves
     /// pending usage only for the authorizer that will actually pay.
     pub fn only_bill_first_authorizer(&self) -> bool {
@@ -3792,8 +3798,16 @@ impl Controller {
         // expiry deadline and measured CPU cost preserved, so a deferral does
         // not shrink the payer's reservation to the `min_transaction_cpu_usage`
         // floor.
+        let only_bill_first = self.db.protocol_feature_activated(
+            crate::chain::transaction_context::ONLY_BILL_FIRST_AUTHORIZER_FEATURE_DIGEST,
+        );
         for (tx, original_deadline, cpu_points) in deferred {
-            mempool.requeue_deferred_with_cpu(tx, original_deadline, cpu_points);
+            mempool.requeue_deferred_with_cpu_and_billing(
+                tx,
+                original_deadline,
+                cpu_points,
+                only_bill_first,
+            );
         }
 
         let rejected_batch_without_deferred = rejected_input_transaction;
@@ -5664,7 +5678,9 @@ impl Controller {
             .verified_path_from_accepted(&self.preferred_id)
             .map(|path| path.into_iter().filter_map(|b| b.id().ok()).collect())
             .unwrap_or_default();
-        let (target_keys, _) = crate::chain::mempool::extract_preflight_keys(target);
+        let system_account = self.db.system_accounts().system.as_u64();
+        let (target_keys, _) =
+            crate::chain::mempool::extract_preflight_keys(target, system_account);
         if target_keys.is_empty() {
             return Vec::new();
         }
@@ -5683,7 +5699,8 @@ impl Controller {
                     if tx.id() == target.id() {
                         continue;
                     }
-                    let (keys, _) = crate::chain::mempool::extract_preflight_keys(tx);
+                    let (keys, _) =
+                        crate::chain::mempool::extract_preflight_keys(tx, system_account);
                     if keys.iter().any(|k| target_keys.contains(k)) {
                         matched.push(tx.clone());
                         if matched.len() >= MAX_PREFLIGHT_POOL_REPLAY {
