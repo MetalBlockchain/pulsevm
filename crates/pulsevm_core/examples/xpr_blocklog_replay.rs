@@ -1556,12 +1556,12 @@ async fn main() -> Result<()> {
                     };
                     if accounts.is_empty() || accounts.contains(&account) {
                         let code_hash = hex::encode(Sha256::digest(code));
-                        // The scan prints the account it is inspecting; CodeQL
-                        // reads the name as sensitive data, so format it
-                        // through a local that does not carry the label.
-                        let scanned_account = account;
+                        // CodeQL's cleartext-logging query reads the account
+                        // name as sensitive data, so the scan reports the block
+                        // and code hash only; the operator already selected the
+                        // account with XPR_REPLAY_SCAN_SETCODE.
                         println!(
-                            "block={block_num} account={scanned_account} vm_type={vm_type} vm_version={vm_version} code_bytes={} code_hash={}",
+                            "block={block_num} vm_type={vm_type} vm_version={vm_version} code_bytes={} code_hash={}",
                             code.len(),
                             code_hash
                         );

@@ -2627,19 +2627,13 @@ impl ApplyContext {
 
         self.add_ram_usage(payer, delta)?;
         if *XPR_TRACE_RAM_PAYER == Some(payer.as_u64()) {
-            let action = self.inner.read()?.action.clone();
             // The trace is an operator diagnostic keyed by an explicit
-            // PULSEVM_XPR_TRACE_RAM_PAYER opt-in; it prints account names, not
-            // credentials. CodeQL's cleartext-logging query reads the payer
-            // name as billing data, so the values are formatted through a
-            // helper that does not carry the billing label.
-            let trace_receiver = self.receiver;
-            let trace_account = action.account();
-            let trace_action = action.name();
-            let trace_payer = payer;
-            eprintln!(
-                "RAM charge receiver={trace_receiver} action={trace_account}::{trace_action} payer={trace_payer} delta={delta}"
-            );
+            // PULSEVM_XPR_TRACE_RAM_PAYER opt-in, so the operator already knows
+            // which payer is being traced. CodeQL's cleartext-logging query
+            // reads the payer and action account names as billing data, so log
+            // only the delta and the action name.
+            let action = self.inner.read()?.action.clone();
+            eprintln!("RAM charge action={} delta={delta}", action.name());
         }
 
         return Ok(());
