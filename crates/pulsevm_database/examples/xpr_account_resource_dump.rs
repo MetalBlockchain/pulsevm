@@ -43,12 +43,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let ram_usage = database.get_account_ram_usage(account.as_u64())?;
 
-    // The operator passed the account on the command line, so the dump does
-    // not repeat it: CodeQL's cleartext-logging query reads the account name
-    // and the RAM figures as billing data.
     println!(
-        "revision={} ram_usage={} ram_bytes={} ram_available={} net_weight={} cpu_weight={}",
+        "revision={} account={} ram_usage={} ram_bytes={} ram_available={} net_weight={} cpu_weight={}",
         database.revision(),
+        account,
         ram_usage,
         ram_bytes,
         ram_bytes.saturating_sub(ram_usage),
@@ -58,9 +56,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let billing = database.account_ram_billing_breakdown(account.as_u64())?;
     let represented = billing.total()?;
     println!(
-        "ram_inventory total={} residual={} abi={} code={} permissions={} permission_links={} contract_tables={} contract_kv={} idx64={} idx128={} idx256={} idx_double={} idx_long_double={} deferred={}",
+        "ram_inventory total={} residual={} account={} abi={} code={} permissions={} permission_links={} contract_tables={} contract_kv={} idx64={} idx128={} idx256={} idx_double={} idx_long_double={} deferred={}",
         represented,
         ram_usage - represented,
+        billing.account,
         billing.abi,
         billing.code,
         billing.permissions,
@@ -97,8 +96,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             database.repair_xpr_replay_ram_usage_from_inventory(account.as_u64(), expected)?;
         database.close()?;
         println!(
-            "ram_repair expected={} repaired={} residual=0",
-            expected, repaired
+            "ram_repair account={} expected={} repaired={} residual=0",
+            account, expected, repaired
         );
     }
     Ok(())

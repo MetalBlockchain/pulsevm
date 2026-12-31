@@ -138,11 +138,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let abi_path = output_dir.join(format!("{account}.abi.bin"));
         fs::write(&wasm_path, &code)?;
         fs::write(&abi_path, &abi)?;
-        // The operator passed the account on the command line, so the dump
-        // does not repeat it: CodeQL's cleartext-logging query reads the
-        // account name and its ABI metadata as sensitive data.
         println!(
-            "code_hash={} vm_type={vm_type} vm_version={vm_version} wasm_bytes={} abi_bytes={} wasm={} abi={}",
+            "account={account} code_hash={} vm_type={vm_type} vm_version={vm_version} wasm_bytes={} abi_bytes={} wasm={} abi={}",
             hex::encode(code_hash),
             code.len(),
             abi.len(),
