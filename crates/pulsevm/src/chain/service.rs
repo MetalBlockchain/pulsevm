@@ -944,19 +944,42 @@ impl RpcService {
         &self,
         packed_trx: PackedTransaction,
     ) -> Result<bool, ChainError> {
-        // Serialize admission per billed payer shard. When multiple authorizers
-        // exist, acquire distinct shard locks in ascending shard order so
-        // concurrent multi-authorizer pushes cannot race on queued usage or
-        // deadlock on reversed shard order. The lock is taken before any
-        // mempool/controller lock and released when this function returns, so
-        // unrelated payers stay parallel and block building/verification (which
-        // never takes it) cannot deadlock.
+        // Read the admission view once: it carries the chain's
+        // ONLY_BILL_FIRST_AUTHORIZER state, which decides whether pending usage
+        // is reserved for every authorizer or only the first (Paul, 2026-12-30,
+        // 2.6).
+        let admission_state = self
+            .admission_state
+            .read()
+            .expect("admission state lock poisoned")
+            .clone();
+        let only_bill_first = admission_state
+            .as_ref()
+            .is_some_and(|state| state.only_bill_first_authorizer());
+
+        // Serialize admission per billed payer shard. Only the authorizers that
+        // will actually be billed need a lock: with ONLY_BILL_FIRST_AUTHORIZER
+        // active that is just the first authorizer, so a transaction with many
+        // authorizers no longer locks most of the shard table (Paul, 2026-12-30,
+        // 2.6). Distinct shards are acquired in ascending order so concurrent
+        // multi-authorizer pushes cannot race on queued usage or deadlock on
+        // reversed shard order. The lock is taken before any mempool/controller
+        // lock and released when this function returns, so unrelated payers stay
+        // parallel and block building/verification (which never takes it) cannot
+        // deadlock.
         let mut payer_shards = Vec::new();
-        for action in &packed_trx.get_transaction().actions {
-            for auth in action.authorization() {
-                let shard = payer_admission_shard(auth.actor());
-                if !payer_shards.contains(&shard) {
-                    payer_shards.push(shard);
+        let transaction = packed_trx.get_transaction();
+        if only_bill_first {
+            if let Some(first) = transaction.first_authorizer() {
+                payer_shards.push(payer_admission_shard(first));
+            }
+        } else {
+            for action in &transaction.actions {
+                for auth in action.authorization() {
+                    let shard = payer_admission_shard(auth.actor());
+                    if !payer_shards.contains(&shard) {
+                        payer_shards.push(shard);
+                    }
                 }
             }
         }
@@ -983,8 +1006,8 @@ impl RpcService {
             if mempool.contains(packed_trx.id()) {
                 return Ok(false);
             }
-            let pending_usages =
-                mempool.pending_usages_for_transaction(packed_trx.get_transaction());
+            let pending_usages = mempool
+                .pending_usages_for_transaction(packed_trx.get_transaction(), only_bill_first);
             (mempool.has_expired(&now), pending_usages)
         };
         if expires_present {
@@ -1002,11 +1025,6 @@ impl RpcService {
         // than holding an async read lock on a runtime worker. Do not clone the
         // mempool on this fast path: the pool is consulted only if the direct
         // attempt fails with a state-dependent error.
-        let admission_state = self
-            .admission_state
-            .read()
-            .expect("admission state lock poisoned")
-            .clone();
         let controller = self.controller.clone();
         let metrics = self.admission_metrics.clone();
         let trx_for_exec = packed_trx.clone();
@@ -1101,11 +1119,20 @@ impl RpcService {
                         )
                     }
                 };
-                let has_relevant_mutation = matching_pool.iter().any(|tx| {
-                    pulsevm_core::mempool::transaction_mutates_account_or_auth_for(
-                        tx,
-                        target_account,
-                    )
+                // A pre-execution auth/account failure is only worth replaying
+                // when a pooled mutation targets the specific account the error
+                // names. When the error text does not name one (`target_account`
+                // is `None`), replaying would treat *any* pooled mutation as
+                // relevant — a validly signed no-op naming a busy creator then
+                // replayed 64 unrelated `newaccount`s (Paul, 2026-12-30,
+                // finding 2.5). Refuse instead.
+                let has_relevant_mutation = target_account.is_some_and(|target| {
+                    matching_pool.iter().any(|tx| {
+                        pulsevm_core::mempool::transaction_mutates_account_or_auth_for(
+                            tx,
+                            Some(target),
+                        )
+                    })
                 });
                 if matching_pool.is_empty() || (auth_or_account_failure && !has_relevant_mutation) {
                     return Err(direct_error);
@@ -1152,7 +1179,7 @@ impl RpcService {
         let tx_id = packed_trx.id().clone();
         let expiration: TimePoint = packed_trx.get_transaction().header.expiration().into();
         let newly_added = mempool
-            .try_add_transaction_with_cpu(packed_trx, preflight_cpu_points)
+            .try_add_transaction_with_cpu(packed_trx, preflight_cpu_points, only_bill_first)
             .map_err(|e| ChainError::MempoolFull(e.to_string()))?;
         if newly_added {
             self.transaction_statuses
@@ -6622,13 +6649,22 @@ mod tests {
     // Paul, 2026-12-26: a wrong-signature push for `pulse` must not replay
     // `pulse`'s own pooled `newaccount` (which creates a different account and
     // cannot cure `pulse`'s signature).
+    //
+    // Paul, 2026-12-30, finding 2.6: the original assertion watched
+    // `fallback_controller_preflights`, which a pool replay never touches, so
+    // it could not fail. Assert on the observable outcome instead: the pooled
+    // transaction is still there and the push is refused with the signature
+    // error, not a replay-derived one.
     #[tokio::test]
     async fn wrong_signature_push_does_not_replay_unrelated_pooled_newaccount() {
-        let (service, _mempool, genesis_key, chain_id, _temp) = service_with_genesis();
+        let (service, mempool, genesis_key, chain_id, _temp) = service_with_genesis();
 
         // Queue a valid `newaccount` from `pulse` for `otheracct`.
         let create = newaccount_tx(&genesis_key, &genesis_key, "otheracct", &chain_id);
-        assert!(service.admit_transaction(create).await.unwrap());
+        assert!(service.admit_transaction(create.clone()).await.unwrap());
+        let pulse = PULSE_NAME.as_u64();
+        let pooled_before = mempool.read().await.payer_pending_usage(pulse).tx_count;
+        assert_eq!(pooled_before, 1);
 
         // A wrong-signature push for `pulse` matches `pulse` in the pool's
         // key_index, and `otheracct` is a `newaccount` mutation, but it targets
@@ -6636,16 +6672,18 @@ mod tests {
         // trigger a controller pool replay.
         let wrong_key = PrivateKey::random();
         let bad_sig = newaccount_tx(&wrong_key, &wrong_key, "badsig2", &chain_id);
-        let before_fallback = service.admission_metrics().fallback_controller_preflights;
         let error = service
             .admit_transaction(bad_sig)
             .await
             .expect_err("wrong-signature push must be refused");
         assert!(matches!(error, ChainError::AuthorizationError(_)));
+
+        // The pooled transaction is untouched and nothing was admitted.
         assert_eq!(
-            service.admission_metrics().fallback_controller_preflights,
-            before_fallback
+            mempool.read().await.payer_pending_usage(pulse).tx_count,
+            pooled_before
         );
+        assert!(mempool.read().await.contains(create.id()));
     }
 
     #[tokio::test]

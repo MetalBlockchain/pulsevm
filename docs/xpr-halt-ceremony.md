@@ -110,17 +110,41 @@ signing schedule (`producer_name` + `genesis.initial_key`, unless
 warning without halting block production.
 
 Operational invariants for #122-decoupled imported chains:
+
 - **Shared validator signing identity**: Every validator on an imported chain
   uses the canonical `producer_name` (e.g. `eosio` for XPR) and signs blocks
   with `genesis.initial_key`. Consensus finality and block authorship are
   enforced by Avalanche validator staking/networking rather than rotating
   in-VM DPoS block-signing keys.
+
+- **Private-key custody**: Every validator must hold the **private** key for
+  `genesis.initial_key`. It is generated once when the migration genesis is
+  created and distributed out of band to each validator operator; it is stored
+  in the node's `producer_key` config and **cannot be rotated** (it is fixed in
+  genesis). A validator configured with the right `producer_name` but the wrong
+  key verifies blocks normally and **never builds**; a validator with a
+  different `producer_name` rejects every block. Both symptoms are worth
+  checking first when a validator is silent.
+
 - **Rolling upgrade rule**: #122 decoupling activates unconditionally on
   imported chains rather than at a separate protocol-upgrade height. A rolling
-  upgrade from a pre-#122 binary is safe only while no DPoS schedule promotion
-  excluding the shared `producer_name`/`initial_key` occurs during the upgrade
-  window; once all validators are upgraded, DPoS elections may freely rotate or
-  exclude `producer_name`.
+  upgrade from a pre-#122 binary is safe only while **every promoted schedule
+  contains the shared `producer_name` with `genesis.initial_key` as its signing
+  key**. On XPR, where the shared name is `eosio`, that means **no election may
+  promote during the upgrade window**. Once all validators are upgraded, DPoS
+  elections may freely rotate or exclude `producer_name`. For binaries older
+  than `5734a4a3` no promotion is safe at all, because the builder skipped the
+  `eosio.prods` update there.
+
+- **Consequences of the shared identity**: no block records which validator
+  built it, and per-producer block counts and block pay all accrue to the one
+  shared name. This is the intended end state for imported XPR chains, not a
+  stopgap.
+
+- **No consensus guard**: the rule above is enforced by operator discipline and
+  two `warn!` log lines, not by a consensus check. A promotion that drops the
+  shared name during a rolling upgrade is rejected at the promotion block by
+  the not-yet-upgraded validators.
 
 ## The tally (proving the *set* committed)
 

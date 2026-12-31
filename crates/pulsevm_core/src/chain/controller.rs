@@ -919,6 +919,14 @@ pub struct MempoolAdmissionState {
 }
 
 impl MempoolAdmissionState {
+    /// Whether ONLY_BILL_FIRST_AUTHORIZER is active, so the mempool reserves
+    /// pending usage only for the authorizer that will actually pay.
+    pub fn only_bill_first_authorizer(&self) -> bool {
+        self.db.protocol_feature_activated(
+            crate::chain::transaction_context::ONLY_BILL_FIRST_AUTHORIZER_FEATURE_DIGEST,
+        )
+    }
+
     pub fn validate_transaction(
         &self,
         packed_transaction: &PackedTransaction,
@@ -4221,12 +4229,12 @@ impl Controller {
         // spot two validators sharing one producer name immediately instead of
         // silently rotating turns. On #122-decoupled imported chains every
         // validator intentionally shares the canonical `producer_name` and
-        // `genesis.initial_key`, so skip when decoupled and `block_signer`
-        // matches our configured schedule key; still report if a different
-        // signer key is seen. Only producers report it: an API/history node also
-        // configures a `producer_name` but never signs, so it would flag every
-        // block. The report is emitted once per offending `(producer, signer)`
-        // pair.
+        // `genesis.initial_key`, so the check is skipped entirely: a block with
+        // a different signer has already failed verification above, so there is
+        // no "different key" case left to report. Only producers report it: an
+        // API/history node also configures a `producer_name` but never signs, so
+        // it would flag every block. The report is emitted once per offending
+        // `(producer, signer)` pair.
         let expected_decoupled_signer = self
             .validator_signing_decoupled
             .then(|| {
@@ -4680,11 +4688,15 @@ impl Controller {
 
         // Add transactions back to the mempool, restoring the CPU each was
         // billed so a fork rollback does not shrink the payer's reservation.
+        let only_bill_first = self.db.protocol_feature_activated(
+            crate::chain::transaction_context::ONLY_BILL_FIRST_AUTHORIZER_FEATURE_DIGEST,
+        );
         for receipt in &block.transactions {
             if let Some(transaction) = receipt.packed_trx() {
                 let _ = mempool.try_add_transaction_with_cpu(
                     transaction.clone(),
                     u64::from(receipt.cpu_usage_us()),
+                    only_bill_first,
                 );
             }
         }

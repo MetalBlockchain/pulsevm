@@ -22,8 +22,6 @@ use crate::chain::{
     transaction::PackedTransaction,
 };
 
-const DATA_SCAN_BYTES: usize = 512;
-
 const SYSTEM_AND_TOKEN_CONTRACTS: [u64; 4] = [
     pulsevm_name_macro::name!("eosio"),
     pulsevm_name_macro::name!("pulse"),
@@ -38,6 +36,37 @@ const ACCOUNT_OR_AUTH_MUTATIONS: [u64; 5] = [
     pulsevm_name_macro::name!("linkauth"),
     pulsevm_name_macro::name!("unlinkauth"),
 ];
+
+/// The system accounts whose `newaccount` / `updateauth` / ... actions actually
+/// change authority. An action merely *named* `updateauth` on any other
+/// contract is not an authority change, so it must not be indexed as one
+/// (Paul, 2026-12-30: `attackr::updateauth` with victim names in its data was
+/// flagged as a mutation and starved the real dependency).
+///
+/// Both names are accepted because the system account is a chain property:
+/// `eosio` on imported XPR chains and `pulse` on PulseVM's own chains.
+const SYSTEM_ACCOUNTS: [u64; 2] = [
+    pulsevm_name_macro::name!("eosio"),
+    pulsevm_name_macro::name!("pulse"),
+];
+
+/// Upper bound on the number of preflight keys one transaction may contribute.
+/// The key index is a dependency hint, not a consensus input, so a transaction
+/// that names more accounts than this simply stops contributing new keys: it
+/// can still be matched by the keys already collected. This bounds both the
+/// per-transaction extraction cost and the index growth a single push can
+/// cause (Paul, 2026-12-30, finding 2.1).
+const MAX_PREFLIGHT_KEYS_PER_TRANSACTION: usize = 64;
+
+/// Scan budget for the account/authority-mutation priority pass. It is
+/// independent of `max_scan` so a pool full of ordinary transfers cannot starve
+/// it (Paul, 2026-12-30, finding 2.4).
+const MAX_PREFLIGHT_MUTATION_SCAN: usize = 2_048;
+
+/// The leading window of action data scanned for account names. Only 8-byte
+/// aligned offsets are read (see [`extract_action_data_names`]), so this is a
+/// bound on how far into a payload names are looked for, not a sliding window.
+const DATA_SCAN_BYTES: usize = 512;
 
 const ACTION_TRANSFER: u64 = pulsevm_name_macro::name!("transfer");
 const ACTION_NEWACCOUNT: u64 = pulsevm_name_macro::name!("newaccount");
@@ -112,6 +141,11 @@ struct EntryMeta {
     tx: Arc<PackedTransaction>,
     keys: Vec<u64>,
     mutates_account_or_auth: bool,
+    /// The account a system-account `newaccount` / `updateauth` / ... action
+    /// creates or changes, when the transaction has exactly one such target.
+    /// Used to prefer the mutation that resolves a failing push over unrelated
+    /// mutations by the same creator.
+    mutation_target: Option<u64>,
     payers: Vec<u64>,
     unprunable_bytes: u64,
     prunable_bytes: u64,
@@ -124,15 +158,36 @@ struct DetachedBatchSnapshot {
     transactions_list: VecDeque<Arc<PackedTransaction>>,
     meta_by_id: HashMap<Id, EntryMeta>,
     key_index: HashMap<u64, BTreeSet<(i64, [u8; 32])>>,
+    /// Index of only the account/authority-mutation entries, keyed by the
+    /// account they create or change. Keeps the priority pass from scanning
+    /// ordinary transfers (Paul, 2026-12-30, finding 2.4).
+    mutation_index: HashMap<u64, BTreeSet<(i64, [u8; 32])>>,
     payer_pending: HashMap<u64, PendingPayerUsage>,
     account_or_auth_mutation_count: usize,
 }
 
+/// Whether `raw` could be an Antelope account name.
+///
+/// Every `u64` decodes to a syntactically valid name (the alphabet is
+/// exhaustive over the 5-bit character space), so no check can tell a real
+/// account from arbitrary text: `"https://"` and `"example."` both decode to
+/// valid-looking names. The only cheap filter is the top 5 bits, which are
+/// always non-zero for a name (the first character is `[a-z1-5]`) and reject
+/// small integers, amounts and flags.
+///
+/// Because text cannot be excluded by validation, the scan below is limited to
+/// aligned offsets and a small key cap, and the index is only a dependency
+/// hint: a false match costs a bounded replay, never correctness (Paul,
+/// 2026-12-30, finding 2.2).
+fn is_valid_account_name(raw: u64) -> bool {
+    raw != 0 && (raw >> 59) != 0
+}
+
 fn push_preflight_key(keys: &mut Vec<u64>, raw: u64) {
-    // Valid EOSIO/XPR account names start with `[a-z1-5]`, so the top 5 bits
-    // are always non-zero; this filters small integers, amounts, and flags.
-    if raw != 0
-        && (raw >> 59) != 0
+    if keys.len() >= MAX_PREFLIGHT_KEYS_PER_TRANSACTION {
+        return;
+    }
+    if is_valid_account_name(raw)
         && !SYSTEM_AND_TOKEN_CONTRACTS.contains(&raw)
         && !keys.contains(&raw)
     {
@@ -141,11 +196,17 @@ fn push_preflight_key(keys: &mut Vec<u64>, raw: u64) {
 }
 
 /// Collect candidate account names from the leading `DATA_SCAN_BYTES` window of
-/// `data` using 8-byte sliding windows. Scanning up to 512 bytes catches
-/// arbitrary contract actions carrying account parameters past offsets 0/8/16
-/// while avoiding large payloads such as 200 KB msig memos. For known
-/// fixed-layout transfer/open actions, only the fixed name offsets are read so
-/// memo text inside transfers cannot accidentally index unrelated accounts.
+/// `data`, reading only 8-byte aligned offsets.
+///
+/// Aligned offsets are what keeps unrelated actions from being bucketed
+/// together: a sliding window over arbitrary bytes matches asset symbols,
+/// producer names and URL text, so 100 unrelated `delegatebw` or `voteproducer`
+/// actions all matched each other (Paul, 2026-12-30, finding 2.2). Reading
+/// aligned offsets and capping the key count keeps the index small and the
+/// extraction bounded.
+///
+/// `transfer` and `open` are pinned to their fixed name offsets so memo text
+/// inside a transfer cannot index unrelated accounts.
 fn extract_action_data_names(action_name: u64, data: &[u8], keys: &mut Vec<u64>) {
     let read_u64 = |offset: usize| -> Option<u64> {
         data.get(offset..offset + 8)
@@ -170,10 +231,13 @@ fn extract_action_data_names(action_name: u64, data: &[u8], keys: &mut Vec<u64>)
         }
         return;
     }
-    let prefix = &data[..data.len().min(DATA_SCAN_BYTES)];
-    for chunk in prefix.windows(8) {
-        let raw = u64::from_le_bytes(chunk.try_into().expect("8-byte window"));
-        push_preflight_key(keys, raw);
+    let limit = data.len().min(DATA_SCAN_BYTES);
+    let mut offset = 0;
+    while offset + 8 <= limit && keys.len() < MAX_PREFLIGHT_KEYS_PER_TRANSACTION {
+        if let Some(raw) = read_u64(offset) {
+            push_preflight_key(keys, raw);
+        }
+        offset += 8;
     }
 }
 
@@ -188,6 +252,13 @@ fn unique_authorizers(packed: &PackedTransaction) -> Vec<u64> {
         }
     }
     payers
+}
+
+/// Whether `action` is a real account/authority mutation: one of
+/// `ACCOUNT_OR_AUTH_MUTATIONS` on a system account.
+fn is_account_or_auth_mutation(action: &crate::chain::transaction::Action) -> bool {
+    SYSTEM_ACCOUNTS.contains(&action.account().as_u64())
+        && ACCOUNT_OR_AUTH_MUTATIONS.contains(&action.name().as_u64())
 }
 
 pub fn extract_preflight_keys(packed: &PackedTransaction) -> (Vec<u64>, bool) {
@@ -205,7 +276,7 @@ pub fn extract_preflight_keys(packed: &PackedTransaction) -> (Vec<u64>, bool) {
         if !matches!(action_name, ACTION_TRANSFER | ACTION_OPEN) {
             push_preflight_key(&mut keys, contract);
         }
-        if ACCOUNT_OR_AUTH_MUTATIONS.contains(&action_name) {
+        if is_account_or_auth_mutation(action) {
             mutates_account_or_auth = true;
         }
         for auth in action.authorization() {
@@ -224,11 +295,11 @@ pub fn transaction_contains_account_or_auth_mutation(packed: &PackedTransaction)
         .get_transaction()
         .actions
         .iter()
-        .any(|action| ACCOUNT_OR_AUTH_MUTATIONS.contains(&action.name().as_u64()))
+        .any(is_account_or_auth_mutation)
 }
 
 /// Target account (`u64`) created or whose authority is mutated by `action`,
-/// when `action` is one of `ACCOUNT_OR_AUTH_MUTATIONS`.
+/// when `action` is a system-account `ACCOUNT_OR_AUTH_MUTATIONS` action.
 /// - `newaccount(creator, name, ...)` -> `name` (offset 8)
 /// - `updateauth` / `deleteauth` / `linkauth` / `unlinkauth` -> `account` (offset 0)
 fn action_account_or_auth_mutation_target(action_name: u64, data: &[u8]) -> Option<u64> {
@@ -244,6 +315,29 @@ fn action_account_or_auth_mutation_target(action_name: u64, data: &[u8]) -> Opti
         .map(u64::from_le_bytes)
 }
 
+/// The single account a transaction's system-account authority mutation
+/// creates or changes, when it has exactly one such target. `None` when the
+/// transaction has no mutation or several different targets.
+fn transaction_mutation_target(packed: &PackedTransaction) -> Option<u64> {
+    let mut target = None;
+    for action in &packed.get_transaction().actions {
+        if !is_account_or_auth_mutation(action) {
+            continue;
+        }
+        let Some(next) =
+            action_account_or_auth_mutation_target(action.name().as_u64(), &action.data())
+        else {
+            continue;
+        };
+        match target {
+            None => target = Some(next),
+            Some(existing) if existing == next => {}
+            Some(_) => return None,
+        }
+    }
+    target
+}
+
 /// Whether `packed` creates or mutates authority for `target_account` (or, if
 /// `target_account` is `None`, contains any account/authority mutation).
 pub fn transaction_mutates_account_or_auth_for(
@@ -251,13 +345,13 @@ pub fn transaction_mutates_account_or_auth_for(
     target_account: Option<u64>,
 ) -> bool {
     packed.get_transaction().actions.iter().any(|action| {
-        let action_name = action.name().as_u64();
-        if !ACCOUNT_OR_AUTH_MUTATIONS.contains(&action_name) {
+        if !is_account_or_auth_mutation(action) {
             return false;
         }
         match target_account {
             Some(target) => {
-                action_account_or_auth_mutation_target(action_name, &action.data()) == Some(target)
+                action_account_or_auth_mutation_target(action.name().as_u64(), &action.data())
+                    == Some(target)
             }
             None => true,
         }
@@ -293,6 +387,7 @@ pub struct Mempool {
     // matching without scanning unrelated pooled traffic.
     meta_by_id: HashMap<Id, EntryMeta>,
     key_index: HashMap<u64, BTreeSet<(i64, [u8; 32])>>,
+    mutation_index: HashMap<u64, BTreeSet<(i64, [u8; 32])>>,
     payer_pending: HashMap<u64, PendingPayerUsage>,
     account_or_auth_mutation_count: usize,
     front_seq: i64,
@@ -343,6 +438,7 @@ impl Mempool {
             retry_failures: HashMap::new(),
             meta_by_id: HashMap::new(),
             key_index: HashMap::new(),
+            mutation_index: HashMap::new(),
             payer_pending: HashMap::new(),
             account_or_auth_mutation_count: 0,
             front_seq: 0,
@@ -367,7 +463,7 @@ impl Mempool {
         &mut self,
         transaction: PackedTransaction,
     ) -> Result<bool, MempoolError> {
-        self.try_add_transaction_at_with_cpu(transaction, TimePointSec::now(), 0)
+        self.try_add_transaction_at_with_cpu(transaction, TimePointSec::now(), 0, false)
     }
 
     /// Admit a transaction along with its preflighted CPU cost so the mempool
@@ -377,8 +473,14 @@ impl Mempool {
         &mut self,
         transaction: PackedTransaction,
         cpu_points: u64,
+        only_bill_first: bool,
     ) -> Result<bool, MempoolError> {
-        self.try_add_transaction_at_with_cpu(transaction, TimePointSec::now(), cpu_points)
+        self.try_add_transaction_at_with_cpu(
+            transaction,
+            TimePointSec::now(),
+            cpu_points,
+            only_bill_first,
+        )
     }
 
     fn add_transaction_at(
@@ -395,7 +497,7 @@ impl Mempool {
         transaction: PackedTransaction,
         received_at: TimePointSec,
     ) -> Result<bool, MempoolError> {
-        self.try_add_transaction_at_with_cpu(transaction, received_at, 0)
+        self.try_add_transaction_at_with_cpu(transaction, received_at, 0, false)
     }
 
     fn try_add_transaction_at_with_cpu(
@@ -403,6 +505,7 @@ impl Mempool {
         transaction: PackedTransaction,
         received_at: TimePointSec,
         cpu_points: u64,
+        only_bill_first: bool,
     ) -> Result<bool, MempoolError> {
         let signed_expiration = transaction
             .get_transaction()
@@ -414,7 +517,12 @@ impl Mempool {
                 .sec_since_epoch()
                 .saturating_add(DEFAULT_MEMPOOL_TRANSACTION_TTL_SECS),
         );
-        self.try_insert_with_deadline_and_cpu(Arc::new(transaction), expiration, cpu_points)
+        self.try_insert_with_deadline_and_cpu(
+            Arc::new(transaction),
+            expiration,
+            cpu_points,
+            only_bill_first,
+        )
     }
 
     fn insert_entry_meta_with_cpu(
@@ -422,10 +530,24 @@ impl Mempool {
         transaction: Arc<PackedTransaction>,
         push_front: bool,
         cpu_points: u64,
+        only_bill_first: bool,
     ) {
         let id = *transaction.id();
         let (keys, mutates_account_or_auth) = extract_preflight_keys(&transaction);
-        let payers = unique_authorizers(&transaction);
+        let mutation_target = if mutates_account_or_auth {
+            transaction_mutation_target(&transaction)
+        } else {
+            None
+        };
+        let payers = if only_bill_first {
+            transaction
+                .get_transaction()
+                .first_authorizer()
+                .into_iter()
+                .collect()
+        } else {
+            unique_authorizers(&transaction)
+        };
         let unprunable_bytes = transaction.get_unprunable_size().unwrap_or(0);
         let prunable_bytes = transaction.get_prunable_size().unwrap_or(0);
         let seq = if push_front {
@@ -441,6 +563,12 @@ impl Mempool {
         }
         if mutates_account_or_auth {
             self.account_or_auth_mutation_count += 1;
+            if let Some(target) = mutation_target {
+                self.mutation_index
+                    .entry(target)
+                    .or_default()
+                    .insert((seq, id.0.0));
+            }
         }
         for &payer in &payers {
             self.payer_pending.entry(payer).or_default().add(
@@ -456,6 +584,7 @@ impl Mempool {
                 tx: transaction,
                 keys,
                 mutates_account_or_auth,
+                mutation_target,
                 payers,
                 unprunable_bytes,
                 prunable_bytes,
@@ -483,6 +612,14 @@ impl Mempool {
         if meta.mutates_account_or_auth {
             self.account_or_auth_mutation_count =
                 self.account_or_auth_mutation_count.saturating_sub(1);
+            if let Some(target) = meta.mutation_target
+                && let Some(bucket) = self.mutation_index.get_mut(&target)
+            {
+                bucket.remove(&(meta.seq, id.0.0));
+                if bucket.is_empty() {
+                    self.mutation_index.remove(&target);
+                }
+            }
         }
         for payer in meta.payers {
             if let Some(usage) = self.payer_pending.get_mut(&payer) {
@@ -499,6 +636,7 @@ impl Mempool {
         transaction: Arc<PackedTransaction>,
         expiration: u32,
         cpu_points: u64,
+        only_bill_first: bool,
     ) -> Result<bool, MempoolError> {
         // A transaction we already hold is "already present" whether or not
         // the pool is full: re-gossip of an in-flight transaction must never
@@ -520,7 +658,12 @@ impl Mempool {
         let bounded_expiration = signed_expiration.min(expiration);
         self.expiration_by_id
             .insert(transaction.id().clone(), bounded_expiration);
-        self.insert_entry_meta_with_cpu(Arc::clone(&transaction), false, cpu_points);
+        self.insert_entry_meta_with_cpu(
+            Arc::clone(&transaction),
+            false,
+            cpu_points,
+            only_bill_first,
+        );
         self.transactions_list.push_back(transaction);
         self.record_expiration(bounded_expiration);
         Ok(true)
@@ -585,7 +728,7 @@ impl Mempool {
                 .sec_since_epoch()
                 .saturating_add(DEFAULT_MEMPOOL_TRANSACTION_TTL_SECS)
         });
-        self.try_insert_with_deadline_and_cpu(Arc::new(transaction), expiration, cpu_points)
+        self.try_insert_with_deadline_and_cpu(Arc::new(transaction), expiration, cpu_points, false)
             .unwrap_or(false)
     }
 
@@ -645,8 +788,15 @@ impl Mempool {
     pub fn pending_usages_for_transaction(
         &self,
         transaction: &crate::chain::transaction::Transaction,
+        only_bill_first: bool,
     ) -> BTreeMap<u64, PendingPayerUsage> {
         let mut usages = BTreeMap::new();
+        if only_bill_first {
+            if let Some(first) = transaction.first_authorizer() {
+                usages.insert(first, self.payer_pending_usage(first));
+            }
+            return usages;
+        }
         for action in &transaction.actions {
             for auth in action.authorization() {
                 let actor = auth.actor();
@@ -719,6 +869,13 @@ impl Mempool {
         // `deleteauth`, `linkauth`, `unlinkauth`) across every initial key so
         // >= 64 ordinary transfers from a busy payer cannot exhaust `max_matches`
         // before a `newaccount` / `updateauth` on another initial key is seen.
+        //
+        // This pass has its own scan budget: counting non-mutation entries
+        // against `max_scan` let 2,048 pooled transfers starve it completely
+        // (Paul, 2026-12-30, finding 2.4). Mutations whose target is one of the
+        // target's own keys are collected first, so 64 `newaccount`s by the same
+        // creator cannot push the one that resolves the failure out of
+        // `max_matches`.
         let try_insert_candidate =
             |candidate_bytes: &[u8; 32],
              meta: &EntryMeta,
@@ -741,64 +898,106 @@ impl Mempool {
             };
 
         if self.has_account_or_auth_mutations() {
+            let initial_key_set: HashSet<u64> = initial_keys.iter().copied().collect();
+            let mut targeted: Vec<((usize, i64), Arc<PackedTransaction>)> = Vec::new();
+            let mut other: Vec<((usize, i64), Arc<PackedTransaction>)> = Vec::new();
+            let mut mutation_inspected = 0usize;
+            let mutation_budget = max_scan.max(MAX_PREFLIGHT_MUTATION_SCAN);
+
+            let collect_mutation =
+                |candidate_bytes: &[u8; 32],
+                 meta: &EntryMeta,
+                 batch_rank: usize,
+                 matched_ids: &mut HashSet<Id>,
+                 targeted: &mut Vec<((usize, i64), Arc<PackedTransaction>)>,
+                 other: &mut Vec<((usize, i64), Arc<PackedTransaction>)>,
+                 expanded_keys: &mut HashSet<u64>,
+                 key_queue: &mut VecDeque<u64>| {
+                    let candidate_id = Id::new(*candidate_bytes);
+                    if &candidate_id == target.id() || matched_ids.contains(&candidate_id) {
+                        return;
+                    }
+                    matched_ids.insert(candidate_id);
+                    let entry = ((batch_rank, meta.seq), Arc::clone(&meta.tx));
+                    let is_targeted = meta
+                        .mutation_target
+                        .is_some_and(|t| initial_key_set.contains(&t));
+                    if is_targeted {
+                        targeted.push(entry);
+                    } else {
+                        other.push(entry);
+                    }
+                    for &next_key in &meta.keys {
+                        if expanded_keys.insert(next_key) {
+                            key_queue.push_back(next_key);
+                        }
+                    }
+                };
+
+            // Look up mutations by the account they create or change, so the
+            // pass never walks ordinary transfers (Paul, 2026-12-30, 2.4).
             for &key in &initial_keys {
-                if inspected >= max_scan || matched.len() >= max_matches {
+                if mutation_inspected >= mutation_budget {
                     break;
                 }
-                if let Some(bucket) = self.key_index.get(&key) {
+                if let Some(bucket) = self.mutation_index.get(&key) {
                     for (_, candidate_bytes) in bucket.iter().rev() {
-                        if inspected >= max_scan || matched.len() >= max_matches {
+                        if mutation_inspected >= mutation_budget {
                             break;
                         }
-                        inspected += 1;
+                        mutation_inspected += 1;
                         let candidate_id = Id::new(*candidate_bytes);
                         let Some(meta) = self.meta_by_id.get(&candidate_id) else {
                             continue;
                         };
-                        if !meta.mutates_account_or_auth {
-                            continue;
-                        }
-                        try_insert_candidate(
+                        collect_mutation(
                             candidate_bytes,
                             meta,
                             usize::MAX,
                             &mut matched_ids,
-                            &mut matched,
+                            &mut targeted,
+                            &mut other,
                             &mut expanded_keys,
                             &mut key_queue,
                         );
                     }
                 }
                 for (batch_rank, batch) in self.detached_batches.iter().enumerate().rev() {
-                    if inspected >= max_scan || matched.len() >= max_matches {
+                    if mutation_inspected >= mutation_budget {
                         break;
                     }
-                    let Some(bucket) = batch.key_index.get(&key) else {
+                    let Some(bucket) = batch.mutation_index.get(&key) else {
                         continue;
                     };
                     for (_, candidate_bytes) in bucket.iter().rev() {
-                        if inspected >= max_scan || matched.len() >= max_matches {
+                        if mutation_inspected >= mutation_budget {
                             break;
                         }
-                        inspected += 1;
+                        mutation_inspected += 1;
                         let candidate_id = Id::new(*candidate_bytes);
                         let Some(meta) = batch.meta_by_id.get(&candidate_id) else {
                             continue;
                         };
-                        if !meta.mutates_account_or_auth {
-                            continue;
-                        }
-                        try_insert_candidate(
+                        collect_mutation(
                             candidate_bytes,
                             meta,
                             batch_rank,
                             &mut matched_ids,
-                            &mut matched,
+                            &mut targeted,
+                            &mut other,
                             &mut expanded_keys,
                             &mut key_queue,
                         );
                     }
                 }
+            }
+
+            // Targeted mutations first, then the rest, up to `max_matches`.
+            for entry in targeted.into_iter().chain(other.into_iter()) {
+                if matched.len() >= max_matches {
+                    break;
+                }
+                matched.push(entry);
             }
         }
 
@@ -940,6 +1139,7 @@ impl Mempool {
                 transactions_list: self.transactions_list.iter().map(Arc::clone).collect(),
                 meta_by_id: self.meta_by_id.clone(),
                 key_index: self.key_index.clone(),
+                mutation_index: self.mutation_index.clone(),
                 payer_pending: self.payer_pending.clone(),
                 account_or_auth_mutation_count: self.account_or_auth_mutation_count,
             });
@@ -954,6 +1154,7 @@ impl Mempool {
             retry_failures: std::mem::take(&mut self.retry_failures),
             meta_by_id: std::mem::take(&mut self.meta_by_id),
             key_index: std::mem::take(&mut self.key_index),
+            mutation_index: std::mem::take(&mut self.mutation_index),
             payer_pending: std::mem::take(&mut self.payer_pending),
             account_or_auth_mutation_count: std::mem::take(
                 &mut self.account_or_auth_mutation_count,
@@ -1003,7 +1204,7 @@ impl Mempool {
                 && self.transactions_map.insert(id)
             {
                 self.expiration_by_id.insert(id, expiration);
-                self.insert_entry_meta_with_cpu(Arc::clone(&transaction), true, cpu_points);
+                self.insert_entry_meta_with_cpu(Arc::clone(&transaction), true, cpu_points, false);
                 self.transactions_list.push_front(transaction);
                 self.record_expiration(expiration);
                 if let Some(not_before) = retry_not_before {
@@ -1076,6 +1277,7 @@ impl Mempool {
 
         let old_meta = std::mem::take(&mut self.meta_by_id);
         self.key_index.clear();
+        self.mutation_index.clear();
         self.payer_pending.clear();
         self.account_or_auth_mutation_count = 0;
         self.front_seq = 0;
@@ -1089,7 +1291,7 @@ impl Mempool {
             })
             .collect();
         for (tx, cpu_points) in entries {
-            self.insert_entry_meta_with_cpu(tx, false, cpu_points);
+            self.insert_entry_meta_with_cpu(tx, false, cpu_points, false);
         }
     }
 
@@ -1650,7 +1852,7 @@ mod tests {
         let t2 = action_tx("eosio.token", "alice", vec![0; 16], 2);
         mempool.add_transaction(t1.clone());
         mempool
-            .try_add_transaction_with_cpu(t2.clone(), 250_000)
+            .try_add_transaction_with_cpu(t2.clone(), 250_000, false)
             .unwrap();
 
         let usage = mempool.payer_pending_usage(alice);
@@ -1723,7 +1925,7 @@ mod tests {
         let t = action_tx("eosio.token", "alice", vec![0; 16], 1);
         assert!(
             mempool
-                .try_add_transaction_with_cpu(t.clone(), 250_000)
+                .try_add_transaction_with_cpu(t.clone(), 250_000, false)
                 .unwrap()
         );
         assert_eq!(mempool.payer_pending_usage(alice).cpu_points, 250_000);
@@ -1767,7 +1969,7 @@ mod tests {
         let unmeasured = action_tx("eosio.token", "alice", vec![0; 16], 2);
         assert!(
             mempool
-                .try_add_transaction_with_cpu(heavy.clone(), 900_000)
+                .try_add_transaction_with_cpu(heavy.clone(), 900_000, false)
                 .unwrap()
         );
         assert!(mempool.try_add_transaction(unmeasured.clone()).unwrap());
@@ -1971,5 +2173,326 @@ mod tests {
         let matched = mempool.matching_pending_for_preflight(&target, 2_048, 64);
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].id(), setup_packed.id());
+    }
+
+    // Paul, 2026-12-30, finding 2.1: the 512-byte scan used a sliding window
+    // and `Vec::contains` de-duplication, so extraction was quadratic and ran
+    // under the mempool read lock. Extraction is now bounded by a key cap and
+    // reads only aligned offsets.
+    #[test]
+    fn preflight_key_extraction_is_bounded_for_large_action_data() {
+        use crate::chain::name::Name;
+        use std::str::FromStr;
+
+        let mut data = vec![0u8; 512];
+        // Fill with a repeating valid name so every aligned offset is a key.
+        let name = Name::from_str("funder").unwrap().as_u64().to_le_bytes();
+        for chunk in data.chunks_mut(8) {
+            chunk.copy_from_slice(&name);
+        }
+        let action = crate::chain::transaction::Action::new(
+            Name::from_str("customapp").unwrap(),
+            Name::from_str("bulk").unwrap(),
+            data,
+            vec![crate::chain::authority::PermissionLevel::new(
+                Name::from_str("funder").unwrap().as_u64(),
+                Name::from_str("active").unwrap().as_u64(),
+            )],
+        );
+        let trx = Transaction::new(
+            TransactionHeader::new(TimePointSec::maximum(), 1, 0, 0u32.into(), 0, 0u32.into()),
+            vec![],
+            vec![action],
+        );
+        let packed = PackedTransaction::new(
+            Vec::new(),
+            TransactionCompression::None,
+            pulsevm_crypto::Bytes::default(),
+            trx.pack().unwrap().into(),
+        )
+        .unwrap();
+        let (keys, _) = extract_preflight_keys(&packed);
+        assert!(
+            keys.len() <= MAX_PREFLIGHT_KEYS_PER_TRANSACTION,
+            "key extraction must be capped, got {}",
+            keys.len()
+        );
+    }
+
+    // Paul, 2026-12-30, finding 2.2: a sliding window over arbitrary bytes
+    // matched asset symbols, producer names and URL text, so 100 unrelated
+    // `delegatebw` actions all matched each other. Aligned offsets plus name
+    // validation keep the index to real account names.
+    #[test]
+    fn unrelated_delegatebw_actions_do_not_match_each_other() {
+        use crate::chain::name::Name;
+        use std::str::FromStr;
+
+        let mut mempool = Mempool::new();
+        for i in 0..100u64 {
+            // Each action has a different amount; the asset symbol bytes are
+            // shared across all of them.
+            let mut data = Vec::new();
+            data.extend_from_slice(&Name::from_str("funder").unwrap().as_u64().to_le_bytes());
+            data.extend_from_slice(&Name::from_str("other").unwrap().as_u64().to_le_bytes());
+            data.extend_from_slice(&(i + 1).to_le_bytes());
+            data.extend_from_slice(&0x0000_0000_5250_5804u64.to_le_bytes());
+            let action = crate::chain::transaction::Action::new(
+                Name::from_str("eosio").unwrap(),
+                Name::from_str("delegatebw").unwrap(),
+                data,
+                vec![crate::chain::authority::PermissionLevel::new(
+                    Name::from_str("funder").unwrap().as_u64(),
+                    Name::from_str("active").unwrap().as_u64(),
+                )],
+            );
+            let trx = Transaction::new(
+                TransactionHeader::new(
+                    TimePointSec::maximum(),
+                    10 + i as u16,
+                    0,
+                    0u32.into(),
+                    0,
+                    0u32.into(),
+                ),
+                vec![],
+                vec![action],
+            );
+            let packed = PackedTransaction::new(
+                Vec::new(),
+                TransactionCompression::None,
+                pulsevm_crypto::Bytes::default(),
+                trx.pack().unwrap().into(),
+            )
+            .unwrap();
+            assert!(mempool.add_transaction(packed));
+        }
+
+        // A target from an unrelated account with no name in common.
+        let target = action_tx("eosio.token", "unrelated", vec![], 999);
+        let matched = mempool.matching_pending_for_preflight(&target, 2_048, 64);
+        assert!(
+            matched.is_empty(),
+            "unrelated delegatebw actions must not match, got {}",
+            matched.len()
+        );
+    }
+
+    // Paul, 2026-12-30, finding 2.3: an action merely *named* `updateauth` on
+    // any contract was treated as an authority change. Only the system account
+    // can change authority.
+    #[test]
+    fn updateauth_on_a_non_system_contract_is_not_an_authority_mutation() {
+        use crate::chain::name::Name;
+        use std::str::FromStr;
+
+        let mut data = Vec::new();
+        data.extend_from_slice(&Name::from_str("victim").unwrap().as_u64().to_le_bytes());
+        let action = crate::chain::transaction::Action::new(
+            Name::from_str("attackr").unwrap(),
+            Name::from_str("updateauth").unwrap(),
+            data,
+            vec![crate::chain::authority::PermissionLevel::new(
+                Name::from_str("attacker").unwrap().as_u64(),
+                Name::from_str("active").unwrap().as_u64(),
+            )],
+        );
+        let trx = Transaction::new(
+            TransactionHeader::new(TimePointSec::maximum(), 1, 0, 0u32.into(), 0, 0u32.into()),
+            vec![],
+            vec![action],
+        );
+        let packed = PackedTransaction::new(
+            Vec::new(),
+            TransactionCompression::None,
+            pulsevm_crypto::Bytes::default(),
+            trx.pack().unwrap().into(),
+        )
+        .unwrap();
+        let (_, mutates) = extract_preflight_keys(&packed);
+        assert!(
+            !mutates,
+            "updateauth on a non-system contract must not count as an authority mutation"
+        );
+        assert!(!transaction_contains_account_or_auth_mutation(&packed));
+    }
+
+    // Paul, 2026-12-30, finding 2.4: the priority pass counted non-mutation
+    // entries against `max_scan`, so 2,048 pooled transfers starved it.
+    #[test]
+    fn mutation_priority_pass_is_not_starved_by_two_thousand_transfers() {
+        use crate::chain::name::Name;
+        use std::str::FromStr;
+
+        let mut mempool = Mempool::new();
+        let funder = Name::from_str("funder").unwrap().as_u64();
+        let newacct = Name::from_str("newacct").unwrap().as_u64();
+        let other = Name::from_str("other").unwrap().as_u64();
+
+        let mut newacct_data = Vec::new();
+        newacct_data.extend_from_slice(&funder.to_le_bytes());
+        newacct_data.extend_from_slice(&newacct.to_le_bytes());
+        let create_action = crate::chain::transaction::Action::new(
+            Name::from_str("eosio").unwrap(),
+            Name::from_str("newaccount").unwrap(),
+            newacct_data,
+            vec![crate::chain::authority::PermissionLevel::new(
+                funder,
+                Name::from_str("active").unwrap().as_u64(),
+            )],
+        );
+        let create_trx = Transaction::new(
+            TransactionHeader::new(TimePointSec::maximum(), 1, 0, 0u32.into(), 0, 0u32.into()),
+            vec![],
+            vec![create_action],
+        );
+        let create_packed = PackedTransaction::new(
+            Vec::new(),
+            TransactionCompression::None,
+            pulsevm_crypto::Bytes::default(),
+            create_trx.pack().unwrap().into(),
+        )
+        .unwrap();
+        assert!(mempool.add_transaction(create_packed.clone()));
+
+        let mut transfer_data = Vec::new();
+        transfer_data.extend_from_slice(&funder.to_le_bytes());
+        transfer_data.extend_from_slice(&other.to_le_bytes());
+        transfer_data.extend_from_slice(&100i64.to_le_bytes());
+        transfer_data.extend_from_slice(&0x0000_0000_5250_5804u64.to_le_bytes());
+        for i in 0..2_048u16 {
+            let transfer = crate::chain::transaction::Action::new(
+                Name::from_str("eosio.token").unwrap(),
+                Name::from_str("transfer").unwrap(),
+                transfer_data.clone(),
+                vec![crate::chain::authority::PermissionLevel::new(
+                    funder,
+                    Name::from_str("active").unwrap().as_u64(),
+                )],
+            );
+            let trx = Transaction::new(
+                TransactionHeader::new(
+                    TimePointSec::maximum(),
+                    10 + i,
+                    0,
+                    0u32.into(),
+                    0,
+                    0u32.into(),
+                ),
+                vec![],
+                vec![transfer],
+            );
+            let packed = PackedTransaction::new(
+                Vec::new(),
+                TransactionCompression::None,
+                pulsevm_crypto::Bytes::default(),
+                trx.pack().unwrap().into(),
+            )
+            .unwrap();
+            assert!(mempool.add_transaction(packed));
+        }
+
+        let mut target_data = Vec::new();
+        target_data.extend_from_slice(&funder.to_le_bytes());
+        target_data.extend_from_slice(&newacct.to_le_bytes());
+        let target_action = crate::chain::transaction::Action::new(
+            Name::from_str("eosio.token").unwrap(),
+            Name::from_str("transfer").unwrap(),
+            target_data,
+            vec![crate::chain::authority::PermissionLevel::new(
+                funder,
+                Name::from_str("active").unwrap().as_u64(),
+            )],
+        );
+        let target_trx = Transaction::new(
+            TransactionHeader::new(TimePointSec::maximum(), 999, 0, 0u32.into(), 0, 0u32.into()),
+            vec![],
+            vec![target_action],
+        );
+        let target = PackedTransaction::new(
+            Vec::new(),
+            TransactionCompression::None,
+            pulsevm_crypto::Bytes::default(),
+            target_trx.pack().unwrap().into(),
+        )
+        .unwrap();
+
+        let matched = mempool.matching_pending_for_preflight(&target, 2_048, 64);
+        assert!(
+            matched.iter().any(|t| t.id() == create_packed.id()),
+            "newaccount must not be starved behind 2,048 transfers"
+        );
+    }
+
+    // Paul, 2026-12-30, finding 2.6: with ONLY_BILL_FIRST_AUTHORIZER active a
+    // second authorizer is not billed, so its own window must not be reduced by
+    // pooled transactions it will not pay for.
+    #[test]
+    fn only_bill_first_authorizer_reserves_usage_only_for_the_first_authorizer() {
+        use crate::chain::name::Name;
+        use std::str::FromStr;
+
+        let alice = Name::from_str("alice").unwrap().as_u64();
+        let bob = Name::from_str("bob").unwrap().as_u64();
+        let active = Name::from_str("active").unwrap().as_u64();
+
+        let mut mempool = Mempool::new();
+        // A pooled transaction billed to alice (first authorizer) with bob as
+        // second authorizer.
+        let action = crate::chain::transaction::Action::new(
+            Name::from_str("contract").unwrap(),
+            Name::from_str("work").unwrap(),
+            vec![],
+            vec![
+                crate::chain::authority::PermissionLevel::new(alice, active),
+                crate::chain::authority::PermissionLevel::new(bob, active),
+            ],
+        );
+        let trx = Transaction::new(
+            TransactionHeader::new(TimePointSec::maximum(), 1, 0, 0u32.into(), 0, 0u32.into()),
+            vec![],
+            vec![action],
+        );
+        let packed = PackedTransaction::new(
+            Vec::new(),
+            TransactionCompression::None,
+            pulsevm_crypto::Bytes::default(),
+            trx.pack().unwrap().into(),
+        )
+        .unwrap();
+        assert!(
+            mempool
+                .try_add_transaction_with_cpu(packed, 500_000, false)
+                .unwrap()
+        );
+
+        // A follow-up transaction with the same two authorizers.
+        let follow_action = crate::chain::transaction::Action::new(
+            Name::from_str("contract").unwrap(),
+            Name::from_str("work").unwrap(),
+            vec![],
+            vec![
+                crate::chain::authority::PermissionLevel::new(alice, active),
+                crate::chain::authority::PermissionLevel::new(bob, active),
+            ],
+        );
+        let follow = Transaction::new(
+            TransactionHeader::new(TimePointSec::maximum(), 2, 0, 0u32.into(), 0, 0u32.into()),
+            vec![],
+            vec![follow_action],
+        );
+
+        // With ONLY_BILL_FIRST_AUTHORIZER active, only alice's usage is
+        // reserved; bob's window is untouched.
+        let usages = mempool.pending_usages_for_transaction(&follow, true);
+        assert_eq!(usages.len(), 1);
+        assert!(usages.contains_key(&alice));
+        assert!(!usages.contains_key(&bob));
+
+        // Without the feature, both authorizers are reserved.
+        let usages = mempool.pending_usages_for_transaction(&follow, false);
+        assert_eq!(usages.len(), 2);
+        assert!(usages.contains_key(&alice));
+        assert!(usages.contains_key(&bob));
     }
 }
