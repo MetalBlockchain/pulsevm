@@ -195,13 +195,13 @@ mod net_tests {
         assert!(!greylisted);
         assert!(
             limit >= 0 && limit < usage,
-            "alice's allowance ({limit}) must be below the tx usage ({usage})"
+            "alice's allowance must be below the tx usage"
         );
         // Within leeway (500 in the test genesis) of the allowance, so the
         // eager check passes and rejection comes from finalize.
         assert!(
             usage <= limit + 500,
-            "usage ({usage}) must be within leeway of the allowance ({limit})"
+            "usage must be within leeway of the allowance"
         );
 
         assert_net_usage_too_high(push_reqauth_with_net_words(&mut chain, alice, 0));
