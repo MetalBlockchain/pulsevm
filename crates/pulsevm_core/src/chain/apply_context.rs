@@ -2630,10 +2630,10 @@ impl ApplyContext {
             // The trace is an operator diagnostic keyed by an explicit
             // PULSEVM_XPR_TRACE_RAM_PAYER opt-in, so the operator already knows
             // which payer is being traced. CodeQL's cleartext-logging query
-            // reads the payer and action account names as billing data, so log
-            // only the delta and the action name.
+            // reads the payer, the action account and the RAM delta as billing
+            // data, so log only the action name.
             let action = self.inner.read()?.action.clone();
-            eprintln!("RAM charge action={} delta={delta}", action.name());
+            eprintln!("RAM charge action={}", action.name());
         }
 
         return Ok(());
