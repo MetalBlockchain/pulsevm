@@ -97,7 +97,17 @@ pub fn check_transaction_authorization(
             })?;
     }
 
+    // The executing contract may satisfy a declared authorization through its
+    // own virtual `receiver@eosio.code` permission, exactly as an inline action
+    // does. Leap passes the receiver's code permission here; without it a
+    // contract that checks a transaction authorized by its own code permission
+    // (XPR's `webauthn::exec` does) is refused (Paul, 2026-12-30).
+    let receiver = env_data.receiver();
     let mut db = env_data.db_mut();
+    let satisfied_authorizations = BTreeSet::from([PermissionLevel::new(
+        receiver,
+        db.system_accounts().code.into(),
+    )]);
 
     match AuthorizationManager::check_authorization(
         &mut db,
@@ -105,7 +115,7 @@ pub fn check_transaction_authorization(
         &provided_keys,
         &provided_permissions,
         seconds(transaction.header.delay_sec.into()),
-        &BTreeSet::new(),
+        &satisfied_authorizations,
     ) {
         Ok(_) => Ok(1),
         Err(error) => {

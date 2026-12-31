@@ -1,0 +1,97 @@
+name: Leap sidecar image
+
+# Publishes the sidecar-capable Leap image (Leap 5.0.3 with the
+# deferred-transaction sidecar plugin linked into nodeos) to GHCR, keyed by
+# the sha256 of the plugin source tree. The Actions cache is nearly full
+# and must not gain entries, so the image lives in the registry instead;
+# cutover-xpr.yml pulls it by the same key. A rebuild of nodeos from source
+# takes most of an hour, which is why this is weekly and on-change only,
+# never a per-PR build.
+
+on:
+  pull_request:
+    paths:
+      - 'tools/xpr-chainbase-export/deferred-sidecar-plugin/**'
+      - 'tools/xpr-chainbase-export/install-deferred-sidecar-plugin.sh'
+      - 'tools/xpr-chainbase-export/localnet/Dockerfile.leap-sidecar-amd64'
+      - '.github/workflows/leap-sidecar-image.yml'
+  push:
+    branches: [ main ]
+    paths:
+      - 'tools/xpr-chainbase-export/deferred-sidecar-plugin/**'
+      - 'tools/xpr-chainbase-export/install-deferred-sidecar-plugin.sh'
+      - 'tools/xpr-chainbase-export/localnet/Dockerfile.leap-sidecar-amd64'
+      - '.github/workflows/leap-sidecar-image.yml'
+  schedule:
+    - cron: '41 4 * * 2'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: leap-sidecar-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Compute the plugin source key
+        id: key
+        run: |
+          key="$(find tools/xpr-chainbase-export/deferred-sidecar-plugin -type f -print0 \
+            | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
+          echo "plugin-sha=$key" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/pulsevm-leap-sidecar:$key" >> "$GITHUB_OUTPUT"
+
+      # Pull requests validate the Dockerfile only; the hour-long image
+      # build runs on push/schedule/dispatch (see header).
+      - name: Check the Dockerfile (pull requests only)
+        if: github.event_name == 'pull_request'
+        run: |
+          docker buildx build --check \
+            -f tools/xpr-chainbase-export/localnet/Dockerfile.leap-sidecar-amd64 \
+            tools/xpr-chainbase-export
+
+      # Same 40 GB guard as cutover-e2e: a Leap source build plus submodules
+      # needs the runner's free space, and the delete only runs when short.
+      - name: Free disk space if needed
+        if: github.event_name != 'pull_request'
+        run: bash .github/scripts/ensure-disk-space.sh 40
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      # Skip the hour-long rebuild when this exact plugin source is already
+      # published (the weekly leg after an on-change publish).
+      - name: Check whether the image already exists
+        id: exists
+        if: github.event_name != 'pull_request'
+        run: |
+          if docker manifest inspect "${{ steps.key.outputs.image }}" >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "already published: ${{ steps.key.outputs.image }}"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build the sidecar image
+        if: github.event_name != 'pull_request' && steps.exists.outputs.present != 'true'
+        run: |
+          docker build --platform linux/amd64 \
+            -t "${{ steps.key.outputs.image }}" \
+            -f tools/xpr-chainbase-export/localnet/Dockerfile.leap-sidecar-amd64 \
+            tools/xpr-chainbase-export
+
+      - name: Push the sidecar image
+        if: github.event_name != 'pull_request' && steps.exists.outputs.present != 'true'
+        run: docker push "${{ steps.key.outputs.image }}"

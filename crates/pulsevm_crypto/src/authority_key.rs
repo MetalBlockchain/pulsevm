@@ -158,6 +158,17 @@ impl AuthorityPublicKey {
         }
     }
 
+    /// The spelling nodeos 5 prints in its JSON API: K1 keys in the legacy
+    /// `EOS...` form, other curves unchanged. [`Self::to_string`] stays the
+    /// modern form because that is what is stored and hashed; this is only for
+    /// responses, where wallets and exchanges compare key strings verbatim.
+    pub fn to_legacy_string(&self) -> String {
+        match self {
+            Self::K1(point) => format!("EOS{}", encode_b58_checked(point, b"")),
+            _ => self.to_string(),
+        }
+    }
+
     pub fn from_string(s: &str) -> Result<Self, AuthorityKeyError> {
         if let Some(data) = s.strip_prefix("PUB_K1_") {
             let point = decode_b58_checked(data, 33, b"K1")
@@ -407,6 +418,19 @@ mod tests {
             AuthorityPublicKey::from_string(&key.to_string()).unwrap(),
             key
         );
+    }
+
+    #[test]
+    fn legacy_string_spells_k1_keys_as_eos_and_leaves_other_curves_alone() {
+        let legacy = "EOS5XPRJt1zUiLH98rtDLj9TnPi52DLQ7gTZbkRvBGJXLv6ak6Cdq";
+        let k1 = AuthorityPublicKey::from_string(legacy).unwrap();
+        assert_eq!(k1.to_legacy_string(), legacy);
+        assert!(k1.to_string().starts_with("PUB_K1_"));
+
+        // R1 and WebAuthn have no legacy spelling; nodeos prints them as-is.
+        let r1 = AuthorityPublicKey::R1([2u8; 33]);
+        assert!(r1.to_string().starts_with("PUB_R1_"));
+        assert_eq!(r1.to_legacy_string(), r1.to_string());
     }
 
     #[test]

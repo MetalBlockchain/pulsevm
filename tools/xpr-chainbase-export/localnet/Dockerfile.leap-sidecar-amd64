@@ -1,0 +1,59 @@
+# Leap 5.0.3 with the deferred-transaction sidecar plugin linked into nodeos.
+#
+# The plugin is a source plugin (tools/xpr-chainbase-export/
+# deferred-sidecar-plugin): it cannot be bolted onto the release binary, so
+# nodeos is rebuilt from the pinned Leap revision the installer demands.
+# The runtime image is the same sha256-pinned 5.0.3 deb as
+# Dockerfile.leap-amd64 (cleos/keosd and the library layout stay stock),
+# with only /usr/bin/nodeos replaced by the sidecar build. ENTRYPOINT stays
+# ["nodeos"], as docker/handover/nodeos-docker-handover assumes.
+#
+# Build context is tools/xpr-chainbase-export (the plugin source and the
+# installer live there):
+#   docker build -f localnet/Dockerfile.leap-sidecar-amd64 .
+
+FROM ubuntu:22.04 AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+# The exact revision install-deferred-sidecar-plugin.sh pins.
+ARG LEAP_REVISION=d133c6413ce8ce2e96096a0513ec25b4a8dbe837
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        automake build-essential ca-certificates cmake curl git libbz2-dev \
+        libcurl4-openssl-dev libgmp3-dev libncurses5-dev libssl-dev llvm-11-dev \
+        libusb-1.0-0-dev pkg-config python3 zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Leap at the pinned revision, with its submodules (eos-vm and friends).
+RUN git clone --no-checkout https://github.com/AntelopeIO/leap.git /src/leap \
+    && git -C /src/leap checkout "$LEAP_REVISION" \
+    && git -C /src/leap submodule update --init --recursive
+
+# Install the plugin exactly the way the exporter documents; the installer
+# itself refuses a non-pinned checkout or a pre-existing plugin directory.
+COPY deferred-sidecar-plugin /tmp/plugin/deferred-sidecar-plugin
+COPY install-deferred-sidecar-plugin.sh /tmp/plugin/install-deferred-sidecar-plugin.sh
+RUN bash /tmp/plugin/install-deferred-sidecar-plugin.sh --xpr-core /src/leap
+
+# Only nodeos is needed; the rest of the suite stays the stock deb build.
+RUN cmake -S /src/leap -B /src/leap/build -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_PREFIX_PATH=/usr/lib/llvm-11 \
+        -DENABLE_TESTS=OFF \
+    && cmake --build /src/leap/build --target nodeos -j"$(nproc)" \
+    && test -x /src/leap/build/programs/nodeos/nodeos
+
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Same pinned release artifact as Dockerfile.leap-amd64.
+ADD --checksum=sha256:c4d96ca67620abafcc1d4d53f9f11f97ad97948e3fe96f36132953cd4161a06e \
+    https://github.com/AntelopeIO/leap/releases/download/v5.0.3/leap_5.0.3_amd64.deb \
+    /tmp/leap.deb
+RUN dpkg-deb --extract /tmp/leap.deb / \
+    && rm -f /tmp/leap.deb
+
+COPY --from=builder /src/leap/build/programs/nodeos/nodeos /usr/bin/nodeos
+
+ENTRYPOINT ["nodeos"]

@@ -6,6 +6,16 @@ use pulsevm_error::ChainError;
 
 use crate::name::Name;
 
+fn preserve_resource_error(context: &str, error: ChainError) -> ChainError {
+    match error {
+        ChainError::RamUsageExceeded(_)
+        | ChainError::TxCpuUsageExceeded(_)
+        | ChainError::TxNetUsageExceeded(_)
+        | ChainError::BlockResourceExhausted(_) => error,
+        other => ChainError::DatabaseError(format!("{context}: {other}")),
+    }
+}
+
 pub struct ResourceLimitsManager;
 
 impl ResourceLimitsManager {
@@ -32,10 +42,10 @@ impl ResourceLimitsManager {
         time_slot: u32,
     ) -> Result<(), ChainError> {
         db.update_account_usage(account, time_slot).map_err(|e| {
-            ChainError::DatabaseError(format!(
-                "failed to update account usage for account {}: {}",
-                account, e
-            ))
+            preserve_resource_error(
+                &format!("failed to update account usage for account {}", account),
+                e,
+            )
         })?;
         Ok(())
     }
@@ -50,10 +60,10 @@ impl ResourceLimitsManager {
     ) -> Result<(), ChainError> {
         db.add_transaction_usage(account, cpu_usage, net_usage, time_slot, validate)
             .map_err(|e| {
-                ChainError::DatabaseError(format!(
-                    "failed to add transaction usage for account {}: {}",
-                    account, e
-                ))
+                preserve_resource_error(
+                    &format!("failed to add transaction usage for account {}", account),
+                    e,
+                )
             })?;
         Ok(())
     }
@@ -65,10 +75,10 @@ impl ResourceLimitsManager {
     ) -> Result<(), ChainError> {
         db.add_pending_ram_usage(account.as_u64(), ram_delta)
             .map_err(|e| {
-                ChainError::DatabaseError(format!(
-                    "failed to add pending ram usage for account {}: {}",
-                    account, e
-                ))
+                preserve_resource_error(
+                    &format!("failed to add pending ram usage for account {}", account),
+                    e,
+                )
             })?;
         Ok(())
     }
@@ -79,10 +89,10 @@ impl ResourceLimitsManager {
     ) -> Result<(), ChainError> {
         db.verify_account_ram_usage(account_name.as_u64())
             .map_err(|e| {
-                ChainError::DatabaseError(format!(
-                    "failed to verify ram usage for account {}: {}",
-                    account_name, e
-                ))
+                preserve_resource_error(
+                    &format!("failed to verify ram usage for account {}", account_name),
+                    e,
+                )
             })?;
         Ok(())
     }

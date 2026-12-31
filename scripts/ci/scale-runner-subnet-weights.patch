@@ -1,0 +1,105 @@
+diff --git a/local/blockchain.go b/local/blockchain.go
+index 4758054..d532bec 100644
+--- a/local/blockchain.go
++++ b/local/blockchain.go
+@@ -1550,6 +1550,10 @@ func (ln *localNetwork) issueSubnetValidatorTxs(
+ 			if isValidator := subnetValidators.Contains(nodeID); isValidator {
+ 				continue
+ 			}
++			weight, err := subnetValidatorWeight(nodeName)
++			if err != nil {
++				return err
++			}
+ 			cctx, cancel := createDefaultCtx(ctx)
+ 			tx, err := w.pWallet.IssueAddSubnetValidatorTx(
+ 				&txs.SubnetValidator{
+@@ -1558,7 +1562,7 @@ func (ln *localNetwork) issueSubnetValidatorTxs(
+ 						// reasonable delay in most/slow test environments
+ 						Start: uint64(time.Now().Add(validationStartOffset).Unix()),
+ 						End:   uint64(primaryValidatorsEndtime[nodeID].Unix()),
+-						Wght:  subnetValidatorsWeight,
++						Wght:  weight,
+ 					},
+ 					Subnet: subnetID,
+ 				},
+@@ -1574,6 +1578,7 @@ func (ln *localNetwork) issueSubnetValidatorTxs(
+ 				zap.String("node-ID", nodeID.String()),
+ 				zap.String("subnet-ID", subnetID.String()),
+ 				zap.String("tx-ID", tx.ID().String()),
++				zap.Uint64("weight", weight),
+ 			)
+ 		}
+ 	}
+diff --git a/local/subnet_weights.go b/local/subnet_weights.go
+new file mode 100644
+index 0000000..44946ab
+--- /dev/null
++++ b/local/subnet_weights.go
+@@ -0,0 +1,36 @@
++package local
++
++import (
++	"fmt"
++	"os"
++	"strconv"
++	"strings"
++)
++
++// subnetWeightsEnv names an environment variable that overrides the weight a
++// node gets as a subnet validator, as "node21=6667,node3=2000". Unlisted nodes
++// keep subnetValidatorsWeight. It exists so a test can boot a committee whose
++// stake is not split equally; an unset variable changes nothing.
++const subnetWeightsEnv = "METAL_NETWORK_RUNNER_SUBNET_WEIGHTS"
++
++func subnetValidatorWeight(nodeName string) (uint64, error) {
++	spec := strings.TrimSpace(os.Getenv(subnetWeightsEnv))
++	if spec == "" {
++		return subnetValidatorsWeight, nil
++	}
++	for _, entry := range strings.Split(spec, ",") {
++		name, value, ok := strings.Cut(strings.TrimSpace(entry), "=")
++		if !ok {
++			return 0, fmt.Errorf("%s: entry %q is not name=weight", subnetWeightsEnv, entry)
++		}
++		if strings.TrimSpace(name) != nodeName {
++			continue
++		}
++		weight, err := strconv.ParseUint(strings.TrimSpace(value), 10, 64)
++		if err != nil || weight == 0 {
++			return 0, fmt.Errorf("%s: weight %q for %s is not a positive integer", subnetWeightsEnv, value, nodeName)
++		}
++		return weight, nil
++	}
++	return subnetValidatorsWeight, nil
++}
+diff --git a/local/subnet_weights_test.go b/local/subnet_weights_test.go
+new file mode 100644
+index 0000000..fa5689c
+--- /dev/null
++++ b/local/subnet_weights_test.go
+@@ -0,0 +1,25 @@
++package local
++
++import "testing"
++
++func TestSubnetValidatorWeight(t *testing.T) {
++	t.Setenv(subnetWeightsEnv, "")
++	if w, err := subnetValidatorWeight("node1"); err != nil || w != subnetValidatorsWeight {
++		t.Fatalf("unset: got %d, %v", w, err)
++	}
++	t.Setenv(subnetWeightsEnv, "node21=6667, node3=2000")
++	if w, err := subnetValidatorWeight("node21"); err != nil || w != 6667 {
++		t.Fatalf("node21: got %d, %v", w, err)
++	}
++	if w, err := subnetValidatorWeight("node2"); err != nil || w != subnetValidatorsWeight {
++		t.Fatalf("unlisted: got %d, %v", w, err)
++	}
++	t.Setenv(subnetWeightsEnv, "node21=0")
++	if _, err := subnetValidatorWeight("node21"); err == nil {
++		t.Fatal("zero weight must be refused")
++	}
++	t.Setenv(subnetWeightsEnv, "node21")
++	if _, err := subnetValidatorWeight("node1"); err == nil {
++		t.Fatal("malformed entry must be refused")
++	}
++}

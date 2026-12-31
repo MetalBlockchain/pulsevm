@@ -54,22 +54,22 @@ mod net_tests {
     fn assert_net_usage_too_high(result: Result<TransactionTrace, ChainError>) {
         match result {
             Ok(_) => panic!("expected net usage error, got success"),
-            Err(ChainError::TransactionError(msg)) => assert!(
+            Err(ChainError::TxNetUsageExceeded(msg)) => assert!(
                 msg.contains("transaction net usage is too high"),
-                "unexpected error message: {msg}"
+                "unexpected error message"
             ),
-            Err(other) => panic!("expected net usage error, got: {other:?}"),
+            Err(other) => panic!("expected net usage error"),
         }
     }
 
     fn assert_block_net_exceeded(result: Result<TransactionTrace, ChainError>) {
         match result {
             Ok(_) => panic!("expected block net limit error, got success"),
-            Err(ChainError::TransactionError(msg)) => assert!(
+            Err(ChainError::BlockResourceExhausted(msg)) => assert!(
                 msg.contains("not enough space left in block"),
-                "unexpected error message: {msg}"
+                "unexpected error message"
             ),
-            Err(other) => panic!("expected block net limit error, got: {other:?}"),
+            Err(other) => panic!("expected block net limit error"),
         }
     }
 
@@ -195,13 +195,13 @@ mod net_tests {
         assert!(!greylisted);
         assert!(
             limit >= 0 && limit < usage,
-            "alice's allowance ({limit}) must be below the tx usage ({usage})"
+            "alice's allowance must be below the tx usage"
         );
         // Within leeway (500 in the test genesis) of the allowance, so the
         // eager check passes and rejection comes from finalize.
         assert!(
             usage <= limit + 500,
-            "usage ({usage}) must be within leeway of the allowance ({limit})"
+            "usage must be within leeway of the allowance"
         );
 
         assert_net_usage_too_high(push_reqauth_with_net_words(&mut chain, alice, 0));

@@ -491,7 +491,11 @@ fn decode_builtin(name: &str, data: &mut &[u8]) -> Result<Value, AbiError> {
         }
         "public_key" => Value::String(decode_public_key(data)?),
         "signature" => Value::String(decode_signature(data)?),
-        "float128" => return Err(AbiError::UnsupportedBuiltin(name.to_string())),
+        // nodeos does not print a float128 as a number: fc's to_variant writes
+        // "0x" and the 16 bytes as they sit in memory (little-endian), so a
+        // client gets the exact bit pattern back and no precision is lost to a
+        // JSON double.
+        "float128" => Value::String(format!("0x{}", hex::encode(take(data, 16)?))),
         _ => return Err(AbiError::UnknownType(name.to_string())),
     };
     Ok(v)
@@ -653,6 +657,21 @@ mod crypto_tests {
         0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45, 0xd8,
         0x98, 0xc2, 0x96,
     ];
+
+    #[test]
+    fn float128_decodes_as_little_endian_hex_like_nodeos() {
+        // 1.0 as an IEEE binary128, followed by a byte that must be left unread.
+        let mut bytes = (0x3fff_u128 << 112).to_le_bytes().to_vec();
+        bytes.push(0xaa);
+        let mut input = bytes.as_slice();
+        assert_eq!(
+            super::decode_builtin("float128", &mut input).unwrap(),
+            "0x0000000000000000000000000000ff3f"
+        );
+        assert_eq!(input, &[0xaa]);
+        // Fewer than 16 bytes is a short read, not a value.
+        assert!(super::decode_builtin("float128", &mut &[0u8; 15][..]).is_err());
+    }
 
     #[test]
     fn abi_decodes_r1_and_webauthn_public_keys() {

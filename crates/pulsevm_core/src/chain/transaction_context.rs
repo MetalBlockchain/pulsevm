@@ -70,7 +70,7 @@ use pulsevm_serialization::{
 // billing from every action authorizer to only the first authorizer. XPR has
 // this feature active; keeping the gate matters for replaying earlier history
 // and for chains that have not activated it yet.
-const ONLY_BILL_FIRST_AUTHORIZER_FEATURE_DIGEST: [u8; 32] = [
+pub(crate) const ONLY_BILL_FIRST_AUTHORIZER_FEATURE_DIGEST: [u8; 32] = [
     0x8b, 0xa5, 0x2f, 0xe7, 0xa3, 0x95, 0x6c, 0x5c, 0xd3, 0xa6, 0x56, 0xa3, 0x17, 0x4b, 0x93, 0x1d,
     0x3b, 0xb2, 0xab, 0xb4, 0x55, 0x78, 0xbe, 0xfc, 0x59, 0xf2, 0x83, 0xec, 0xd8, 0x16, 0xa4, 0x05,
 ];
@@ -127,10 +127,10 @@ pub(super) fn try_execute_xpr_mechanics_from_block(
     let pending_time: TimePoint = (*pending).into();
     let max_lifetime = db.chain_config()?.max_transaction_lifetime;
     if expiration < pending_time {
-        return Err(ChainError::TransactionError("transaction expired".into()));
+        return Err(ChainError::ExpiredTransaction("transaction expired".into()));
     }
     if expiration > pending_time + seconds(i64::from(max_lifetime)) {
-        return Err(ChainError::TransactionError(
+        return Err(ChainError::TxExpTooFar(
             "transaction has too long lifetime".into(),
         ));
     }
@@ -165,7 +165,7 @@ pub(super) fn try_execute_xpr_mechanics_from_block(
         &transaction_id.0.0,
         transaction.header.expiration().sec_since_epoch(),
     )
-    .map_err(|error| ChainError::DatabaseError(format!("duplicate tx: {error}")))?;
+    .map_err(|error| ChainError::DuplicateTransaction(format!("duplicate tx: {error}")))?;
 
     let action_digests = VecDeque::from([
         direct_action_receipt_digest(
@@ -242,10 +242,10 @@ pub(super) fn try_execute_xpr_bot_from_block(
     let pending_time: TimePoint = (*pending).into();
     let max_lifetime = db.chain_config()?.max_transaction_lifetime;
     if expiration < pending_time {
-        return Err(ChainError::TransactionError("transaction expired".into()));
+        return Err(ChainError::ExpiredTransaction("transaction expired".into()));
     }
     if expiration > pending_time + seconds(i64::from(max_lifetime)) {
-        return Err(ChainError::TransactionError(
+        return Err(ChainError::TxExpTooFar(
             "transaction has too long lifetime".into(),
         ));
     }
@@ -376,7 +376,7 @@ pub(super) fn try_execute_xpr_bot_from_block(
         &transaction_id.0.0,
         transaction.header.expiration().sec_since_epoch(),
     )
-    .map_err(|error| ChainError::DatabaseError(format!("duplicate tx: {error}")))?;
+    .map_err(|error| ChainError::DuplicateTransaction(format!("duplicate tx: {error}")))?;
 
     let mut ram_accounts = Vec::with_capacity(result.ram_deltas.len());
     for (account, delta) in &result.ram_deltas {
@@ -513,6 +513,28 @@ pub(crate) struct TransactionFailureBill {
     pub(crate) account: Name,
     pub(crate) cpu_usage: u64,
     pub(crate) net_usage: u64,
+}
+
+/// The CPU budget, in metering points, that a transaction header's
+/// `max_cpu_usage_ms` byte asks for.
+///
+/// Under [`ProtocolFeature::CpuUnitsInPoints`] the byte is milliseconds of
+/// reference compute, `ms * 1000 * POINTS_PER_US` points, as it is milliseconds
+/// (times 1000 for microseconds) on Leap. Before that version it was used as a
+/// raw point count, which caps such a transaction at 255 points and makes it
+/// impossible to pay the minimum bill; that behaviour is kept for blocks before
+/// the activation height because they already ran under it.
+///
+/// A larger request than the chain's own limit is ignored by the caller, as on
+/// Leap: the header can only lower the limit, never raise it.
+fn header_cpu_limit_points(
+    protocol: ProtocolExecutionContext,
+    max_cpu_usage_ms: u8,
+) -> Result<i64, ChainError> {
+    if protocol.feature_enabled(ProtocolFeature::CpuUnitsInPoints) {
+        return Ok(i64::from(max_cpu_usage_ms) * 1_000 * crate::config::POINTS_PER_US as i64);
+    }
+    Ok(i64::from(max_cpu_usage_ms))
 }
 
 struct TransactionContextInner {
@@ -727,9 +749,13 @@ impl TransactionContext {
         }
 
         // Possibly lower cpu_limit to optional limit set in the transaction header
-        if trx.header.max_cpu_usage() > 0 && trx.header.max_cpu_usage() as i64 <= inner.cpu_limit {
-            inner.cpu_limit = trx.header.max_cpu_usage() as i64;
-            inner.cpu_limit_due_to_block = false;
+        if trx.header.max_cpu_usage() > 0 {
+            let requested =
+                header_cpu_limit_points(self.protocol_context, trx.header.max_cpu_usage())?;
+            if requested <= inner.cpu_limit {
+                inner.cpu_limit = requested;
+                inner.cpu_limit_due_to_block = false;
+            }
         }
 
         // Record accounts to be billed for network and CPU usage
@@ -1238,7 +1264,7 @@ impl TransactionContext {
             receiver.clone(),
             action_ordinal,
             recurse_depth,
-            self.get_cpu_limit()?,
+            self.remaining_cpu_limit()?,
             context_free,
         )?;
 
@@ -1655,15 +1681,35 @@ impl TransactionContext {
         Ok(())
     }
 
-    /// Instruction-meter budget for the current action. Accepted-block replay
-    /// uses the producer's recorded bill and, like nodeos validation, does not
-    /// stop execution at this node's objective account/block CPU allowance.
+    /// Whether the effective CPU ceiling came from the block's remaining
+    /// budget rather than the transaction or account allowance. The WASM
+    /// metering guard raises `BlockResourceExhausted` only in that case.
+    pub(crate) fn cpu_limit_is_due_to_block(&self) -> Result<bool, ChainError> {
+        Ok(self.inner.read()?.cpu_limit_due_to_block)
+    }
+
+    /// Instruction-meter budget for the transaction as a whole. Accepted-block
+    /// replay uses the producer's recorded bill and, like nodeos validation,
+    /// does not stop execution at this node's objective account/block CPU
+    /// allowance.
     pub fn get_cpu_limit(&self) -> Result<i64, ChainError> {
         let inner = self.inner.read()?;
         Ok(Self::execution_cpu_limit(
             inner.explicit_billed_cpu_time,
             inner.cpu_limit,
         ))
+    }
+
+    /// Remaining instruction-meter budget after deducting CPU already spent by
+    /// prior actions and notifications in this transaction.
+    pub fn remaining_cpu_limit(&self) -> Result<i64, ChainError> {
+        let inner = self.inner.read()?;
+        let limit = Self::execution_cpu_limit(inner.explicit_billed_cpu_time, inner.cpu_limit);
+        if limit < 0 {
+            return Ok(-1);
+        }
+        let used = i64::from(inner.trace.receipt.cpu_usage_us);
+        Ok(limit.saturating_sub(used).max(0))
     }
 
     /// Override the objective CPU budget after initialization. Advisory
@@ -1695,7 +1741,7 @@ impl TransactionContext {
     pub fn record_transaction(&mut self, id: &Id, expiration: u32) -> Result<(), ChainError> {
         self.db
             .record_transaction(&id.0.0, expiration)
-            .map_err(|e| ChainError::DatabaseError(format!("duplicate tx: {}", e)))
+            .map_err(|e| ChainError::DuplicateTransaction(format!("duplicate tx: {}", e)))
     }
 
     pub fn add_executed_action_receipt_digest(&mut self, digest: Digest) -> Result<(), ChainError> {
@@ -1715,13 +1761,13 @@ impl TransactionContext {
         let max_transaction_lifetime = self.db.chain_config()?.max_transaction_lifetime;
 
         if expiration < pending_block_timestamp {
-            return Err(ChainError::TransactionError(
+            return Err(ChainError::ExpiredTransaction(
                 "transaction expired".to_string(),
             ));
         }
 
         if expiration > pending_block_timestamp + seconds(max_transaction_lifetime as i64) {
-            return Err(ChainError::TransactionError(
+            return Err(ChainError::TxExpTooFar(
                 "transaction has too long lifetime".to_string(),
             ));
         }
@@ -1867,17 +1913,21 @@ impl TransactionContext {
         // https://github.com/rust-lang/rust/issues/151619
         if inner.trace.net_usage > inner.eager_net_limit {
             if inner.net_limit_due_to_block {
-                return Err(ChainError::TransactionError(format!(
+                // Same distinction as the CPU block guard below: the block's
+                // NET budget is spent, the transaction itself is valid for the
+                // next block (Paul, 2026-12-14: 216 of 300 large-memo
+                // transfers were dropped here with `execution_failed`).
+                return Err(ChainError::BlockResourceExhausted(format!(
                     "not enough space left in block: {} > {}",
                     inner.trace.net_usage, inner.eager_net_limit
                 )));
             } else if inner.net_limit_due_to_greylist {
-                return Err(ChainError::TransactionError(format!(
+                return Err(ChainError::TxNetUsageExceeded(format!(
                     "greylisted transaction net usage is too high: {} > {}",
                     inner.trace.net_usage, inner.eager_net_limit
                 )));
             } else {
-                return Err(ChainError::TransactionError(format!(
+                return Err(ChainError::TxNetUsageExceeded(format!(
                     "transaction net usage is too high: {} > {}",
                     inner.trace.net_usage, inner.eager_net_limit
                 )));
@@ -1928,17 +1978,22 @@ impl TransactionContext {
         }
         if inner.trace.receipt.cpu_usage_us > inner.cpu_limit as u32 {
             if inner.cpu_limit_due_to_block {
-                return Err(ChainError::TransactionError(format!(
+                // The block is out of budget, not the transaction: keep the
+                // message byte-identical (clients and Leap match on it) but
+                // type it so the builder defers the transaction to the next
+                // block instead of failing and dropping it (Paul,
+                // 2026-12-13).
+                return Err(ChainError::BlockResourceExhausted(format!(
                     "not enough CPU left in block: {} > {}",
                     inner.trace.receipt.cpu_usage_us, inner.cpu_limit
                 )));
             } else if inner.cpu_limit_due_to_greylist {
-                return Err(ChainError::TransactionError(format!(
+                return Err(ChainError::TxCpuUsageExceeded(format!(
                     "greylisted transaction CPU usage is too high: {} > {}",
                     inner.trace.receipt.cpu_usage_us, inner.cpu_limit
                 )));
             } else {
-                return Err(ChainError::TransactionError(format!(
+                return Err(ChainError::TxCpuUsageExceeded(format!(
                     "transaction CPU usage is too high: {} > {}",
                     inner.trace.receipt.cpu_usage_us, inner.cpu_limit
                 )));
@@ -2124,5 +2179,54 @@ mod xpr_mechanics_tests {
         let mut stateful_payload = transaction;
         stateful_payload.actions[0].data = vec![1].into();
         assert!(!is_xpr_mechanics_benchmark_transaction(&stateful_payload));
+    }
+}
+
+#[cfg(test)]
+mod header_cpu_limit_tests {
+    use super::*;
+    use crate::chain::protocol_features::ProtocolUpgradeSchedule;
+
+    fn context_at(height: u32, schedule: &[u8]) -> ProtocolExecutionContext {
+        ProtocolUpgradeSchedule::from_upgrade_bytes(schedule)
+            .unwrap()
+            .execution_context(height)
+            .unwrap()
+    }
+
+    #[test]
+    fn before_the_activation_the_header_byte_is_still_a_raw_point_count() {
+        // Genesis rules: what every block before an activation already ran.
+        let genesis = context_at(1, b"");
+        assert_eq!(header_cpu_limit_points(genesis, 5).unwrap(), 5);
+        assert_eq!(header_cpu_limit_points(genesis, 255).unwrap(), 255);
+    }
+
+    #[test]
+    fn from_the_activation_the_header_byte_is_milliseconds_of_reference_compute() {
+        let schedule = br#"{"protocol_upgrades":[{"protocol_version":3,"activation_height":100}]}"#;
+        let per_ms = 1_000 * crate::config::POINTS_PER_US as i64;
+
+        // The last block under the old rule and the first under the new one.
+        assert_eq!(
+            header_cpu_limit_points(context_at(99, schedule), 5).unwrap(),
+            5
+        );
+        assert_eq!(
+            header_cpu_limit_points(context_at(100, schedule), 5).unwrap(),
+            5 * per_ms
+        );
+
+        // The smallest request buys far more than the minimum bill, which is
+        // the point: the old rule could never pay it.
+        let one_ms = header_cpu_limit_points(context_at(100, schedule), 1).unwrap();
+        assert!(
+            one_ms >= 100_000,
+            "1 ms of reference compute is {one_ms} points"
+        );
+        // The largest byte still fits an i64 with room to spare.
+        let max = header_cpu_limit_points(context_at(100, schedule), 255).unwrap();
+        assert_eq!(max, 255 * per_ms);
+        assert!(max > 0);
     }
 }

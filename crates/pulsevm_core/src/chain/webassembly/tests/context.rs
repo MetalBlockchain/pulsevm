@@ -54,20 +54,39 @@ fn system_intrinsics_enforce_features_memory_and_assertion_shapes() {
     assert_eq!(get_block_num(h.env()).unwrap(), 1);
 
     eosio_assert(h.env(), 1, ptr(u32::MAX)).unwrap();
-    assert_error(eosio_assert(h.env(), 0, ptr(0)), "no message");
+    let assert_is_eosio_assert_message = |err: wasmer::RuntimeError| {
+        let chain_err = err
+            .downcast_ref::<pulsevm_error::ChainError>()
+            .expect("assertion failure must carry ChainError::EosioAssertMessage");
+        assert!(
+            matches!(chain_err, pulsevm_error::ChainError::EosioAssertMessage(_)),
+            "expected EosioAssertMessage, got {chain_err:?}"
+        );
+    };
+    let err = eosio_assert(h.env(), 0, ptr(0)).unwrap_err();
+    assert!(err.to_string().contains("no message"), "{err}");
+    assert_is_eosio_assert_message(err);
     h.write(OUT, b"boom\0ignored");
     assert_error(eosio_assert(h.env(), 0, ptr(OUT)), "boom");
     assert_error(eosio_assert(h.env(), 0, ptr(END)), "eosio assert failed");
 
     pulse_assert(h.env(), 1, ptr(u32::MAX), u32::MAX).unwrap();
-    assert_error(pulse_assert(h.env(), 0, ptr(OUT), 0), "no message");
+    let err = pulse_assert(h.env(), 0, ptr(OUT), 0).unwrap_err();
+    assert!(err.to_string().contains("no message"), "{err}");
+    assert_is_eosio_assert_message(err);
     h.write(OUT, b"explicit");
-    assert_error(pulse_assert(h.env(), 0, ptr(OUT), 8), "explicit");
+    let err = pulse_assert(h.env(), 0, ptr(OUT), 8).unwrap_err();
+    assert!(err.to_string().contains("explicit"), "{err}");
+    assert_is_eosio_assert_message(err);
     h.write(OUT, &[0xff]);
-    assert_error(pulse_assert(h.env(), 0, ptr(OUT), 1), "pulse assert failed");
+    let err = pulse_assert(h.env(), 0, ptr(OUT), 1).unwrap_err();
+    assert!(err.to_string().contains("pulse assert failed"), "{err}");
+    assert_is_eosio_assert_message(err);
 
     h.write(OUT, b"bounded");
-    assert_error(pulse_assert_message(h.env(), 0, ptr(OUT), 7), "bounded");
+    let err = pulse_assert_message(h.env(), 0, ptr(OUT), 7).unwrap_err();
+    assert!(err.to_string().contains("bounded"), "{err}");
+    assert_is_eosio_assert_message(err);
     assert!(pulse_assert_message(h.env(), 0, ptr(END - 1), 2).is_err());
     pulse_assert_message(h.env(), 1, ptr(u32::MAX), u32::MAX).unwrap();
     pulse_assert_code(h.env(), 1, u64::MAX).unwrap();
@@ -388,14 +407,17 @@ fn assertions_handle_success_messages_codes_and_exit() {
     h.write(OUT, &[0xff]);
     assert_eq!(
         pulse_assert(h.env(), 0, ptr(OUT), 1).unwrap_err().message(),
-        "pulse assert failed"
+        "apply error: pulse assert failed"
     );
     h.write(OUT, &vec![b'a'; 1025]);
     assert_eq!(
         pulse_assert_message(h.env(), 0, ptr(OUT), 1025)
             .unwrap_err()
             .message(),
-        format!("assertion failure with message: {}", "a".repeat(1024))
+        format!(
+            "apply error: assertion failure with message: {}",
+            "a".repeat(1024)
+        )
     );
     assert!(pulse_assert_message(h.env(), 0, ptr(END - 1024), 1025).is_err());
     assert_error(

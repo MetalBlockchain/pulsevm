@@ -923,6 +923,12 @@ impl MeteringGlobals {
     fn set_remaining(&self, store: &mut impl AsStoreMut, points: u64) -> Result<(), RuntimeError> {
         self.remaining.set(store, Value::I64(points as i64))
     }
+
+    #[inline]
+    fn set_exhausted(&self, store: &mut impl AsStoreMut) -> Result<(), RuntimeError> {
+        self.remaining.set(store, Value::I64(0))?;
+        self.exhausted.set(store, Value::I32(1))
+    }
 }
 
 fn charge_metering_globals(
@@ -941,7 +947,11 @@ fn charge_metering_globals(
         metering.set_remaining(store, remaining - amount)?;
         Ok(())
     } else {
-        metering.set_remaining(store, 0)?;
+        // Set both `remaining = 0` and `exhausted = 1` so `run()` observes
+        // `MeteringPoints::Exhausted` and classifies host-intrinsic exhaustion
+        // identically to bytecode metering exhaustion (`TxCpuUsageExceeded` or
+        // `BlockResourceExhausted`) rather than `ApplyError`.
+        metering.set_exhausted(store)?;
         Err(RuntimeError::new(
             "cpu usage limit exceeded while charging a host intrinsic",
         ))
@@ -1354,15 +1364,12 @@ impl WasmRuntime {
             ),
             precompiling: HashSet::new(),
         }));
-        let artifact_cache_dir = std::env::var_os("PULSEVM_WASM_ARTIFACT_CACHE_DIR")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .map(|root| {
-                root.join(format!(
-                    "{WASM_ARTIFACT_CACHE_NAMESPACE}-{}",
-                    std::env::consts::ARCH
-                ))
-            });
+        let artifact_cache_dir = Self::env_artifact_cache_root().map(|root| {
+            root.join(format!(
+                "{WASM_ARTIFACT_CACHE_NAMESPACE}-{}",
+                std::env::consts::ARCH
+            ))
+        });
         if let Some(directory) = &artifact_cache_dir {
             create_private_dir_all(directory).map_err(|error| {
                 ChainError::WasmRuntimeError(format!(
@@ -1392,6 +1399,89 @@ impl WasmRuntime {
             precompile_tx,
             artifact_cache_dir,
         })
+    }
+
+    fn env_artifact_cache_root() -> Option<PathBuf> {
+        std::env::var_os("PULSEVM_WASM_ARTIFACT_CACHE_DIR")
+            .filter(|value| !value.is_empty())
+            .filter(|value| {
+                let s = value.to_string_lossy();
+                !matches!(s.to_ascii_lowercase().as_str(), "none" | "off" | "disabled")
+            })
+            .map(PathBuf::from)
+    }
+
+    fn env_artifact_cache_explicitly_disabled() -> bool {
+        std::env::var_os("PULSEVM_WASM_ARTIFACT_CACHE_DIR").is_some_and(|value| {
+            let s = value.to_string_lossy();
+            matches!(s.to_ascii_lowercase().as_str(), "none" | "off" | "disabled")
+        })
+    }
+
+    /// Enable the default per-node WASM artifact cache under `<db_path>/wasm_artifacts`
+    /// when `PULSEVM_WASM_ARTIFACT_CACHE_DIR` is not explicitly configured or disabled.
+    ///
+    /// MetalGo launches subprocess plugins with a minimal environment, so relying on
+    /// `PULSEVM_WASM_ARTIFACT_CACHE_DIR` left production nodes cold-compiling contracts
+    /// after every restart (#128§3).
+    pub(crate) fn configure_default_artifact_cache(
+        &mut self,
+        db_path: &Path,
+    ) -> Result<(), ChainError> {
+        if self.artifact_cache_dir.is_some()
+            || Self::env_artifact_cache_explicitly_disabled()
+            || db_path.as_os_str().is_empty()
+        {
+            return Ok(());
+        }
+        let directory = db_path.join("wasm_artifacts").join(format!(
+            "{WASM_ARTIFACT_CACHE_NAMESPACE}-{}",
+            std::env::consts::ARCH
+        ));
+        create_private_dir_all(&directory).map_err(|error| {
+            ChainError::WasmRuntimeError(format!(
+                "cannot create default WASM artifact cache {}: {error}",
+                directory.display()
+            ))
+        })?;
+        verify_artifact_dir_private(&directory).map_err(|error| {
+            ChainError::WasmRuntimeError(format!(
+                "refusing to use default WASM artifact cache: {error}"
+            ))
+        })?;
+        self.artifact_cache_dir = Some(directory.clone());
+        let precompile_threads = std::env::var("PULSEVM_WASM_PRECOMPILE_THREADS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(32);
+        self.precompile_tx =
+            Self::start_precompile_workers(&self.inner, precompile_threads, Some(directory))?;
+        Ok(())
+    }
+
+    /// Synchronously compile or deserialize a deployed contract into the
+    /// in-memory module cache (and disk artifact cache when configured) so
+    /// the first block after startup/restart avoids cold-compile latency (#128§3).
+    pub(crate) fn prewarm_database_code(
+        &self,
+        database: &Database,
+        code_hash: &[u8; 32],
+        vm_type: u8,
+        vm_version: u8,
+    ) -> Result<(), ChainError> {
+        let id = Id::new(*code_hash);
+        if self.inner.read()?.code_cache.contains(&id) {
+            return Ok(());
+        }
+        let code_bytes = database.get_code_bytes_by_hash(code_hash, vm_type, vm_version)?;
+        let (candidate, _) =
+            Self::compile_module(&code_bytes, id, self.artifact_cache_dir.as_deref())?;
+        let mut inner = self.inner.write()?;
+        if !inner.code_cache.contains(&id) {
+            inner.code_cache.put(id, candidate);
+        }
+        Ok(())
     }
 
     fn start_precompile_workers(
@@ -2099,10 +2189,19 @@ impl WasmRuntime {
 
                 Ok(())
             }
-            MeteringPoints::Exhausted => Err(ChainError::ApplyError(format!(
-                "CPU limit of {} exhausted during apply",
-                cpu_limit
-            ))),
+            MeteringPoints::Exhausted => {
+                let message = format!("CPU limit of {} exhausted during apply", cpu_limit);
+                // A transaction clipped to the block's remaining CPU is valid
+                // for the next block, not a failed transaction (Paul,
+                // 2026-12-14). Keep the message byte-identical so clients and
+                // tests that match on it do not change; only the type tells
+                // the builder to keep it pooled.
+                if apply_context.cpu_limit_is_due_to_block()? {
+                    Err(ChainError::BlockResourceExhausted(message))
+                } else {
+                    Err(ChainError::TxCpuUsageExceeded(message))
+                }
+            }
         }
     }
 }
@@ -2322,6 +2421,41 @@ mod tests {
         assert_eq!(status, ModuleCacheStatus::Artifact);
         drop(restored);
         assert_eq!(directory.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn default_artifact_cache_uses_db_path_and_prewarms_from_disk() {
+        let wasm = wat::parse_str(
+            r#"
+            (module
+              (memory 1)
+              (func (export "apply") (param i64 i64 i64)))
+            "#,
+        )
+        .unwrap();
+        let digest = pulsevm_crypto::Digest::hash(&wasm);
+        let id = crate::chain::id::Id::new(digest.0);
+        let temp = tempfile::tempdir().unwrap();
+        let db_dir = temp.path().join("db");
+        fs::create_dir_all(&db_dir).unwrap();
+
+        let mut runtime = WasmRuntime::new().unwrap();
+        runtime.configure_default_artifact_cache(&db_dir).unwrap();
+        let cache_dir = runtime
+            .artifact_cache_dir
+            .as_ref()
+            .expect("default artifact cache must be enabled under db_path")
+            .clone();
+        assert!(cache_dir.starts_with(db_dir.join("wasm_artifacts")));
+
+        let (_, status) = WasmRuntime::compile_module(&wasm, id, Some(&cache_dir)).unwrap();
+        assert_eq!(status, ModuleCacheStatus::Compiled);
+        assert_eq!(cache_dir.read_dir().unwrap().count(), 1);
+
+        let mut restarted = WasmRuntime::new().unwrap();
+        restarted.configure_default_artifact_cache(&db_dir).unwrap();
+        let (_, status) = WasmRuntime::compile_module(&wasm, id, Some(&cache_dir)).unwrap();
+        assert_eq!(status, ModuleCacheStatus::Artifact);
     }
 
     #[test]
@@ -2606,6 +2740,14 @@ mod tests {
             MeteringPoints::Remaining(p) => assert_eq!(p, 0),
             MeteringPoints::Exhausted => {}
         }
+        assert_eq!(
+            super::MeteringGlobals::from_instance(&instance)
+                .unwrap()
+                .get(&mut store)
+                .unwrap(),
+            MeteringPoints::Exhausted,
+            "host-intrinsic exhaustion must set the exhausted global so run() classifies it as CPU exceeded"
+        );
     }
 
     // Operator prices are consensus values (they become billed CPU committed to the

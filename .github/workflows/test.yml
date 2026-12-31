@@ -1,22 +1,63 @@
 name: Unit tests
 
+# amd64 runs every test on every pull request and push. arm64 runs every test on
+# pushes to main and release tags, nightly, and on request (workflow_dispatch);
+# on a pull request it only compiles every target (`cargo test --workspace
+# --all-targets --no-run`), so a change that does not build on aarch64 still
+# fails the pull request. The trade-off: a test that compiles on both but only
+# FAILS on aarch64 (endianness is the same; atomics/memory ordering, float
+# formatting, page size or a platform cfg are the realistic causes) is caught
+# on main or by the nightly run, not before merge. The arm64 leg was the
+# slowest job in the run (22-23 min against amd64's 14-18).
+#
+# Docs-only changes do not run this workflow: nothing here reads docs/ or a
+# Markdown file (checked: no include_str!/include_bytes! of one, no test or
+# script under crates/ or scripts/test-migration-genesis.sh opens one).
+
 on:
   push:
     branches: [ main ]
     tags:
       - 'v*'
+    # Not applied to tag pushes (GitHub does not evaluate path filters for tags).
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
   pull_request:
     branches: [ main ]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+  schedule:
+    # Nightly, both architectures, every step. Clear of compat-and-timing
+    # (01:47), cutover-e2e (03:17) and api-conformance (04:41).
+    - cron: '11 2 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   test:
+    # Job names are unchanged (linux-amd64, linux-arm64) so required status
+    # checks keep matching; the arm64 job still runs and reports on every
+    # pull request, it only skips the test steps there.
     name: linux-${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     env:
       LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
+      # Workspace crates are never cached (see the cache step), so incremental
+      # artifacts would only be written and thrown away.
+      CARGO_INCREMENTAL: '0'
+      # File:line backtraces are kept; variable-level debug info is not. That
+      # info was most of the size of the old 7.4 GB arm64 target cache, which
+      # alone filled the repository's 10 GB cache budget and evicted every
+      # other workflow's cache. Identical in every workflow that shares the
+      # rust-cache "debug"/"release" keys: these variables are part of the key.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      # Every test step runs here, except on an arm64 pull request (see header).
+      FULL_RUN: ${{ matrix.arch == 'amd64' || github.event_name != 'pull_request' }}
 
     strategy:
       fail-fast: false
@@ -36,6 +77,10 @@ jobs:
 
       - name: Checkout source code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # The merge commit and its first parent (the base), so the nightly
+          # profile step can see what the pull request changes.
+          fetch-depth: 2
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -48,29 +93,91 @@ jobs:
         with:
           version: '27.1'
 
-      - name: Cache cargo registry
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      # Registry, git checkouts and the compiled DEPENDENCIES; never the
+      # workspace's own crates, test binaries or incremental state. Keyed on the
+      # rustc version and host (so amd64 and arm64 never mix), the CARGO_* and
+      # RUST* environment, and every Cargo.toml/Cargo.lock, with a fallback to
+      # the newest entry for the same toolchain when only the lockfile moved.
+      # Trade-off: the workspace crates are rebuilt every run. Restoring them as
+      # well is what made the old cache 7.4 GB; Cargo rebuilds them after a
+      # fresh checkout anyway (new mtimes), so the bytes bought nothing.
+      # Saved only on success and only when the key was not an exact hit.
+      - name: Cache cargo registry and dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ matrix.arch }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          shared-key: debug
 
-      - name: Run workspace tests
-        run: cargo test --workspace --locked
+      - name: Check shared migration genesis recipe
+        if: env.FULL_RUN == 'true'
+        run: bash scripts/test-migration-genesis.sh
 
+      # One compile of every target in test mode: lib, bins, integration tests,
+      # examples and benches. On an arm64 pull request this is the only check.
       - name: Compile every target
         run: cargo test --workspace --all-targets --locked --no-run
+
+      # Runs what `cargo test --workspace` and `cargo test --workspace
+      # --examples` ran (unit, bin, integration and example tests, same flags,
+      # same one-binary-at-a-time order Cargo always uses) from the artifacts
+      # the step above built, instead of compiling a second set. Examples are
+      # no longer also built as plain binaries: none of them has
+      # #[cfg(not(test))] code, so the test-mode build above compiles the same
+      # code, and the release workflows build the cutover tools as binaries.
+      # Examples are not run by `cargo test --workspace` alone. The cutover
+      # tools (the voter, the halt ceremony, the manifest verifier) are examples
+      # and hold their own tests; without --examples they were never run in CI,
+      # and a change to the verifier broke four of them unnoticed.
+      - name: Run workspace and example tests
+        if: env.FULL_RUN == 'true'
+        run: cargo test --workspace --locked --no-fail-fast --lib --bins --tests --examples
+
+      # Doc tests were part of `cargo test --workspace`; --doc cannot be mixed
+      # with the target flags above, so they run on their own.
+      - name: Run doc tests
+        if: env.FULL_RUN == 'true'
+        run: cargo test --workspace --locked --doc
+
+      - name: Test replay scanner model
+        if: env.FULL_RUN == 'true'
+        run: python3 -m unittest scripts/plw-replay-tool/test_plw_replay.py
 
       # Keep the cutover crates warning-free without conflating this migration
       # with the older pulsevm_core-wide Clippy backlog.
       - name: Clippy pure-Rust database stack
+        if: env.FULL_RUN == 'true'
         run: cargo clippy -p pulsevm_arena -p pulsevm_chaindb -p pulsevm_database --all-targets --all-features --locked -- -D warnings
+
+      # The `nightly` feature only changes which protocol version pulsevm_core
+      # is compiled for (PROTOCOL_VERSION in chain/protocol_features.rs), but
+      # that constant is read across the controller, apply context, wasm host
+      # functions and the database stack, so any Rust change below crates/ can
+      # change the result, as can the manifests and the files the tests
+      # include (genesis.json, reference_contracts/, the XPR genesis under
+      # tools/). On a pull request that touches none of those, the step is
+      # skipped; it always runs on main, tags, nightly and dispatch. The diff
+      # is the WHOLE pull request against its base, not the last push, so a
+      # cancelled run cannot let a change through unchecked. Any doubt (no
+      # merge parent) runs it.
+      - name: Decide whether the nightly profile can have changed
+        id: scope
+        if: env.FULL_RUN == 'true'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          run=true
+          if [[ "$EVENT_NAME" == pull_request ]] && changed="$(git diff --name-only HEAD^1 HEAD)"; then
+            if ! grep -qE '^(crates/|Cargo\.(toml|lock)$|genesis\.json$|reference_contracts/|tools/xpr-chainbase-export/|\.cargo/|rust-toolchain|\.github/workflows/test\.yml$)' <<<"$changed"; then
+              run=false
+            fi
+          fi
+          echo "nightly profile: run=$run (event $EVENT_NAME)"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
 
       # `nightly` is a Cargo feature for preview protocol implementations, not
       # the Rust nightly toolchain.
       - name: Check nightly protocol profile
+        if: env.FULL_RUN == 'true' && steps.scope.outputs.run == 'true'
         run: |
           cargo test -p pulsevm_core --locked --lib --features nightly
           cargo check -p pulsevm --locked --features nightly

@@ -169,7 +169,7 @@ On top of the objective op budget, each transaction therefore carries a **subjec
 This is deliberately *not* consensus:
 
 - It depends on how fast this particular machine is, so it must never decide whether a block is valid. It is **skipped whenever billing is explicit** (`explicit_billed_cpu_time`), and every path that *applies an existing block* bills explicitly: `execute_block` unconditionally passes the block-recorded cpu/net to `execute_transaction_billed`, so block verification, acceptance, pending-chain reorg replay and replay from the block log all take the exempt path, as does the implicit `onblock`. Only block production and speculative/RPC execution — where this node decides what to run rather than checking what someone else already ran — are subject to it. A slow validator applying a block another producer made never trips it. (Unlike EOSIO there is no separate "full validation" mode that re-derives billing; pulsevm always validates against the producer's recorded numbers, so there is no second, non-exempt validation path.)
-- A `DeadlineError` is subjective: block production drops the offending transaction and keeps going; it never fails the block. Contrast the op-metering exhaustion in §3.3, which is objective (`tx_cpu_usage_exceeded`-style) and consensus.
+- A `DeadlineError` is subjective: block production returns the offending transaction to the pool for a later block (its reported status remains `admitted` with an advisory `last_error`) and keeps going; it never fails the block. Contrast the op-metering exhaustion in §3.3, which is objective (`tx_cpu_usage_exceeded`-style) and consensus.
 - The corollary is worth stating plainly: a node applying someone else's block has **no wall-clock bound at all**. The native work this section exists to bound — handlers, host intrinsics, lazy compilation — is just as uncounted during validation as during production, so a block full of first-execution contracts imposes unbounded native work on every validator. That is the deliberate trade, because a subjective timer must not decide validity, but it means the protection here is against *this* node wasting its own time, not against a block that is expensive to apply.
 
 The check is cooperative, enforced at execution boundaries — the head of every `execute_action` (so it bounds action fan-out and deep inline recursion), after a native handler before control passes to the metered wasm, and once more right after a module is compiled (before the guest runs, so a slow compile is caught before more time is sunk into execution). It cannot interrupt a single call already in progress; a long *guest* run is still bounded by op metering, and interrupting a long native call or compilation mid-flight (an epoch/watchdog timer, EOSIO's `platform_timer` — note epoch bounds execution, not compilation) is a follow-up.
@@ -285,12 +285,26 @@ billable_size(row) = struct_overhead
 - **Verification is at commit.** RAM sufficiency is checked once at the end of the transaction against the accumulated pending delta, not incrementally per object. A transaction may transiently exceed its quota provided the net position at commit is within limits.
 - **Rollback releases nothing.** On transaction failure the entire state change is reverted, including RAM deltas. RAM is never "consumed" by a failed transaction — but CPU and NET are, which is what prevents free spam.
 
+That last point is only true for a transaction that reaches execution. A push
+refused by the speculative preflight is rolled back before it is billed, so it
+costs its sender nothing on chain: in the rehearsal, 15,116 overdraft pushes and
+29,765 pushes from an account with almost no CPU were all refused and billed 0
+(Paul, 2026-12-16). What bounds that traffic is the node's own work, not the
+payer's balance: the preflight runs under the controller's exclusive lock, so a
+flood of refused pushes delays block build, verify and accept on that node. The
+chain itself is unaffected — blocks held their rate and every normal transaction
+was included on time — but a node under such a flood answers `get_info` and
+normal pushes more slowly. There is no per-sender rate limit; see §5.3.
+
 CPU and NET from a failed input transaction are retained in a node-local
 subjective-billing ledger keyed by the transaction's first authorizer. The
 ledger uses the configured account CPU/NET windows and the same decay as
 the consensus resource accumulators. Its current values are deducted from later
-locally measured transaction budgets. It is deliberately not written to chain
-state: a failed transaction has no block receipt, so validators could not
+locally measured transaction budgets. Each transaction's failure is billed at
+most once: an admitted transaction that fails at block build is retried while
+pooled without charging its payer again, and a transaction deferred because the
+block budget was spent is not billed at all. It is deliberately not written to
+chain state: a failed transaction has no block receipt, so validators could not
 reproduce such a write. Block validation and trusted replay therefore neither
 consult nor update subjective billing.
 

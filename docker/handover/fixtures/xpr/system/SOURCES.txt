@@ -1,0 +1,39 @@
+XPRNetwork Proton system contracts
+==================================
+
+Source repository: https://github.com/XPRNetwork/proton.contracts
+Source commit: 4315f5bf60b5aef1bbe0e550d4fece873e52250c (2023-09-14)
+Source files: contracts/eosio.system, contracts/eosio.token, contracts/eosio.msig,
+contracts/eosio.proton (the pinned system contract refuses regproducer,
+voteproducer, delegatebw and buyram unless eosio.proton's permissions table
+grants them, so the fixture deploys it too)
+License: MIT; see LICENSE. The upstream IMPORTANT notice is included as IMPORTANT.md.
+
+Compiler: EOSIO.CDT 1.7.0 (the upstream proton.contracts README specifies 1.7.x)
+Compiler package: eosio.cdt_1.7.0-1-ubuntu-18.04_amd64.deb
+Compiler package SHA-256: f3784dacbc4e0b7ffd144edaa8bc10bb02c86e5b912c015bd505a0b55305db90
+Build host: linux/amd64, Ubuntu 18.04 container
+
+The WASM and ABI files were built from a clean `git archive` of the pinned
+source commit with EOSIO.CDT 1.7.0. Ricardian contracts were loaded from each
+contract's tracked `ricardian/` directory. The ABI files compare exactly to the
+outputs in the adjacent checkout at that commit; the eosio.system WASM here is
+from the clean commit, not that checkout's locally modified voting sources.
+
+Build command form (the reproducibility script supplies full paths and pins):
+
+    eosio-cpp --contract=<contract> --abigen \
+      --abigen_output=<contract>.abi -R<contract>/ricardian \
+      -I<contract>/include [system include paths] \
+      -o=<contract>.wasm <contract source files>
+
+Committed fixture artifact checksums:
+
+    fce9a7d051c7ce441b15bf40b505817942822b033b72d2bfc3ae684eb87381fd  eosio.system.wasm
+    0cdc6c40c93407c38ff89655e633c2af9c2fc1108f75eecb854b5e4b771540e5  eosio.system.abi
+    73bccbacfdd04d1a514cc5f5c70affc51b6963b313aed78735e74e123a373878  eosio.token.wasm
+    fe2ab96916a5031eae597075dcee2a488bed4ef0004aeb118836c8c06f6e77b6  eosio.token.abi
+    fd10528ac47d5600526e4afa7bcac5de2175ce67d888f68b0dc5173ae858caa2  eosio.msig.wasm
+    bb83420f993095931cf505c23b50b21c1328ade0312b0269d9d8724ced4b093a  eosio.msig.abi
+    09503ebc66d9ba7dd638e6c1319eb0e05f6574d083a6624d93021ced10609826  eosio.proton.wasm
+    270da9c29d878e9aa8aa28d2a203a9fc4ad5fc7d6fb5e239a9e1f9a25cfad28d  eosio.proton.abi

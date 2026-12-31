@@ -3726,6 +3726,7 @@ dependencies = [
  "jsonrpsee",
  "pulsevm_abi",
  "pulsevm_api_types",
+ "pulsevm_chaindb",
  "pulsevm_constants",
  "pulsevm_core",
  "pulsevm_crypto",
@@ -3780,6 +3781,7 @@ name = "pulsevm_arena"
 version = "0.1.0"
 dependencies = [
  "criterion 0.5.1",
+ "getrandom 0.3.4",
  "proptest",
  "pulsevm_arena_derive",
  "sha2 0.10.9",
@@ -3865,7 +3867,9 @@ dependencies = [
  "num-bigint",
  "p256",
  "proptest",
+ "pulsevm_abi",
  "pulsevm_billable_size",
+ "pulsevm_chain_types",
  "pulsevm_constants",
  "pulsevm_crypto",
  "pulsevm_database",
@@ -3939,6 +3943,7 @@ dependencies = [
  "pulsevm_proc_macros",
  "pulsevm_rpc",
  "pulsevm_serialization",
+ "pulsevm_snapshot",
  "pulsevm_softfloat",
  "secp256k1",
  "serde",

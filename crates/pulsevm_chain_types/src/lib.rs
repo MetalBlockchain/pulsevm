@@ -10,6 +10,7 @@ mod block_timestamp;
 mod config;
 mod elastic_limit_parameters;
 mod genesis;
+mod migration;
 mod time;
 mod time_point_sec;
 
@@ -33,6 +34,26 @@ pub use elastic_limit_parameters::{
     Ratio,
 };
 pub use genesis::GenesisState;
+pub use migration::{
+    ACTIVATION_CERTIFICATE_DOMAIN,
+    CEREMONY_VOTE_WINDOW_US,
+    HALT_CONFIRMATION_DOMAIN_V3,
+    HALT_DECLARATION_DOMAIN,
+    HALT_DECLARATION_DOMAIN_V2,
+    HALT_DOMAIN,
+    HALT_DOMAIN_V2,
+    HaltCommitment,
+    HaltConfirmation,
+    HaltContractCeremony,
+    HaltContractVote,
+    HaltDeclaration,
+    HaltDeclarationMember,
+    HaltRosterEntry,
+    HaltSignature,
+    HaltWeight,
+    MAX_ACTIVATION_CERT_BYTES,
+    MigrationActivationCertificate,
+};
 pub use time::{
     Microseconds,
     TimePoint,

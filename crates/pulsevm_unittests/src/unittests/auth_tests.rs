@@ -354,7 +354,9 @@ mod auth_tests {
                     vec![get_private_key(name!("bob").into(), "active")],
                 )
                 .err(),
-            Some(ChainError::ApplyError("missing authority of alice".into()))
+            Some(ChainError::MissingAuthError(
+                "missing authority of alice".into()
+            ))
         );
         Ok(())
     }
@@ -1065,7 +1067,7 @@ mod auth_tests {
             .expect_err("linking to a permission that does not exist must be rejected");
         assert!(
             err.to_string().contains("failed to retrieve permission"),
-            "expected a missing-permission error, got: {err}"
+            "expected a missing-permission error"
         );
         Ok(())
     }
@@ -1089,7 +1091,7 @@ mod auth_tests {
         assert!(
             err.to_string()
                 .contains("failed to retrieve code for account"),
-            "expected a missing-account error, got: {err}"
+            "expected a missing-account error"
         );
         Ok(())
     }
@@ -1160,7 +1162,7 @@ mod auth_tests {
             .expect_err("deleting a linked permission must be rejected");
         assert!(
             err.to_string().contains("cannot delete a linked authority"),
-            "expected a linked-authority error, got: {err}"
+            "expected a linked-authority error"
         );
         Ok(())
     }

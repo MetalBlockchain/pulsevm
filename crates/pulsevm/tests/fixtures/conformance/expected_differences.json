@@ -1,0 +1,2526 @@
+{
+ "about": "Known differences between Leap 5.0.3 and PulseVM's native /v1, per corpus request id. A request not listed here must be identical. scripts/ci/api-conformance.py fails when a request gets a worse class than recorded here and prints the ones that got better; tighten this file by committing the proposed baseline the CI job uploads. Entries marked provisional were seeded from a different chain than the CI rig and only warn until they are reseeded from a CI run.",
+ "seeded_from": {
+  "report": "native /v1 report, PulseVM 62c7d553 vs Leap 5.0.3 rehearsal chain, 2026-11-28 (279 of 296 unexpected)",
+  "note": "The a552c519 report (302 requests, 196 unexpected) was not available when this file was seeded. Reseed with: api-conformance.py seed --from-report <report-native.json>"
+ },
+ "requests": {
+  "abi_bin_to_json#001-not-served": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "path the MetalGo router does not route: plain-text 404 where Leap answers its JSON 404"
+  },
+  "abi_json_to_bin#001-not-served": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "path the MetalGo router does not route: plain-text 404 where Leap answers its JSON 404"
+  },
+  "compute_transaction#001-expired-unsigned": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 500,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "documented 501 (route was unregistered at 62c7, plain-text 404)"
+  },
+  "compute_transaction#002-err-empty-object": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "documented 501 (route was unregistered at 62c7, plain-text 404)"
+  },
+  "conform_nonexistent#001-not-served": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "path the MetalGo router does not route: plain-text 404 where Leap answers its JSON 404"
+  },
+  "get_abi#001-name": {
+   "class": "equal-after-normalization",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "reason": "equal after normalization (volatile fields compared by shape)",
+   "provisional": true
+  },
+  "get_abi#002-no-contract": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "account without a contract answers 500 abi_error where Leap answers 200 without an abi field",
+   "provisional": true
+  },
+  "get_abi#003-err-unknown-account": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "Leap answers a typed 400, PulseVM a 500 with error.code 0"
+  },
+  "get_abi#004-text-plain": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "Leap answers a typed 400, PulseVM a 500 with error.code 0",
+   "provisional": true
+  },
+  "get_account#001-name": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "bug",
+   "reason": "K1 keys printed as PUB_K1_ where Leap prints EOS (docs now say legacy spelling)",
+   "provisional": true
+  },
+  "get_account#002-name": {
+   "class": "equal-after-normalization",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "reason": "equal after normalization (volatile fields compared by shape)",
+   "provisional": true
+  },
+  "get_account#003-name": {
+   "class": "equal-after-normalization",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "reason": "equal after normalization (volatile fields compared by shape)",
+   "provisional": true
+  },
+  "get_account#004-text-plain": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "bug",
+   "reason": "K1 keys printed as PUB_K1_ where Leap prints EOS (docs now say legacy spelling)",
+   "provisional": true
+  },
+  "get_account#005-trailing-slash": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "path the MetalGo router does not route: plain-text 404 where Leap answers its JSON 404"
+  },
+  "get_account#006-expected-core-symbol": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "bug",
+   "reason": "K1 keys printed as PUB_K1_ where Leap prints EOS (docs now say legacy spelling)",
+   "provisional": true
+  },
+  "get_account#007-err-unknown-account": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "Leap answers a typed 400, PulseVM a 500 with error.code 0"
+  },
+  "get_account#008-err-invalid-name": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)"
+  },
+  "get_account#009-err-missing-field": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)"
+  },
+  "get_account#010-err-empty-body": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)"
+  },
+  "get_account#011-err-GET": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)"
+  },
+  "get_account#012-err-malformed-json": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)"
+  },
+  "get_account#013-err-json-array": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)"
+  },
+  "get_account#014-cors-preflight": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "harmless",
+   "reason": "CORS preflight: PulseVM allows the requested content-type header where this Leap config does not; browsers accept both",
+   "provisional": true
+  },
+  "get_accounts_by_authorizers#001-keys-PUB_K1": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "Leap 5.0.3 does not serve it either; at 62c7 PulseVM answered the router's plain-text 404 instead of nodeos's JSON 404"
+  },
+  "get_accounts_by_authorizers#002-keys-EOS": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "Leap 5.0.3 does not serve it either; at 62c7 PulseVM answered the router's plain-text 404 instead of nodeos's JSON 404"
+  },
+  "get_accounts_by_authorizers#003-accounts-name": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "Leap 5.0.3 does not serve it either; at 62c7 PulseVM answered the router's plain-text 404 instead of nodeos's JSON 404"
+  },
+  "get_accounts_by_authorizers#004-accounts-permission-level": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "Leap 5.0.3 does not serve it either; at 62c7 PulseVM answered the router's plain-text 404 instead of nodeos's JSON 404"
+  },
+  "get_accounts_by_authorizers#005-keys-and-accounts": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "Leap 5.0.3 does not serve it either; at 62c7 PulseVM answered the router's plain-text 404 instead of nodeos's JSON 404"
+  },
+  "get_accounts_by_authorizers#006-empty-object": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "Leap 5.0.3 does not serve it either; at 62c7 PulseVM answered the router's plain-text 404 instead of nodeos's JSON 404"
+  },
+  "get_accounts_by_authorizers#007-err-bad-key": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "Leap 5.0.3 does not serve it either; at 62c7 PulseVM answered the router's plain-text 404 instead of nodeos's JSON 404"
+  },
+  "get_accounts_by_authorizers#008-err-bad-account": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "Leap 5.0.3 does not serve it either; at 62c7 PulseVM answered the router's plain-text 404 instead of nodeos's JSON 404"
+  },
+  "get_actions#001-cors-preflight": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "harmless",
+   "reason": "CORS preflight: PulseVM allows the requested content-type header where this Leap config does not; browsers accept both",
+   "provisional": true
+  },
+  "get_actions#002-pos0-offset4": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "/v1/history is not registered with the MetalGo router (plain-text 404); Leap without a history plugin answers its JSON 404"
+  },
+  "get_actions#003-pos0-offset4-strings": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "/v1/history is not registered with the MetalGo router (plain-text 404); Leap without a history plugin answers its JSON 404"
+  },
+  "get_actions#004-pos0-offset4": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "/v1/history is not registered with the MetalGo router (plain-text 404); Leap without a history plugin answers its JSON 404"
+  },
+  "get_actions#005-pos0-offset4-strings": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "/v1/history is not registered with the MetalGo router (plain-text 404); Leap without a history plugin answers its JSON 404"
+  },
+  "get_actions#006-pos0-offset4": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "/v1/history is not registered with the MetalGo router (plain-text 404); Leap without a history plugin answers its JSON 404"
+  },
+  "get_actions#007-pos0-offset4-strings": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "/v1/history is not registered with the MetalGo router (plain-text 404); Leap without a history plugin answers its JSON 404"
+  },
+  "get_actions#008-latest-pos-1": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "/v1/history is not registered with the MetalGo router (plain-text 404); Leap without a history plugin answers its JSON 404"
+  },
+  "get_actions#009-no-pos": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "/v1/history is not registered with the MetalGo router (plain-text 404); Leap without a history plugin answers its JSON 404"
+  },
+  "get_actions#010-err-missing-account": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "/v1/history is not registered with the MetalGo router (plain-text 404); Leap without a history plugin answers its JSON 404"
+  },
+  "get_actions#011-unknown-account": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "/v1/history is not registered with the MetalGo router (plain-text 404); Leap without a history plugin answers its JSON 404"
+  },
+  "get_actions#012-text-plain": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "/v1/history is not registered with the MetalGo router (plain-text 404); Leap without a history plugin answers its JSON 404"
+  },
+  "get_activated_protocol_features#001-empty-object": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_activated_protocol_features#002-GET": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_activated_protocol_features#003-limit-number": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_activated_protocol_features#004-limit-string": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_activated_protocol_features#005-bounds-number": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_activated_protocol_features#006-bounds-string": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_activated_protocol_features#007-reverse": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_activated_protocol_features#008-search-by-block-num": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_activated_protocol_features#009-limit-100": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_block#001-num-number": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "inherent",
+   "reason": "block above H is the new chain's own block (ids, mroots differ by design); 62c7 also dropped ref_block_prefix/producer_signature/schedule_version/new_producers or sent an empty SIG_K1_, which is a bug hidden by the value diff",
+   "provisional": true
+  },
+  "get_block#002-num-string": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "inherent",
+   "reason": "block above H is the new chain's own block (ids, mroots differ by design); 62c7 also dropped ref_block_prefix/producer_signature/schedule_version/new_producers or sent an empty SIG_K1_, which is a bug hidden by the value diff",
+   "provisional": true
+  },
+  "get_block#003-id": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "inherent",
+   "reason": "block above H is the new chain's own block (ids, mroots differ by design); 62c7 also dropped ref_block_prefix/producer_signature/schedule_version/new_producers or sent an empty SIG_K1_, which is a bug hidden by the value diff",
+   "provisional": true
+  },
+  "get_block#004-num-number": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 500,
+   "verdict": "inherent",
+   "reason": "block below H: PulseVM holds no blocks before the cut (62c7 also answered 500 untyped, docs now say 400 unknown_block_exception)",
+   "provisional": true
+  },
+  "get_block#005-num-string": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 500,
+   "verdict": "inherent",
+   "reason": "block below H: PulseVM holds no blocks before the cut (62c7 also answered 500 untyped, docs now say 400 unknown_block_exception)",
+   "provisional": true
+  },
+  "get_block#006-id": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 500,
+   "verdict": "inherent",
+   "reason": "block below H: PulseVM holds no blocks before the cut (62c7 also answered 500 untyped, docs now say 400 unknown_block_exception)",
+   "provisional": true
+  },
+  "get_block#007-early-block-2": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 500,
+   "verdict": "inherent",
+   "reason": "block below H: PulseVM holds no blocks before the cut (62c7 also answered 500 untyped, docs now say 400 unknown_block_exception)",
+   "provisional": true
+  },
+  "get_block#008-id-uppercase": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "inherent",
+   "reason": "block above H is the new chain's own block (ids, mroots differ by design); 62c7 also dropped ref_block_prefix/producer_signature/schedule_version/new_producers or sent an empty SIG_K1_, which is a bug hidden by the value diff",
+   "provisional": true
+  },
+  "get_block#009-err-future": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "Leap answers a typed 400, PulseVM a 500 with error.code 0"
+  },
+  "get_block#010-err-bad-id": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 500,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "untyped PulseVM error (code 0) where Leap answers a typed exception"
+  },
+  "get_block#011-err-negative": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "Leap answers a typed 400, PulseVM a 500 with error.code 0"
+  },
+  "get_block#012-err-missing-field": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)"
+  },
+  "get_block#013-err-malformed-json": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)"
+  },
+  "get_block#014-err-json-array": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)"
+  },
+  "get_block#015-tapos-head-3": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "inherent",
+   "reason": "block above H is the new chain's own block (ids, mroots differ by design); 62c7 also dropped ref_block_prefix/producer_signature/schedule_version/new_producers or sent an empty SIG_K1_, which is a bug hidden by the value diff",
+   "provisional": true
+  },
+  "get_block#016-tapos-lib": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "inherent",
+   "reason": "block above H is the new chain's own block (ids, mroots differ by design); 62c7 also dropped ref_block_prefix/producer_signature/schedule_version/new_producers or sent an empty SIG_K1_, which is a bug hidden by the value diff",
+   "provisional": true
+  },
+  "get_block_header#001-num-number": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_block_header#002-id": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_block_header#003-include-extensions": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_block_header#004-num-number": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_block_header#005-id": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_block_header#006-include-extensions": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_block_header#007-err-future": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served"
+  },
+  "get_block_header_state#001-reversible-num": {
+   "class": "DIFF",
+   "scope": "stateless",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "documented 501 (route was unregistered at 62c7, plain-text 404)"
+  },
+  "get_block_header_state#002-reversible-num-string": {
+   "class": "DIFF",
+   "scope": "stateless",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "documented 501 (route was unregistered at 62c7, plain-text 404)"
+  },
+  "get_block_header_state#003-irreversible": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "documented 501 (route was unregistered at 62c7, plain-text 404)"
+  },
+  "get_block_header_state#004-err-future": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "documented 501 (route was unregistered at 62c7, plain-text 404)"
+  },
+  "get_block_header_state#005-tapos-head-3": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "documented 501 (route was unregistered at 62c7, plain-text 404)"
+  },
+  "get_block_header_state#006-tapos-lib": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "documented 501 (route was unregistered at 62c7, plain-text 404)"
+  },
+  "get_block_header_state#007-tapos-head-3-string": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "documented 501 (route was unregistered at 62c7, plain-text 404)"
+  },
+  "get_block_header_state#008-cors-preflight": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "harmless",
+   "reason": "CORS preflight: PulseVM allows the requested content-type header where this Leap config does not; browsers accept both",
+   "provisional": true
+  },
+  "get_block_info#001-num-number": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "inherent",
+   "reason": "block above H is the new chain's own block (ids, mroots differ by design); 62c7 also dropped ref_block_prefix/producer_signature/schedule_version/new_producers or sent an empty SIG_K1_, which is a bug hidden by the value diff",
+   "provisional": true
+  },
+  "get_block_info#002-num-string": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "inherent",
+   "reason": "block above H is the new chain's own block (ids, mroots differ by design); 62c7 also dropped ref_block_prefix/producer_signature/schedule_version/new_producers or sent an empty SIG_K1_, which is a bug hidden by the value diff",
+   "provisional": true
+  },
+  "get_block_info#003-num-number": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 500,
+   "verdict": "inherent",
+   "reason": "block below H: PulseVM holds no blocks before the cut (62c7 also answered 500 untyped, docs now say 400 unknown_block_exception)",
+   "provisional": true
+  },
+  "get_block_info#004-num-string": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 500,
+   "verdict": "inherent",
+   "reason": "block below H: PulseVM holds no blocks before the cut (62c7 also answered 500 untyped, docs now say 400 unknown_block_exception)",
+   "provisional": true
+  },
+  "get_block_info#005-err-id-instead-of-num": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)"
+  },
+  "get_block_info#006-err-future": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "Leap answers a typed 400, PulseVM a 500 with error.code 0"
+  },
+  "get_block_info#007-err-missing-field": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)"
+  },
+  "get_block_info#008-tapos-head-3": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "inherent",
+   "reason": "block above H is the new chain's own block (ids, mroots differ by design); 62c7 also dropped ref_block_prefix/producer_signature/schedule_version/new_producers or sent an empty SIG_K1_, which is a bug hidden by the value diff",
+   "provisional": true
+  },
+  "get_block_info#009-tapos-lib": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "inherent",
+   "reason": "block above H is the new chain's own block (ids, mroots differ by design); 62c7 also dropped ref_block_prefix/producer_signature/schedule_version/new_producers or sent an empty SIG_K1_, which is a bug hidden by the value diff",
+   "provisional": true
+  },
+  "get_block_info#010-cors-preflight": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "harmless",
+   "reason": "CORS preflight: PulseVM allows the requested content-type header where this Leap config does not; browsers accept both",
+   "provisional": true
+  },
+  "get_code#001-code_as_wasm-true": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_code#002-code_as_wasm-1": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_code#003-no-contract": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_code#004-err-unknown-account": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served"
+  },
+  "get_code_hash#001-name": {
+   "class": "identical",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "reason": "identical at 62c7; provisional because the answer depends on eosio's contract on the rig",
+   "provisional": true
+  },
+  "get_code_hash#002-no-contract": {
+   "class": "identical",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "reason": "identical at 62c7; provisional because the answer depends on eosio's contract on the rig",
+   "provisional": true
+  },
+  "get_code_hash#003-err-unknown-account": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "Leap answers a typed 400, PulseVM a 500 with error.code 0"
+  },
+  "get_consensus_parameters#001-empty-object": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_consensus_parameters#002-GET": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_controlled_accounts#001-name": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "/v1/history is not registered with the MetalGo router (plain-text 404); Leap without a history plugin answers its JSON 404"
+  },
+  "get_controlled_accounts#002-name": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "/v1/history is not registered with the MetalGo router (plain-text 404); Leap without a history plugin answers its JSON 404"
+  },
+  "get_controlled_accounts#003-name": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "/v1/history is not registered with the MetalGo router (plain-text 404); Leap without a history plugin answers its JSON 404"
+  },
+  "get_controlled_accounts#004-err-missing": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "/v1/history is not registered with the MetalGo router (plain-text 404); Leap without a history plugin answers its JSON 404"
+  },
+  "get_currency_balance#001-symbol": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 200,
+   "verdict": "bug",
+   "reason": "token contract that does not exist answers 200 empty instead of 400 account_query_exception",
+   "provisional": true
+  },
+  "get_currency_balance#002-symbol-lowercase": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 200,
+   "verdict": "bug",
+   "reason": "token contract that does not exist answers 200 empty instead of 400 account_query_exception",
+   "provisional": true
+  },
+  "get_currency_balance#003-symbol-unknown": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 200,
+   "verdict": "bug",
+   "reason": "token contract that does not exist answers 200 empty instead of 400 account_query_exception",
+   "provisional": true
+  },
+  "get_currency_balance#004-no-balance-account": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 200,
+   "verdict": "bug",
+   "reason": "token contract that does not exist answers 200 empty instead of 400 account_query_exception",
+   "provisional": true
+  },
+  "get_currency_balance#005-err-unknown-code": {
+   "class": "DIFF",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 200,
+   "verdict": "bug",
+   "reason": "token contract that does not exist answers 200 empty instead of 400 account_query_exception"
+  },
+  "get_currency_balance#006-err-unknown-account": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 200,
+   "verdict": "bug",
+   "reason": "token contract that does not exist answers 200 empty instead of 400 account_query_exception",
+   "provisional": true
+  },
+  "get_currency_balance#007-err-missing-account": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)"
+  },
+  "get_currency_balance#008-text-plain": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 200,
+   "verdict": "bug",
+   "reason": "token contract that does not exist answers 200 empty instead of 400 account_query_exception",
+   "provisional": true
+  },
+  "get_currency_balance#009-cors-preflight": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "harmless",
+   "reason": "CORS preflight: PulseVM allows the requested content-type header where this Leap config does not; browsers accept both",
+   "provisional": true
+  },
+  "get_currency_stats#001-symbol": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 200,
+   "verdict": "bug",
+   "reason": "token contract that does not exist answers 200 empty instead of 400 account_query_exception",
+   "provisional": true
+  },
+  "get_currency_stats#002-symbol-lowercase": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 200,
+   "verdict": "bug",
+   "reason": "token contract that does not exist answers 200 empty instead of 400 account_query_exception",
+   "provisional": true
+  },
+  "get_currency_stats#003-symbol-unknown": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 200,
+   "verdict": "bug",
+   "reason": "token contract that does not exist answers 200 empty instead of 400 account_query_exception",
+   "provisional": true
+  },
+  "get_currency_stats#004-err-unknown-code": {
+   "class": "DIFF",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 200,
+   "verdict": "bug",
+   "reason": "token contract that does not exist answers 200 empty instead of 400 account_query_exception"
+  },
+  "get_currency_stats#005-err-missing-symbol": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)"
+  },
+  "get_finalizer_info#001-not-served": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "path the MetalGo router does not route: plain-text 404 where Leap answers its JSON 404"
+  },
+  "get_info#001-post-empty-object": {
+   "class": "DIFF",
+   "scope": "stateless",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "inherent",
+   "reason": "chain_id, block_cpu_limit in PulseVM CPU units and PulseVM-only fields (by design)"
+  },
+  "get_info#002-empty-body": {
+   "class": "DIFF",
+   "scope": "stateless",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "inherent",
+   "reason": "chain_id, block_cpu_limit in PulseVM CPU units and PulseVM-only fields (by design)"
+  },
+  "get_info#003-GET": {
+   "class": "DIFF",
+   "scope": "stateless",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "inherent",
+   "reason": "chain_id, block_cpu_limit in PulseVM CPU units and PulseVM-only fields (by design)"
+  },
+  "get_info#004-text-plain": {
+   "class": "DIFF",
+   "scope": "stateless",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "inherent",
+   "reason": "chain_id, block_cpu_limit in PulseVM CPU units and PulseVM-only fields (by design)"
+  },
+  "get_info#005-trailing-slash": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "path the MetalGo router does not route: plain-text 404 where Leap answers its JSON 404"
+  },
+  "get_info#006-GET-trailing-slash": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "path the MetalGo router does not route: plain-text 404 where Leap answers its JSON 404"
+  },
+  "get_info#007-no-content-type": {
+   "class": "DIFF",
+   "scope": "stateless",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "inherent",
+   "reason": "chain_id, block_cpu_limit in PulseVM CPU units and PulseVM-only fields (by design)"
+  },
+  "get_info#008-cors-preflight": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "harmless",
+   "reason": "CORS preflight: PulseVM allows the requested content-type header where this Leap config does not; browsers accept both",
+   "provisional": true
+  },
+  "get_info#009-cors-origin": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "inherent",
+   "reason": "chain_id, block_cpu_limit in PulseVM CPU units and PulseVM-only fields (by design)",
+   "provisional": true
+  },
+  "get_key_accounts#001-EOS": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "/v1/history is not registered with the MetalGo router (plain-text 404); Leap without a history plugin answers its JSON 404"
+  },
+  "get_key_accounts#002-PUB_K1": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "/v1/history is not registered with the MetalGo router (plain-text 404); Leap without a history plugin answers its JSON 404"
+  },
+  "get_key_accounts#003-err-bad-key": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "/v1/history is not registered with the MetalGo router (plain-text 404); Leap without a history plugin answers its JSON 404"
+  },
+  "get_key_accounts#004-err-missing-key": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "/v1/history is not registered with the MetalGo router (plain-text 404); Leap without a history plugin answers its JSON 404"
+  },
+  "get_key_accounts#005-text-plain": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "/v1/history is not registered with the MetalGo router (plain-text 404); Leap without a history plugin answers its JSON 404"
+  },
+  "get_key_accounts#006-no-content-type": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "/v1/history is not registered with the MetalGo router (plain-text 404); Leap without a history plugin answers its JSON 404"
+  },
+  "get_producer_schedule#001-empty-object": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_producer_schedule#002-GET": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_producer_schedule#003-empty-body": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_producers#001-json-true-limit-number": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_producers#002-json-true-limit-string": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_producers#003-json-string-true": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_producers#004-json-false": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_producers#005-limit-100": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_producers#006-empty-object": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served"
+  },
+  "get_producers#007-GET": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served"
+  },
+  "get_raw_abi#001-name": {
+   "class": "equal-after-normalization",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "reason": "equal after normalization (volatile fields compared by shape)",
+   "provisional": true
+  },
+  "get_raw_abi#002-no-contract": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "bug",
+   "reason": "abi_hash for no ABI is all zeros where Leap gives sha256 of the empty string",
+   "provisional": true
+  },
+  "get_raw_abi#003-err-unknown-account": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "Leap answers a typed 400, PulseVM a 500 with error.code 0"
+  },
+  "get_raw_block#001-num-number": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_raw_block#002-num-string": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_raw_block#003-id": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_raw_block#004-num-number": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_raw_block#005-num-string": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_raw_block#006-id": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_raw_block#007-err-future": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served"
+  },
+  "get_raw_code_and_abi#001-name": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_raw_code_and_abi#002-no-contract": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "get_raw_code_and_abi#003-err-unknown-account": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served"
+  },
+  "get_required_keys#001-json-data-EOS-key": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 500,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "Leap fails to deserialize (500), PulseVM rejects the body as unparsable (400)",
+   "provisional": true
+  },
+  "get_required_keys#002-json-data-PUB_K1-key": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 500,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "Leap fails to deserialize (500), PulseVM rejects the body as unparsable (400)",
+   "provisional": true
+  },
+  "get_required_keys#003-hex-data-PUB_K1-key": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "bug",
+   "reason": "K1 keys printed as PUB_K1_ where Leap prints EOS (docs now say legacy spelling)",
+   "provisional": true
+  },
+  "get_required_keys#004-mixed-spellings": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "bug",
+   "reason": "K1 keys printed as PUB_K1_ where Leap prints EOS (docs now say legacy spelling)",
+   "provisional": true
+  },
+  "get_required_keys#005-err-bad-key": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)",
+   "provisional": true
+  },
+  "get_required_keys#006-err-no-keys": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 401,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "unsatisfied authorization answered 500 internal_error where Leap answers 401 unsatisfied_authorization",
+   "provisional": true
+  },
+  "get_required_keys#007-err-missing-transaction": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 500,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "Leap fails to deserialize (500), PulseVM rejects the body as unparsable (400)"
+  },
+  "get_required_keys#008-err-malformed-json": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)"
+  },
+  "get_required_keys#009-err-json-array": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)"
+  },
+  "get_required_keys#010-cors-preflight": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "harmless",
+   "reason": "CORS preflight: PulseVM allows the requested content-type header where this Leap config does not; browsers accept both",
+   "provisional": true
+  },
+  "get_scheduled_transactions#001-json-true": {
+   "class": "DIFF",
+   "scope": "stateless",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "documented 501 (route was unregistered at 62c7, plain-text 404)"
+  },
+  "get_scheduled_transactions#002-json-false": {
+   "class": "DIFF",
+   "scope": "stateless",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "documented 501 (route was unregistered at 62c7, plain-text 404)"
+  },
+  "get_scheduled_transactions#003-limit-string": {
+   "class": "DIFF",
+   "scope": "stateless",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "documented 501 (route was unregistered at 62c7, plain-text 404)"
+  },
+  "get_scheduled_transactions#004-lower-bound-time": {
+   "class": "DIFF",
+   "scope": "stateless",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "documented 501 (route was unregistered at 62c7, plain-text 404)"
+  },
+  "get_scheduled_transactions#005-empty-object": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "documented 501 (route was unregistered at 62c7, plain-text 404)"
+  },
+  "get_supported_apis#001-GET": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "nodeos lists its plugins' APIs, PulseVM lists the routes it serves (route unregistered at 62c7)",
+   "provisional": true
+  },
+  "get_supported_apis#002-POST": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "nodeos lists its plugins' APIs, PulseVM lists the routes it serves (route unregistered at 62c7)",
+   "provisional": true
+  },
+  "get_table_by_scope#001-limit-number": {
+   "class": "equal-after-normalization",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "reason": "equal after normalization (volatile fields compared by shape)",
+   "provisional": true
+  },
+  "get_table_by_scope#002-limit-string": {
+   "class": "equal-after-normalization",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "reason": "equal after normalization (volatile fields compared by shape)",
+   "provisional": true
+  },
+  "get_table_by_scope#003-lower-bound": {
+   "class": "equal-after-normalization",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "reason": "equal after normalization (volatile fields compared by shape)",
+   "provisional": true
+  },
+  "get_table_by_scope#004-bounds": {
+   "class": "equal-after-normalization",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "reason": "equal after normalization (volatile fields compared by shape)",
+   "provisional": true
+  },
+  "get_table_by_scope#005-reverse": {
+   "class": "equal-after-normalization",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "reason": "equal after normalization (volatile fields compared by shape)",
+   "provisional": true
+  },
+  "get_table_by_scope#006-reverse-string": {
+   "class": "equal-after-normalization",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "reason": "equal after normalization (volatile fields compared by shape)",
+   "provisional": true
+  },
+  "get_table_by_scope#007-no-table-filter": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "get_table_by_scope without table or code (or an unknown code) is rejected where Leap answers 200 with no rows",
+   "provisional": true
+  },
+  "get_table_by_scope#008-stat": {
+   "class": "equal-after-normalization",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "reason": "equal after normalization (volatile fields compared by shape)",
+   "provisional": true
+  },
+  "get_table_by_scope#009-msig": {
+   "class": "equal-after-normalization",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "reason": "equal after normalization (volatile fields compared by shape)",
+   "provisional": true
+  },
+  "get_table_by_scope#010-no-code": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "get_table_by_scope without table or code (or an unknown code) is rejected where Leap answers 200 with no rows",
+   "provisional": true
+  },
+  "get_table_by_scope#011-err-unknown-code": {
+   "class": "DIFF",
+   "scope": "stateless",
+   "a_status": 200,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "get_table_by_scope without table or code (or an unknown code) is rejected where Leap answers 200 with no rows"
+  },
+  "get_table_by_scope#012-err-missing-code": {
+   "class": "DIFF",
+   "scope": "stateless",
+   "a_status": 200,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "get_table_by_scope without table or code (or an unknown code) is rejected where Leap answers 200 with no rows"
+  },
+  "get_table_by_scope#013-text-plain": {
+   "class": "equal-after-normalization",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "reason": "equal after normalization (volatile fields compared by shape)",
+   "provisional": true
+  },
+  "get_table_by_scope#014-err-malformed-json": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)"
+  },
+  "get_table_by_scope#015-err-json-array": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)"
+  },
+  "get_table_rows#001-json-true": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "Leap answers a typed 400, PulseVM a 500 with error.code 0",
+   "provisional": true
+  },
+  "get_table_rows#002-json-false": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "Leap answers a typed 400, PulseVM a 500 with error.code 0",
+   "provisional": true
+  },
+  "get_table_rows#003-json-string-true": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "Leap answers a typed 400, PulseVM a 500 with error.code 0",
+   "provisional": true
+  },
+  "get_table_rows#004-json-omitted": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "Leap answers a typed 400, PulseVM a 500 with error.code 0",
+   "provisional": true
+  },
+  "get_table_rows#005-limit-string": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "Leap answers a typed 400, PulseVM a 500 with error.code 0",
+   "provisional": true
+  },
+  "get_table_rows#006-show-payer": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "Leap answers a typed 400, PulseVM a 500 with error.code 0",
+   "provisional": true
+  },
+  "get_table_rows#007-show-payer-hex": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "Leap answers a typed 400, PulseVM a 500 with error.code 0",
+   "provisional": true
+  },
+  "get_table_rows#008-lower-bound-number": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "Leap answers a typed 400, PulseVM a 500 with error.code 0",
+   "provisional": true
+  },
+  "get_table_rows#009-lower-bound-numeric-string": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "Leap answers a typed 400, PulseVM a 500 with error.code 0",
+   "provisional": true
+  },
+  "get_table_rows#010-lower-bound-symbol-code": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "Leap answers a typed 400, PulseVM a 500 with error.code 0",
+   "provisional": true
+  },
+  "get_table_rows#011-stat-scope-symbol": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "Leap answers a typed 400, PulseVM a 500 with error.code 0",
+   "provisional": true
+  },
+  "get_table_rows#012-stat-scope-numeric": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "Leap answers a typed 400, PulseVM a 500 with error.code 0",
+   "provisional": true
+  },
+  "get_table_rows#013-global": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 500,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "untyped PulseVM error (code 0) where Leap answers a typed exception",
+   "provisional": true
+  },
+  "get_table_rows#014-producers-primary-limit": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "bug",
+   "reason": "K1 keys printed as PUB_K1_ where Leap prints EOS (docs now say legacy spelling)",
+   "provisional": true
+  },
+  "get_table_rows#015-producers-idx-2-number": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "secondary index key_type float64 answered 500 unsupported (docs now list float64 as supported)",
+   "provisional": true
+  },
+  "get_table_rows#016-producers-idx-2-string": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "secondary index key_type float64 answered 500 unsupported (docs now list float64 as supported)",
+   "provisional": true
+  },
+  "get_table_rows#017-producers-idx-secondary": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "secondary index key_type float64 answered 500 unsupported (docs now list float64 as supported)",
+   "provisional": true
+  },
+  "get_table_rows#018-producers-idx-2-reverse": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "secondary index key_type float64 answered 500 unsupported (docs now list float64 as supported)",
+   "provisional": true
+  },
+  "get_table_rows#019-producers-idx-2-encode-dec": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "secondary index key_type float64 answered 500 unsupported (docs now list float64 as supported)",
+   "provisional": true
+  },
+  "get_table_rows#020-producers-idx-2-hex": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "secondary index key_type float64 answered 500 unsupported (docs now list float64 as supported)",
+   "provisional": true
+  },
+  "get_table_rows#021-userres": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 500,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "untyped PulseVM error (code 0) where Leap answers a typed exception",
+   "provisional": true
+  },
+  "get_table_rows#022-delband": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 500,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "untyped PulseVM error (code 0) where Leap answers a typed exception",
+   "provisional": true
+  },
+  "get_table_rows#023-voters-bound": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 500,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "untyped PulseVM error (code 0) where Leap answers a typed exception",
+   "provisional": true
+  },
+  "get_table_rows#024-err-unknown-table": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "Leap answers a typed 400, PulseVM a 500 with error.code 0",
+   "provisional": true
+  },
+  "get_table_rows#025-err-unknown-code": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "Leap answers a typed 400, PulseVM a 500 with error.code 0"
+  },
+  "get_table_rows#026-err-index-99": {
+   "class": "equal-after-normalization",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "reason": "equal after normalization (volatile fields compared by shape)",
+   "provisional": true
+  },
+  "get_table_rows#027-err-bad-key-type": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 500,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "untyped PulseVM error (code 0) where Leap answers a typed exception",
+   "provisional": true
+  },
+  "get_table_rows#028-err-bad-index-name": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 500,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "untyped PulseVM error (code 0) where Leap answers a typed exception",
+   "provisional": true
+  },
+  "get_table_rows#029-err-missing-table": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)"
+  },
+  "get_table_rows#030-err-limit-negative": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)",
+   "provisional": true
+  },
+  "get_table_rows#031-text-plain": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "Leap answers a typed 400, PulseVM a 500 with error.code 0",
+   "provisional": true
+  },
+  "get_table_rows#032-trailing-slash": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "path the MetalGo router does not route: plain-text 404 where Leap answers its JSON 404"
+  },
+  "get_table_rows#033-err-empty-body": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)"
+  },
+  "get_table_rows#034-err-malformed-json": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)"
+  },
+  "get_table_rows#035-err-json-array": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)"
+  },
+  "get_table_rows#036-cors-preflight": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "harmless",
+   "reason": "CORS preflight: PulseVM allows the requested content-type header where this Leap config does not; browsers accept both",
+   "provisional": true
+  },
+  "get_table_rows#037-cors-origin": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 400,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "Leap answers a typed 400, PulseVM a 500 with error.code 0",
+   "provisional": true
+  },
+  "get_transaction#001-err-unknown-id": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "/v1/history is not registered with the MetalGo router (plain-text 404); Leap without a history plugin answers its JSON 404"
+  },
+  "get_transaction#002-err-bad-id": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "/v1/history is not registered with the MetalGo router (plain-text 404); Leap without a history plugin answers its JSON 404"
+  },
+  "get_transaction#003-err-missing-id": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "/v1/history is not registered with the MetalGo router (plain-text 404); Leap without a history plugin answers its JSON 404"
+  },
+  "get_transaction_id#001-hex-data": {
+   "class": "DIFF",
+   "scope": "stateless",
+   "a_status": 200,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served"
+  },
+  "get_transaction_id#002-wrapped-transaction": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served"
+  },
+  "get_transaction_id#003-json-data": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served"
+  },
+  "get_transaction_id#004-packed-trx": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served"
+  },
+  "get_transaction_id#005-err-empty-object": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served"
+  },
+  "get_transaction_id#006-err-malformed-json": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served"
+  },
+  "get_transaction_id#007-err-json-array": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served"
+  },
+  "get_transaction_status#001-not-served": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 404,
+   "b_status": 400,
+   "verdict": "harmless",
+   "reason": "Leap here runs without the trx finality status plugin (404); PulseVM serves the route"
+  },
+  "push_block#001-err-empty-object": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "push_block is not registered (plain-text 404, not listed in docs/http-api-compatibility.md); Leap answers 400",
+   "seed_note": "62c7 recorded B-501-expected from the cutover repo's coverage doc; this repo's docs do not list push_block, so the honest class is error-shape-diff"
+  },
+  "push_transaction#001-expired-unsigned": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 500,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "untyped PulseVM error (code 0) where Leap answers a typed exception"
+  },
+  "push_transaction#002-err-garbage-packed": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 500,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "untyped PulseVM error (code 0) where Leap answers a typed exception"
+  },
+  "push_transaction#003-err-compression-string": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 500,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "untyped PulseVM error (code 0) where Leap answers a typed exception"
+  },
+  "push_transaction#004-err-empty-object": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)"
+  },
+  "push_transaction#005-err-empty-body": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)"
+  },
+  "push_transaction#006-err-malformed-json": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)"
+  },
+  "push_transaction#007-err-json-array": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)"
+  },
+  "push_transaction#008-failed-missing-signature": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 500,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "untyped PulseVM error (code 0) where Leap answers a typed exception",
+   "provisional": true
+  },
+  "push_transaction#009-failed-unknown-actor": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 500,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "untyped PulseVM error (code 0) where Leap answers a typed exception",
+   "provisional": true
+  },
+  "push_transaction#010-failed-tapos-mismatch": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 500,
+   "b_status": 500,
+   "verdict": "inherent",
+   "reason": "TaPoS is not enforced (documented): PulseVM never answers invalid_ref_block_exception",
+   "provisional": true
+  },
+  "push_transaction#011-failed-expiration-too-far": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 500,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "untyped PulseVM error (code 0) where Leap answers a typed exception",
+   "provisional": true
+  },
+  "push_transaction#012-failed-bad-signature": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 500,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "untyped PulseVM error (code 0) where Leap answers a typed exception",
+   "provisional": true
+  },
+  "push_transaction#013-failed-unknown-contract": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 500,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "untyped PulseVM error (code 0) where Leap answers a typed exception",
+   "provisional": true
+  },
+  "push_transaction#014-cors-preflight": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "harmless",
+   "reason": "CORS preflight: PulseVM allows the requested content-type header where this Leap config does not; browsers accept both",
+   "provisional": true
+  },
+  "push_transactions#001-failed-missing-signature": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 202,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "push_transactions#002-failed-unknown-actor": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 202,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "push_transactions#003-failed-tapos-mismatch": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 202,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "push_transactions#004-failed-expiration-too-far": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 202,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "push_transactions#005-failed-bad-signature": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 202,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "push_transactions#006-failed-unknown-contract": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 202,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "push_transactions#007-one-expired": {
+   "class": "DIFF",
+   "scope": "stateless",
+   "a_status": 202,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served"
+  },
+  "push_transactions#008-empty-array": {
+   "class": "DIFF",
+   "scope": "stateless",
+   "a_status": 500,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "deliberate: nodeos 5.0.3 fails with a C++ out_of_range, PulseVM answers [] (docs/http-api-compatibility.md)",
+   "seed_note": "62c7 recorded error-shape-diff while the route was unregistered; the documented deliberate answer [] against Leap's 500 is a DIFF"
+  },
+  "push_transactions#009-err-object": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served"
+  },
+  "push_transactions#010-err-empty-body": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served"
+  },
+  "send_read_only_transaction#001-expired-unsigned": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 500,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "documented 501 (route was unregistered at 62c7, plain-text 404)"
+  },
+  "send_read_only_transaction#002-err-empty-object": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 404,
+   "verdict": "inherent",
+   "reason": "documented 501 (route was unregistered at 62c7, plain-text 404)"
+  },
+  "send_transaction#001-expired-unsigned": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 500,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "untyped PulseVM error (code 0) where Leap answers a typed exception"
+  },
+  "send_transaction#002-err-garbage-packed": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 500,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "untyped PulseVM error (code 0) where Leap answers a typed exception"
+  },
+  "send_transaction#003-err-compression-string": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 500,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "untyped PulseVM error (code 0) where Leap answers a typed exception"
+  },
+  "send_transaction#004-err-empty-object": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)"
+  },
+  "send_transaction#005-err-empty-body": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)"
+  },
+  "send_transaction#006-err-malformed-json": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)"
+  },
+  "send_transaction#007-err-json-array": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "request-parse error: body code 500 parse_error where Leap sends 400 invalid_http_request (3200006)"
+  },
+  "send_transaction#008-failed-missing-signature": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 500,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "untyped PulseVM error (code 0) where Leap answers a typed exception",
+   "provisional": true
+  },
+  "send_transaction#009-failed-unknown-actor": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 500,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "untyped PulseVM error (code 0) where Leap answers a typed exception",
+   "provisional": true
+  },
+  "send_transaction#010-failed-tapos-mismatch": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 500,
+   "b_status": 500,
+   "verdict": "inherent",
+   "reason": "TaPoS is not enforced (documented): PulseVM never answers invalid_ref_block_exception",
+   "provisional": true
+  },
+  "send_transaction#011-failed-expiration-too-far": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 500,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "untyped PulseVM error (code 0) where Leap answers a typed exception",
+   "provisional": true
+  },
+  "send_transaction#012-failed-bad-signature": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 500,
+   "b_status": 400,
+   "verdict": "bug",
+   "reason": "untyped PulseVM error (code 0) where Leap answers a typed exception",
+   "provisional": true
+  },
+  "send_transaction#013-failed-unknown-contract": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 500,
+   "b_status": 500,
+   "verdict": "bug",
+   "reason": "untyped PulseVM error (code 0) where Leap answers a typed exception",
+   "provisional": true
+  },
+  "send_transaction2#001-failed-missing-signature": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 500,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "send_transaction2#002-failed-missing-signature-failure-trace": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 202,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "send_transaction2#003-failed-unknown-actor": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 500,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "send_transaction2#004-failed-unknown-actor-failure-trace": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 202,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "send_transaction2#005-failed-tapos-mismatch": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 500,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "send_transaction2#006-failed-tapos-mismatch-failure-trace": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 202,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "send_transaction2#007-failed-expiration-too-far": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 500,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "send_transaction2#008-failed-expiration-too-far-failure-trace": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 202,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "send_transaction2#009-failed-bad-signature": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 500,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "send_transaction2#010-failed-bad-signature-failure-trace": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 500,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "send_transaction2#011-failed-unknown-contract": {
+   "class": "error-shape-diff",
+   "scope": "rig",
+   "a_status": 500,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "send_transaction2#012-failed-unknown-contract-failure-trace": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 202,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served",
+   "provisional": true
+  },
+  "send_transaction2#013-expired-unsigned": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 500,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served"
+  },
+  "send_transaction2#014-expired-unsigned-failure-trace": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 500,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served"
+  },
+  "send_transaction2#015-err-missing-transaction": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 500,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served"
+  },
+  "send_transaction2#016-err-empty-body": {
+   "class": "error-shape-diff",
+   "scope": "stateless",
+   "a_status": 400,
+   "b_status": 404,
+   "verdict": "bug",
+   "reason": "nodeos route not registered at 62c7 (plain-text 404 page); the docs now list it as served"
+  },
+  "send_transaction2#017-cors-preflight": {
+   "class": "DIFF",
+   "scope": "rig",
+   "a_status": 200,
+   "b_status": 200,
+   "verdict": "harmless",
+   "reason": "CORS preflight: PulseVM allows the requested content-type header where this Leap config does not; browsers accept both",
+   "provisional": true
+  }
+ }
+}

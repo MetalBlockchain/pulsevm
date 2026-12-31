@@ -1,0 +1,29 @@
+# Tests that reproduce a bug that is still open.
+#
+# Format: one entry per line, whitespace separated:
+#   <test-id>  <issue>  <reason ...>
+# <issue> is required and must look like #123 or #123§2 (a GitHub issue,
+# optionally with a section). Blank lines and lines starting with # are ignored.
+#
+# Semantics (scripts/ci/known-failing.sh):
+#   - a listed test that FAILS passes the job, with a ::warning annotation;
+#   - a listed test that PASSES fails the job with an ::error telling you to
+#     delete its line here. The list cannot go stale: the gate switches on the
+#     day the fix lands.
+#   - an unlisted test is judged on its own exit status.
+#
+# Test ids:
+#   hook:<phase>/<script-name>   a script in scripts/ci/hooks/<phase>.d/
+#                                (run-handover.sh records these itself)
+#   <suite>:<case>               anything a script runs through
+#                                `known-failing.sh run <id> -- <cmd>`
+# Packages that own a test add its line here in the same change that adds the
+# test, with the issue it reproduces.
+
+# Ids reserved for the other packages, from backlog.md. They do nothing until a
+# test reports a result under exactly this id; rename here if the owning
+# package picks another id.
+# #113: PulseVM enforces the sealed-start COMMIT certificate gate on H+1 and
+# admission; the remaining open item in this external rig is the Leap-side
+# coordinator partition check (user transactions accepted on Leap after H).
+ceremony-faults:b06-partition     #113    partitioned voter: user transactions accepted on the old chain after H
