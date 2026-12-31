@@ -56,9 +56,9 @@ mod net_tests {
             Ok(_) => panic!("expected net usage error, got success"),
             Err(ChainError::TxNetUsageExceeded(msg)) => assert!(
                 msg.contains("transaction net usage is too high"),
-                "unexpected error message: {msg}"
+                "unexpected error message"
             ),
-            Err(other) => panic!("expected net usage error, got: {other:?}"),
+            Err(other) => panic!("expected net usage error"),
         }
     }
 
@@ -67,9 +67,9 @@ mod net_tests {
             Ok(_) => panic!("expected block net limit error, got success"),
             Err(ChainError::BlockResourceExhausted(msg)) => assert!(
                 msg.contains("not enough space left in block"),
-                "unexpected error message: {msg}"
+                "unexpected error message"
             ),
-            Err(other) => panic!("expected block net limit error, got: {other:?}"),
+            Err(other) => panic!("expected block net limit error"),
         }
     }
 

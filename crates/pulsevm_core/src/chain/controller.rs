@@ -8515,7 +8515,7 @@ mod tests {
         };
         assert!(
             error.to_string().contains("forwarded"),
-            "unexpected setcode execution error: {error}"
+            "unexpected setcode execution error"
         );
         Ok(())
     }
@@ -11196,7 +11196,7 @@ mod tests {
         let Err(error) = fresh.push_transaction(&probe, &stamp, &BlockStatus::Building) else {
             panic!("admission accepted a WebAuthn updateauth at v4");
         };
-        assert!(error.to_string().contains("WEBAUTHN_KEY"), "{error}");
+        assert!(error.to_string().contains("WEBAUTHN_KEY"));
         let mut pool = Mempool::new();
         pool.add_transaction(probe);
         let at_v4 = fresh.build_block(&mut pool).await?;
@@ -11248,7 +11248,7 @@ mod tests {
         let Err(error) = controller.push_transaction(&probe, &stamp, &BlockStatus::Building) else {
             panic!("admission accepted a WebAuthn newaccount at v4");
         };
-        assert!(error.to_string().contains("WEBAUTHN_KEY"), "{error}");
+        assert!(error.to_string().contains("WEBAUTHN_KEY"));
 
         let (block, included) =
             accept_webauthn_block(&mut controller, &key, chain_id, "atfour").await?;
@@ -11286,7 +11286,7 @@ mod tests {
         let (at_v4, included) = accept_webauthn_block(&mut old, &key, chain_id, "atfour").await?;
         assert_eq!((at_v4.block_num(), included), (3, 1));
         let error = new.verify_block(&at_v4, &mut new_pool).await.unwrap_err();
-        assert!(error.to_string().contains("WEBAUTHN_KEY"), "{error}");
+        assert!(error.to_string().contains("WEBAUTHN_KEY"));
         Ok(())
     }
 
@@ -14686,7 +14686,7 @@ mod tests {
             assert!(
                 err.to_string()
                     .contains("not an allowed value for a secondary key"),
-                "{label} failed for the wrong reason: {err}"
+                "{label} failed for the wrong reason"
             );
         }
 
@@ -19975,7 +19975,7 @@ mod tests {
         };
         assert!(
             err.to_string().contains("exhausted"),
-            "input transaction failed for the wrong reason: {err}"
+            "input transaction failed for the wrong reason"
         );
 
         // onblock is received by pulse, so it now runs the same contract —
@@ -20154,7 +20154,7 @@ mod tests {
         };
         assert!(
             err.contains("insufficient ram"),
-            "rejected for the wrong reason: {err}"
+            "rejected for the wrong reason"
         );
 
         // The rejected transaction rolled back, so the limit is still unlimited.
@@ -20731,7 +20731,7 @@ mod tests {
             message.contains("exhausted")
                 || message.contains("exceeded")
                 || message.contains("too high"),
-            "unexpected error: {message}"
+            "unexpected error"
         );
         // No trace of the failed run may persist.
         assert!(
@@ -21300,14 +21300,14 @@ mod tests {
         };
         assert!(
             matches!(err, ChainError::TxCpuUsageExceeded(_)),
-            "expected TxCpuUsageExceeded, got {err:?}"
+            "expected TxCpuUsageExceeded"
         );
         // The budget reported by WASM exhaustion must be smaller than the
         // initial 4_000_000 cap, proving prior actions deducted from the budget.
         let msg = err.to_string();
         assert!(
             msg.contains("CPU limit of ") && !msg.contains("CPU limit of 4000000 "),
-            "expected reduced remaining budget in error message, got: {msg}"
+            "expected reduced remaining budget in error message"
         );
         Ok(())
     }
